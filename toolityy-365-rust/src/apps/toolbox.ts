@@ -843,39 +843,52 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
       return pane.querySelector<HTMLTextAreaElement>('#qrTextInp')?.value.trim() || 'https://toolityy.com';
     };
 
-    const drawQrOnCanvas = (targetCanvas: HTMLCanvasElement, sizePx: number) => {
+    const buildQrMatrix = () => {
       const payload = getQrPayload();
       const fg = pane.querySelector<HTMLInputElement>('#qrFgCol')?.value || '#1c1917';
       const bg = pane.querySelector<HTMLInputElement>('#qrBgCol')?.value || '#ffffff';
+      const qrFactory = (window as any).qrcode;
+      if (typeof qrFactory !== 'function') {
+        return null;
+      }
+      const qr = qrFactory(0, 'M');
+      qr.addData(payload || 'https://toolityy.com', 'Byte');
+      qr.make();
+      return { payload, fg, bg, qr, count: qr.getModuleCount() as number };
+    };
+
+    const drawQrOnCanvas = (targetCanvas: HTMLCanvasElement, sizePx: number) => {
+      const matrix = buildQrMatrix();
+      const fg = matrix?.fg || (pane.querySelector<HTMLInputElement>('#qrFgCol')?.value || '#1c1917');
+      const bg = matrix?.bg || (pane.querySelector<HTMLInputElement>('#qrBgCol')?.value || '#ffffff');
       targetCanvas.width = sizePx;
       targetCanvas.height = sizePx;
       const ctx = targetCanvas.getContext('2d')!;
       ctx.fillStyle = bg;
       ctx.fillRect(0, 0, sizePx, sizePx);
 
-      const QRLib = (window as any).QRCode;
-      if (!QRLib) {
+      if (!matrix) {
         ctx.fillStyle = fg;
         ctx.font = '14px sans-serif';
         ctx.fillText('Moteur QR indisponible', 20, sizePx / 2);
         return null;
       }
-      const tmp = document.createElement('div');
-      tmp.style.display = 'none';
-      document.body.appendChild(tmp);
-      let qrInst: any = null;
-      try {
-        qrInst = new QRLib(tmp, { text: payload, width: sizePx, height: sizePx, colorDark: fg, colorLight: bg, correctLevel: QRLib.CorrectLevel?.M ?? 0 });
-        const srcCanvas = tmp.querySelector('canvas');
-        if (srcCanvas) {
-          const pad = Math.round(sizePx * 0.06);
-          ctx.imageSmoothingEnabled = false;
-          ctx.drawImage(srcCanvas, pad, pad, sizePx - pad * 2, sizePx - pad * 2);
+
+      const pad = Math.round(sizePx * 0.06);
+      const inner = sizePx - pad * 2;
+      const count = matrix.count;
+      ctx.fillStyle = matrix.fg;
+      for (let r = 0; r < count; r++) {
+        for (let c = 0; c < count; c++) {
+          if (!matrix.qr.isDark(r, c)) continue;
+          const x0 = pad + Math.floor((c * inner) / count);
+          const y0 = pad + Math.floor((r * inner) / count);
+          const x1 = pad + Math.floor(((c + 1) * inner) / count);
+          const y1 = pad + Math.floor(((r + 1) * inner) / count);
+          ctx.fillRect(x0, y0, Math.max(1, x1 - x0), Math.max(1, y1 - y0));
         }
-      } finally {
-        tmp.remove();
       }
-      return { payload, fg, bg, qrInst };
+      return matrix;
     };
 
     const refreshPreview = () => {
@@ -904,18 +917,27 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
     pane.querySelector('#qrDlPngBtn')?.addEventListener('click', async () => {
       const sz = Number(pane.querySelector<HTMLSelectElement>('#qrSizeSel')?.value || 512);
       const out = document.createElement('canvas');
-      drawQrOnCanvas(out, sz);
+      const info = drawQrOnCanvas(out, sz);
+      if (!info) { showToast('Moteur QR indisponible.'); return; }
       const blob = await new Promise<Blob | null>((res) => out.toBlob(res, 'image/png'));
       if (blob) await studioHelpers.downloadBlob(blob, `qrcode-toolityy-${sz}px.png`);
     });
 
     pane.querySelector('#qrDlSvgBtn')?.addEventListener('click', async () => {
       const sz = Number(pane.querySelector<HTMLSelectElement>('#qrSizeSel')?.value || 512);
-      const out = document.createElement('canvas');
-      const info = drawQrOnCanvas(out, sz);
-      if (!info) return;
-      const dataUrl = out.toDataURL('image/png');
-      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${sz}" height="${sz}" viewBox="0 0 ${sz} ${sz}"><rect width="100%" height="100%" fill="${info.bg}"/><image href="${dataUrl}" width="${sz}" height="${sz}" style="image-rendering:pixelated"/></svg>`;
+      const matrix = buildQrMatrix();
+      if (!matrix) { showToast('Moteur QR indisponible.'); return; }
+      const margin = 2;
+      const vb = matrix.count + margin * 2;
+      const rects: string[] = [];
+      for (let r = 0; r < matrix.count; r++) {
+        for (let c = 0; c < matrix.count; c++) {
+          if (matrix.qr.isDark(r, c)) {
+            rects.push(`<rect x="${c + margin}" y="${r + margin}" width="1" height="1"/>`);
+          }
+        }
+      }
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${sz}" height="${sz}" viewBox="0 0 ${vb} ${vb}" shape-rendering="crispEdges"><rect width="${vb}" height="${vb}" fill="${esc(matrix.bg)}"/><g fill="${esc(matrix.fg)}">${rects.join('')}</g></svg>`;
       await studioHelpers.downloadBlob(new Blob([svg], { type: 'image/svg+xml;charset=utf-8' }), 'qrcode-toolityy.svg');
     });
 
@@ -1062,16 +1084,17 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
         </div>
       `;
 
-      // Draw mini sparkline charts for CPU & RAM
+      // Draw mini sparkline charts for CPU & RAM (render immediately even on 1st sample)
       const drawSpark = (id: string, data: number[], stroke: string, fill: string) => {
         const cv = pane.querySelector<HTMLCanvasElement>(id);
         const cx = cv?.getContext('2d');
-        if (!cv || !cx || data.length < 2) return;
+        if (!cv || !cx || data.length === 0) return;
         cx.clearRect(0, 0, cv.width, cv.height);
+        const pts = data.length === 1 ? [data[0], data[0]] : data;
         cx.beginPath();
-        data.forEach((val, idx) => {
-          const x = (idx / (data.length - 1)) * cv.width;
-          const y = cv.height - (Math.min(100, val) / 100) * (cv.height - 6) - 3;
+        pts.forEach((val, idx) => {
+          const x = (idx / (pts.length - 1)) * cv.width;
+          const y = cv.height - (Math.min(100, Math.max(0, val)) / 100) * (cv.height - 8) - 4;
           if (idx === 0) cx.moveTo(x, y); else cx.lineTo(x, y);
         });
         cx.strokeStyle = stroke;
@@ -1114,11 +1137,12 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
     }
 
     if (!tmPaused && activeTab === 'sysmon') {
+      const nextDelay = tmCpuHist.length < 2 ? 650 : 3000;
       tmTimer = window.setTimeout(() => {
         if (activeTab === 'sysmon' && root.classList.contains('active') && !tmPaused) {
           renderSysMon(false);
         }
-      }, 3000);
+      }, nextDelay);
     }
   }
 

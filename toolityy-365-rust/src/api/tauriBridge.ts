@@ -466,7 +466,7 @@ export const rustApi = {
   // Native Dialogs (always anchor to real user folder so Linux AppImage never opens /tmp/.mount_...)
   pickFile: async (filters?: { name: string; extensions: string[] }[], multiple = false, startDir?: string): Promise<string[]> => {
     const defaultPath = await resolveDialogDefaultPath(startDir);
-    const res = await open({ multiple, directory: false, filters, defaultPath });
+    const res = await open({ title: multiple ? 'Ouvrir des fichiers' : 'Ouvrir un fichier', multiple, directory: false, filters, defaultPath });
     if (!res) return [];
     const arr = Array.isArray(res) ? res : [res];
     if (arr[0]) rememberDialogDirFromFile(arr[0]);
@@ -474,7 +474,7 @@ export const rustApi = {
   },
   pickFolder: async (startDir?: string): Promise<string | null> => {
     const defaultPath = await resolveDialogDefaultPath(startDir);
-    const res = await open({ multiple: false, directory: true, defaultPath });
+    const res = await open({ title: 'Choisir un dossier', multiple: false, directory: true, defaultPath });
     if (typeof res === 'string') {
       cachedLastDir = res;
       return res;
@@ -483,7 +483,7 @@ export const rustApi = {
   },
   saveFilePath: async (defaultNameOrPath: string, filters?: { name: string; extensions: string[] }[]): Promise<string | null> => {
     const resolved = await resolveDialogDefaultPath(defaultNameOrPath);
-    const picked = await save({ defaultPath: resolved, filters });
+    const picked = await save({ title: 'Enregistrer sous', defaultPath: resolved, filters });
     if (typeof picked === 'string' && picked.trim()) {
       rememberDialogDirFromFile(picked);
       return picked;

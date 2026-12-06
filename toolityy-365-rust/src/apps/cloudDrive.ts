@@ -145,7 +145,7 @@ export function mountCloudDrive(
               </div>
               <div class="t-row">
                 <input class="t-input" id="clSearch" value="${esc(searchQ)}" placeholder="🔍 Filtrer…" style="width:180px;padding:5px 9px;font-size:0.8rem;" />
-                <button type="button" class="t-btn t-btn-sm" id="clOpenWinBtn" title="Ouvrir dans l’Explorateur Windows">📁 Windows</button>
+                <button type="button" class="t-btn t-btn-sm" id="clOpenWinBtn" title="Ouvrir dans l’explorateur de fichiers">📁 Dossier</button>
               </div>
             </div>
 

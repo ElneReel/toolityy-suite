@@ -11,6 +11,7 @@ import { mountMediaServerView } from './apps/mediaServer';
 import { mountQuickDropView } from './apps/quickDrop';
 import { mountRustToolbox, ToolboxController } from './apps/toolbox';
 import { applySuiteLanguage, getUiStrings, installTranslatedContextMenu, SUITE_LANGS } from './utils/i18n';
+import { normalizeSavePath } from './utils/pathFormat';
 import { GIRLY_SVG_ICONS, GIRLY_TILE_STYLES, type SuiteThemeMode } from './utils/girlyIcons';
 import { openTemplatesGalleryModal, syncSoutienCatalogOnline } from './utils/officeTemplates';
 import { analyzeMailSafety } from './utils/securityAudit';
@@ -115,10 +116,8 @@ async function desktopDownloadBlob(blob: Blob, filename = 'document'): Promise<b
       showToast('Enregistrement annulé.');
       return false;
     }
-    // Linux GTK save dialogs may omit the extension when user types a custom name
-    if (ext && !outPath.toLowerCase().endsWith(`.${ext}`)) {
-      outPath = `${outPath}.${ext}`;
-    }
+    // Normalize duplicated trailing extensions (e.g. .png.png from Linux GTK dialogs) and ensure expected extension
+    outPath = normalizeSavePath(outPath, ext);
     const b64 = await blobToBase64(blob);
     await rustApi.writeBase64File(outPath, b64);
     const parts = outPath.split(/[\\/]/);
@@ -679,6 +678,16 @@ function dispatchToInput(inp: HTMLInputElement | null, bytes: Uint8Array, name: 
   inp.dispatchEvent(new Event('change', { bubbles: true }));
 }
 
+function dispatchMultiToInput(inp: HTMLInputElement | null, items: { bytes: Uint8Array; name: string; mime: string }[]) {
+  if (!inp || !items.length) return;
+  const dt = new DataTransfer();
+  for (const item of items) {
+    dt.items.add(new File([item.bytes.buffer as ArrayBuffer], item.name, { type: item.mime }));
+  }
+  inp.files = dt.files;
+  inp.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
 async function routeOpenedFile(payload: FileReadDto) {
   const ext = (payload.name.split('.').pop() || '').toLowerCase();
   if (ext === 'docx') return loadDocxFile(payload.path);
@@ -729,8 +738,27 @@ document.getElementById('topThemeBtn')!.addEventListener('click', async () => {
 document.getElementById('topOpenFileBtn')!.addEventListener('click', async () => {
   const picked = await rustApi.pickFile([
     { name: 'Tous fichiers pris en charge', extensions: ['pdf', 'docx', 'xlsx', 'pptx', 'csv', 'txt', 'md', 'eml', 'ics', 'vcf', 'png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg', 'mp4', 'mkv', 'webm', 'avi', 'mov', 'mp3', 'wav', 'flac', 'm4a', 't365enc'] }
-  ]);
-  if (picked[0]) await routeOpenedFile(await rustApi.readFileDirect(picked[0]));
+  ], true);
+  if (!picked.length) return;
+  const pdfPaths = picked.filter((p) => p.toLowerCase().endsWith('.pdf'));
+  const otherPaths = picked.filter((p) => !p.toLowerCase().endsWith('.pdf'));
+  if (pdfPaths.length > 1) {
+    const payloads = await Promise.all(pdfPaths.map((p) => rustApi.readFileDirect(p)));
+    switchApp('pdf');
+    window.setTimeout(() => {
+      dispatchMultiToInput(
+        document.getElementById('psInput') as HTMLInputElement | null,
+        payloads.map((f) => ({ bytes: base64ToUint8(f.base64), name: f.name, mime: 'application/pdf' }))
+      );
+    }, 100);
+    for (const op of otherPaths) {
+      await routeOpenedFile(await rustApi.readFileDirect(op));
+    }
+    return;
+  }
+  for (const fp of picked) {
+    await routeOpenedFile(await rustApi.readFileDirect(fp));
+  }
 });
 
 // =========================================================================
@@ -738,11 +766,15 @@ document.getElementById('topOpenFileBtn')!.addEventListener('click', async () =>
 // =========================================================================
 async function triggerUpdateInstall(url: string) {
   if (!url) return;
+  const sUpdMsg = document.getElementById('sUpdMsg');
+  if (sUpdMsg) sUpdMsg.textContent = '⏳ Téléchargement et lancement de la mise à jour…';
   showToast('Téléchargement de la mise à jour en cours…');
   try {
     await rustApi.updaterDownloadAndRun(url);
+    if (sUpdMsg) sUpdMsg.textContent = '✅ Mise à jour lancée ! Suivez les étapes à l’écran.';
     showToast('Installeur de mise à jour lancé ! Suivez les étapes à l’écran.');
   } catch (err) {
+    if (sUpdMsg) sUpdMsg.textContent = '❌ ' + String(err);
     showToast('Impossible de télécharger la mise à jour : ' + String(err));
   }
 }
@@ -3161,18 +3193,24 @@ async function renderSettingsView() {
     { title: '🎬 Vidéos & Musique', items: exts.filter((e) => e.cat === 'media') }
   ];
 
+  const isWin = info.platform === 'windows';
+  const osChoiceBtn = isWin ? '🪟 Choisir dans Windows' : '⚙️ Choisir sur ce système';
+  const osTitleIcon = isWin ? '🪟' : '⚙️';
+  const osFormatsReady = isWin ? 'Formats prêts dans Windows !' : 'Formats prêts sur ce système !';
+  const osSettingsOpened = isWin ? 'Paramètres Windows ouverts.' : 'Paramètres système ouverts.';
+
   v.innerHTML = `
     <div style="display:flex;flex-direction:column;gap:16px;max-width:980px;">
       <!-- DEFAULT APPS -->
       <div class="t-card" style="border:2px solid var(--t-accent);">
         <div class="t-between" style="margin-bottom:10px;">
           <div>
-            <h3 style="margin:0 0 4px;">🪟 Ouvrir automatiquement vos fichiers avec Toolityy Suite</h3>
+            <h3 style="margin:0 0 4px;">${osTitleIcon} Ouvrir automatiquement vos fichiers avec Toolityy Suite</h3>
             <p class="t-muted" style="margin:0;">Définissez Toolityy Suite comme lecteur par défaut pour vos PDF, documents, photos, vidéos et musiques.</p>
           </div>
           <div class="t-row">
             <button type="button" class="t-btn" id="sReg">⚡ Préparer les formats</button>
-            <button type="button" class="t-btn t-btn-primary" id="sWinDef">🪟 Choisir dans Windows</button>
+            <button type="button" class="t-btn t-btn-primary" id="sWinDef">${osChoiceBtn}</button>
           </div>
         </div>
         <div class="t-grid-3">${groups.map((g) => `<div style="padding:10px;border-radius:9px;background:var(--t-surface-2);border:1px solid var(--t-border);"><strong style="font-size:0.83rem;display:block;margin-bottom:5px;">${g.title}</strong><div class="t-row" style="gap:4px;">${g.items.map((x) => `<span style="font-size:0.74rem;padding:2px 6px;border-radius:6px;background:var(--t-surface);border:1px solid var(--t-border);">${esc(x.ext)}</span>`).join('')}</div></div>`).join('')}</div>
@@ -3263,18 +3301,24 @@ async function renderSettingsView() {
 
   v.querySelector('#sReg')!.addEventListener('click', async () => {
     const r = await rustApi.registerDefaultApps();
-    v.querySelector('#sDefMsg')!.textContent = r.ok ? `✅ ${r.registeredCount} formats prêts dans Windows !` : 'Impossible d’enregistrer les formats.';
-    showToast('Formats prêts dans Windows !');
+    v.querySelector('#sDefMsg')!.textContent = r.ok ? `✅ ${r.registeredCount} ${osFormatsReady.replace(/^Formats /, 'formats ')}` : 'Impossible d’enregistrer les formats.';
+    showToast(osFormatsReady);
   });
-  v.querySelector('#sWinDef')!.addEventListener('click', async () => { await rustApi.openDefaultAppsSettings(); showToast('Paramètres Windows ouverts.'); });
+  v.querySelector('#sWinDef')!.addEventListener('click', async () => { await rustApi.openDefaultAppsSettings(); showToast(osSettingsOpened); });
   v.querySelector('#sAutoUpd')!.addEventListener('change', async (e) => { appSettings.autoCheckUpdates = (e.target as HTMLInputElement).checked; await rustApi.storeSet('settings', appSettings); });
   v.querySelector('#sAutoFont')!.addEventListener('change', async (e) => { appSettings.autoDownloadFonts = (e.target as HTMLInputElement).checked; await rustApi.storeSet('settings', appSettings); });
   v.querySelector('#sCheckUpd')!.addEventListener('click', async () => {
-    v.querySelector('#sUpdMsg')!.textContent = '⏳ Vérification sur toolityy.com…';
+    const msgEl = v.querySelector('#sUpdMsg')!;
+    msgEl.textContent = '⏳ Vérification sur toolityy.com…';
     updateInfo = await rustApi.updaterCheck();
-    if (!updateInfo.online) v.querySelector('#sUpdMsg')!.textContent = 'Serveur injoignable (vérifiez votre connexion Internet).';
-    else if (updateInfo.updateAvailable) showUpdatePopup(updateInfo);
-    else v.querySelector('#sUpdMsg')!.textContent = `✓ Vous avez déjà la dernière version (v${updateInfo.currentVersion}).`;
+    if (!updateInfo.online) {
+      msgEl.textContent = 'Serveur injoignable (vérifiez votre connexion Internet).';
+    } else if (updateInfo.updateAvailable) {
+      msgEl.textContent = `✨ Version ${updateInfo.latestVersion} disponible !`;
+      showUpdatePopup(updateInfo);
+    } else {
+      msgEl.textContent = `✓ Vous avez déjà la dernière version (v${updateInfo.currentVersion}).`;
+    }
   });
   v.querySelector('#sInstUpd')?.addEventListener('click', () => updateInfo && triggerUpdateInstall(updateInfo.downloadUrl));
   v.querySelector('#sDlAllFonts')!.addEventListener('click', async () => {

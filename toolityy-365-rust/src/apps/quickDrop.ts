@@ -159,7 +159,7 @@ export function mountQuickDropView(
                     </div>
                     <div class="t-row">
                       <button type="button" class="t-btn t-btn-primary t-btn-sm" data-qd-open="${i}">▶ Ouvrir</button>
-                      <button type="button" class="t-btn t-btn-sm" data-qd-show="${i}" title="Voir dans Windows Explorer">📂</button>
+                      <button type="button" class="t-btn t-btn-sm" data-qd-show="${i}" title="Ouvrir le dossier dans l’explorateur de fichiers">📂</button>
                     </div>
                   </div>
                 `).join('')

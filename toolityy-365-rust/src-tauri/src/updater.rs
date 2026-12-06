@@ -325,8 +325,38 @@ pub fn download_and_launch_update(download_url: &str) -> Result<String, String> 
     {
         if ext == "AppImage" {
             let _ = Command::new("chmod").args(["+x", &dest.to_string_lossy()]).status();
+            // If running from an AppImage, try replacing it in-place or launch the downloaded AppImage directly.
+            let target_launch = if let Some(current_appimage) = std::env::var_os("APPIMAGE") {
+                let current_path = std::path::PathBuf::from(current_appimage);
+                let staging = current_path.with_extension("AppImage.new");
+                if fs::copy(&dest, &staging).is_ok() {
+                    let _ = Command::new("chmod").args(["+x", &staging.to_string_lossy()]).status();
+                    if fs::rename(&staging, &current_path).is_ok() {
+                        current_path
+                    } else {
+                        let _ = fs::remove_file(&staging);
+                        dest.clone()
+                    }
+                } else {
+                    dest.clone()
+                }
+            } else {
+                dest.clone()
+            };
+            Command::new(&target_launch)
+                .spawn()
+                .map_err(|e| format!("Impossible de lancer la nouvelle AppImage : {}", e))?;
+        } else if ext == "deb" {
+            Command::new("pkexec")
+                .args(["dpkg", "-i", &dest.to_string_lossy()])
+                .spawn()
+                .or_else(|_| Command::new("xdg-open").arg(&dest).spawn())
+                .map_err(|e| format!("Impossible d’installer le paquet .deb : {}", e))?;
+        } else {
+            Command::new(&dest)
+                .spawn()
+                .map_err(|e| format!("Impossible de lancer la mise à jour : {}", e))?;
         }
-        let _ = Command::new("xdg-open").arg(&dest).spawn();
     }
 
     Ok(dest.to_string_lossy().to_string())

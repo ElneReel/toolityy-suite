@@ -845,13 +845,25 @@ async fn video_detect_speech(input_path: String) -> Result<Vec<media_server::Spe
 }
 
 #[tauri::command]
-fn updater_check() -> updater::UpdateCheckResult {
-    updater::check_for_updates()
+async fn updater_check() -> updater::UpdateCheckResult {
+    tauri::async_runtime::spawn_blocking(updater::check_for_updates)
+        .await
+        .unwrap_or_else(|_| updater::UpdateCheckResult {
+            current_version: env!("CARGO_PKG_VERSION").to_string(),
+            latest_version: env!("CARGO_PKG_VERSION").to_string(),
+            update_available: false,
+            notes: String::new(),
+            released_at: String::new(),
+            download_url: String::new(),
+            online: false,
+        })
 }
 
 #[tauri::command]
-fn updater_download_and_run(download_url: String) -> Result<String, String> {
-    updater::download_and_launch_update(&download_url)
+async fn updater_download_and_run(download_url: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || updater::download_and_launch_update(&download_url))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

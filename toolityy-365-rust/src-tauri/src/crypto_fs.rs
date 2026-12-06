@@ -520,15 +520,36 @@ pub fn get_task_manager_snapshot(include_gpu: bool) -> TaskManagerSnapshot {
     let mut procs: Vec<ProcessDto> = sys
         .processes()
         .iter()
-        .map(|(pid, p)| {
+        .filter_map(|(pid, p)| {
             let raw_cpu = p.cpu_usage() / cpu_cores as f32;
-            ProcessDto {
+            let cpu = if raw_cpu.is_finite() { ((raw_cpu * 10.0).round() / 10.0).max(0.0) } else { 0.0 };
+            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+            let mut mem = p.memory();
+            #[cfg(target_os = "linux")]
+            if mem == 0 {
+                if let Ok(status_txt) = std::fs::read_to_string(format!("/proc/{}/status", pid.as_u32())) {
+                    for line in status_txt.lines() {
+                        if let Some(rest) = line.strip_prefix("VmRSS:") {
+                            if let Some(kb_str) = rest.split_whitespace().next() {
+                                if let Ok(kb) = kb_str.parse::<u64>() {
+                                    mem = kb * 1024;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            if mem == 0 && cpu == 0.0 {
+                return None;
+            }
+            Some(ProcessDto {
                 pid: pid.as_u32(),
                 name: p.name().to_string_lossy().to_string(),
-                cpu: if raw_cpu.is_finite() { ((raw_cpu * 10.0).round() / 10.0).max(0.0) } else { 0.0 },
-                memory_bytes: p.memory(),
+                cpu,
+                memory_bytes: mem,
                 status: format!("{:?}", p.status()),
-            }
+            })
         })
         .collect();
     let process_count = procs.len();

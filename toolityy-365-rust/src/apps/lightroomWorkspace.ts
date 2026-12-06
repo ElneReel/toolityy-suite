@@ -67,10 +67,10 @@ function fmtBytes(n: number): string {
 }
 
 function dirnameOf(p: string): string {
-  const norm = p.replace(/\//g, '\\');
-  const idx = norm.lastIndexOf('\\');
-  if (idx <= 0) return '';
-  const dir = norm.slice(0, idx);
+  const idx = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
+  if (idx < 0) return '';
+  if (idx === 0 && p.startsWith('/')) return '/';
+  const dir = p.slice(0, idx);
   return dir.endsWith(':') ? `${dir}\\` : dir;
 }
 
@@ -293,7 +293,7 @@ export function mountLightroomWorkspace(
             <button class="t-btn t-btn-sm" id="lrUpDirBtn" title="Dossier parent">${ICONS.up}</button>
             <div class="lr-breadcrumbs" id="lrBreadcrumbs"></div>
             <button class="t-btn t-btn-sm" id="lrRefreshDirBtn" title="Actualiser le dossier">${ICONS.refresh}</button>
-            <button class="t-btn t-btn-sm" id="lrRevealDirBtn" title="Ouvrir dans l’Explorateur Windows">Ouvrir dossier</button>
+            <button class="t-btn t-btn-sm" id="lrRevealDirBtn" title="Ouvrir dans l’explorateur de fichiers">Ouvrir dossier</button>
           </div>
 
           <div class="lr-filter-bar">
