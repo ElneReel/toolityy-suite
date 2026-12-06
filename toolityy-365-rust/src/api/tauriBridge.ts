@@ -6,6 +6,46 @@ export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
 }
 
+let cachedUserDocsDir: string | null = null;
+let cachedLastDir: string | null = null;
+
+function isAbsoluteOsPath(p: string): boolean {
+  return /^[a-zA-Z]:[\\/]/.test(p) || p.startsWith('/') || p.startsWith('\\\\');
+}
+
+function joinOsPath(dir: string, name: string): string {
+  const sep = dir.includes('\\') && !dir.startsWith('/') ? '\\' : '/';
+  return dir.endsWith(sep) ? `${dir}${name}` : `${dir}${sep}${name}`;
+}
+
+function rememberDialogDirFromFile(filePath: string) {
+  const idx = Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\'));
+  if (idx > 0) {
+    const dir = filePath.slice(0, idx);
+    if (!dir.includes('/.mount_')) {
+      cachedLastDir = dir.endsWith(':') ? `${dir}\\` : dir;
+    }
+  }
+}
+
+async function resolveDialogDefaultPath(nameOrPath?: string): Promise<string | undefined> {
+  if (nameOrPath && isAbsoluteOsPath(nameOrPath)) return nameOrPath;
+  if (!cachedUserDocsDir && isTauriRuntime()) {
+    try {
+      const info = await invoke<SysInfo>('sys_info');
+      if (info?.documentsDir && !info.documentsDir.includes('/.mount_')) {
+        cachedUserDocsDir = info.documentsDir;
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  const baseDir = cachedLastDir || cachedUserDocsDir || undefined;
+  if (!baseDir) return nameOrPath || undefined;
+  if (!nameOrPath) return baseDir;
+  return joinOsPath(baseDir, nameOrPath);
+}
+
 export interface SysInfo {
   version: string;
   platform: string;
@@ -423,18 +463,32 @@ export const rustApi = {
   takeStartupFile: () => invoke<FileReadDto | null>('sys_take_startup_file'),
   openExternal: (url: string) => openUrl(url),
 
-  // Native Dialogs
-  pickFile: async (filters?: { name: string; extensions: string[] }[], multiple = false): Promise<string[]> => {
-    const res = await open({ multiple, directory: false, filters });
+  // Native Dialogs (always anchor to real user folder so Linux AppImage never opens /tmp/.mount_...)
+  pickFile: async (filters?: { name: string; extensions: string[] }[], multiple = false, startDir?: string): Promise<string[]> => {
+    const defaultPath = await resolveDialogDefaultPath(startDir);
+    const res = await open({ multiple, directory: false, filters, defaultPath });
     if (!res) return [];
-    return Array.isArray(res) ? res : [res];
+    const arr = Array.isArray(res) ? res : [res];
+    if (arr[0]) rememberDialogDirFromFile(arr[0]);
+    return arr;
   },
-  pickFolder: async (): Promise<string | null> => {
-    const res = await open({ multiple: false, directory: true });
-    return typeof res === 'string' ? res : null;
+  pickFolder: async (startDir?: string): Promise<string | null> => {
+    const defaultPath = await resolveDialogDefaultPath(startDir);
+    const res = await open({ multiple: false, directory: true, defaultPath });
+    if (typeof res === 'string') {
+      cachedLastDir = res;
+      return res;
+    }
+    return null;
   },
-  saveFilePath: async (defaultPath: string, filters?: { name: string; extensions: string[] }[]): Promise<string | null> => {
-    return await save({ defaultPath, filters });
+  saveFilePath: async (defaultNameOrPath: string, filters?: { name: string; extensions: string[] }[]): Promise<string | null> => {
+    const resolved = await resolveDialogDefaultPath(defaultNameOrPath);
+    const picked = await save({ defaultPath: resolved, filters });
+    if (typeof picked === 'string' && picked.trim()) {
+      rememberDialogDirFromFile(picked);
+      return picked;
+    }
+    return null;
   },
 
   // HIGH-PERFORMANCE RUST ENGINES (Calc + .docx / .xlsx / .pptx!)

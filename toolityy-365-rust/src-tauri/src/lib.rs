@@ -47,6 +47,11 @@ struct FileReadDto {
 fn sys_info() -> SysInfoDto {
     let exe = std::env::current_exe().unwrap_or_default();
     let install_dir = exe.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+    let docs = dirs::document_dir()
+        .or_else(dirs::download_dir)
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let _ = fs::create_dir_all(&docs);
     SysInfoDto {
         version: env!("CARGO_PKG_VERSION").into(),
         platform: std::env::consts::OS.into(),
@@ -54,7 +59,7 @@ fn sys_info() -> SysInfoDto {
         exe_path: exe.to_string_lossy().to_string(),
         appdata_dir: store::get_appdata_root().to_string_lossy().to_string(),
         install_dir,
-        documents_dir: dirs::document_dir().unwrap_or_default().to_string_lossy().to_string(),
+        documents_dir: docs.to_string_lossy().to_string(),
     }
 }
 
@@ -95,8 +100,10 @@ fn sys_monitor() -> crypto_fs::SystemMonitorDto {
 }
 
 #[tauri::command]
-fn sys_task_manager(include_gpu: bool) -> crypto_fs::TaskManagerSnapshot {
-    crypto_fs::get_task_manager_snapshot(include_gpu)
+async fn sys_task_manager(include_gpu: bool) -> Result<crypto_fs::TaskManagerSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || crypto_fs::get_task_manager_snapshot(include_gpu))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -286,8 +293,14 @@ fn fs_read_direct(file_path: String) -> Result<FileReadDto, String> {
 #[tauri::command]
 fn fs_write_base64(file_path: String, base64_data: String) -> Result<u64, String> {
     let bytes = B64.decode(base64_data).map_err(|e| e.to_string())?;
-    fs::write(&file_path, &bytes).map_err(|e| e.to_string())?;
-    let name = Path::new(&file_path).file_name().and_then(|s| s.to_str()).unwrap_or("fichier");
+    let target = Path::new(&file_path);
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    fs::write(target, &bytes).map_err(|e| format!("Écriture impossible dans {} : {}", file_path, e))?;
+    let name = target.file_name().and_then(|s| s.to_str()).unwrap_or("fichier");
     store::add_recent_file(&file_path, name, bytes.len() as u64);
     Ok(bytes.len() as u64)
 }

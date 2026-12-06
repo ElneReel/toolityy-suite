@@ -492,10 +492,13 @@ pub fn get_task_manager_snapshot(include_gpu: bool) -> TaskManagerSnapshot {
     let total_mem = sys.total_memory();
     let used_mem = sys.used_memory();
     let mem_pct = if total_mem > 0 { (used_mem * 100) / total_mem } else { 0 };
+    let safe_pct = |v: f32| -> f32 {
+        if v.is_finite() { ((v * 10.0).round() / 10.0).clamp(0.0, 100.0) } else { 0.0 }
+    };
     let cpu_model = sys.cpus().first().map(|c| c.brand().trim().to_string()).unwrap_or_else(|| "Processeur".into());
     let cpu_freq_mhz = sys.cpus().first().map(|c| c.frequency()).unwrap_or(0);
-    let cpu_per_core: Vec<f32> = sys.cpus().iter().map(|c| (c.cpu_usage() * 10.0).round() / 10.0).collect();
-    let cpu_usage_pct = (sys.global_cpu_usage() * 10.0).round() / 10.0;
+    let cpu_per_core: Vec<f32> = sys.cpus().iter().map(|c| safe_pct(c.cpu_usage())).collect();
+    let cpu_usage_pct = safe_pct(sys.global_cpu_usage());
     let cpu_cores = sys.cpus().len().max(1);
 
     let disks_info = Disks::new_with_refreshed_list();
@@ -517,12 +520,15 @@ pub fn get_task_manager_snapshot(include_gpu: bool) -> TaskManagerSnapshot {
     let mut procs: Vec<ProcessDto> = sys
         .processes()
         .iter()
-        .map(|(pid, p)| ProcessDto {
-            pid: pid.as_u32(),
-            name: p.name().to_string_lossy().to_string(),
-            cpu: ((p.cpu_usage() / cpu_cores as f32) * 10.0).round() / 10.0,
-            memory_bytes: p.memory(),
-            status: format!("{:?}", p.status()),
+        .map(|(pid, p)| {
+            let raw_cpu = p.cpu_usage() / cpu_cores as f32;
+            ProcessDto {
+                pid: pid.as_u32(),
+                name: p.name().to_string_lossy().to_string(),
+                cpu: if raw_cpu.is_finite() { ((raw_cpu * 10.0).round() / 10.0).max(0.0) } else { 0.0 },
+                memory_bytes: p.memory(),
+                status: format!("{:?}", p.status()),
+            }
         })
         .collect();
     let process_count = procs.len();

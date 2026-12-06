@@ -56,10 +56,12 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
       <button type="button" class="tb-tab" data-tb="rename">🏷️ Renommer</button>
       <button type="button" class="tb-tab" data-tb="hash">🔎 Vérifier un fichier</button>
       <button type="button" class="tb-tab" data-tb="clip">📋 Copier-coller</button>
+      <button type="button" class="tb-tab" data-tb="qrcode">📱 QR Code Libre</button>
       <button type="button" class="tb-tab" data-tb="exif">🧹 Infos photo / vidéo</button>
       <button type="button" class="tb-tab" data-tb="idphoto">🪪 Photo d’identité</button>
     </div>
-    <div id="tbPane-vault" class="tb-pane"></div>
+    <div id="tbPane-sysmon" class="tb-pane"></div>
+    <div id="tbPane-vault" class="tb-pane" style="display:none;"></div>
     <div id="tbPane-crypto" class="tb-pane" style="display:none;"></div>
     <div id="tbPane-dups" class="tb-pane" style="display:none;"></div>
     <div id="tbPane-disk" class="tb-pane" style="display:none;"></div>
@@ -67,7 +69,7 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
     <div id="tbPane-rename" class="tb-pane" style="display:none;"></div>
     <div id="tbPane-hash" class="tb-pane" style="display:none;"></div>
     <div id="tbPane-clip" class="tb-pane" style="display:none;"></div>
-    <div id="tbPane-sysmon" class="tb-pane" style="display:none;"></div>
+    <div id="tbPane-qrcode" class="tb-pane" style="display:none;"></div>
     <div id="tbPane-exif" class="tb-pane" style="display:none;"></div>
     <div id="tbPane-idphoto" class="tb-pane" style="display:none;"></div>
   `;
@@ -106,6 +108,7 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
     if (tab === 'rename') renderRename();
     if (tab === 'hash') renderHash();
     if (tab === 'clip') renderClip();
+    if (tab === 'qrcode') renderQrStudio();
     if (tab === 'sysmon') renderSysMon();
     if (tab === 'exif' && !exifMounted) {
       exifMounted = true;
@@ -760,22 +763,195 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
     }));
   }
 
+  function renderQrStudio() {
+    const pane = $('#tbPane-qrcode');
+    if (pane.dataset.mounted === '1') return;
+    pane.dataset.mounted = '1';
+    pane.innerHTML = `
+      <div class="t-grid-2">
+        <div class="t-card" style="display:flex;flex-direction:column;gap:10px;">
+          <h3 style="margin:0;">📱 Générateur de QR Code Libre (Sans expiration)</h3>
+          <p class="t-muted" style="margin:0;font-size:0.8rem;">Créez des QR codes permanents 100 % hors-ligne pour un site web, un texte libre, un accès Wi-Fi invité ou une carte de visite vCard.</p>
+          <div class="t-row" style="gap:6px;">
+            <button type="button" class="t-btn t-btn-sm t-btn-primary" data-qrmode="text">🔗 Lien / Texte</button>
+            <button type="button" class="t-btn t-btn-sm" data-qrmode="wifi">📶 Wi-Fi Invité</button>
+            <button type="button" class="t-btn t-btn-sm" data-qrmode="vcard">👤 Contact vCard</button>
+          </div>
+
+          <div id="qrFieldsText">
+            <label class="t-label">URL ou texte à encoder</label>
+            <textarea class="t-input" id="qrTextInp" rows="3" placeholder="https://toolityy.com">https://toolityy.com</textarea>
+          </div>
+
+          <div id="qrFieldsWifi" style="display:none;flex-direction:column;gap:8px;">
+            <label class="t-label">Nom du réseau Wi-Fi (SSID)<input class="t-input" id="qrWifiSsid" placeholder="Mon_Wifi_Maison" /></label>
+            <label class="t-label">Mot de passe Wi-Fi<input class="t-input" id="qrWifiPass" placeholder="MotDePasse123" /></label>
+            <label class="t-label">Sécurité
+              <select class="t-select" id="qrWifiSec"><option value="WPA">WPA / WPA2 / WPA3</option><option value="WEP">WEP</option><option value="nopass">Ouvert (sans mot de passe)</option></select>
+            </label>
+          </div>
+
+          <div id="qrFieldsVcard" style="display:none;flex-direction:column;gap:8px;">
+            <label class="t-label">Nom complet<input class="t-input" id="qrVcName" placeholder="Camille Martin" /></label>
+            <label class="t-label">Téléphone<input class="t-input" id="qrVcPhone" placeholder="+33 6 12 34 56 78" /></label>
+            <label class="t-label">E-mail<input class="t-input" id="qrVcEmail" placeholder="contact@exemple.fr" /></label>
+          </div>
+
+          <div class="t-row" style="gap:10px;flex-wrap:wrap;">
+            <label style="font-size:0.78rem;display:flex;align-items:center;gap:6px;">Couleur <input type="color" id="qrFgCol" value="#1c1917" /></label>
+            <label style="font-size:0.78rem;display:flex;align-items:center;gap:6px;">Fond <input type="color" id="qrBgCol" value="#ffffff" /></label>
+            <label style="font-size:0.78rem;display:flex;align-items:center;gap:6px;">Taille
+              <select class="t-select" id="qrSizeSel" style="width:auto;padding:3px 7px;">
+                <option value="256">256 px</option>
+                <option value="512" selected>512 px (HD)</option>
+                <option value="1024">1024 px (Impression)</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="t-row" style="gap:8px;margin-top:4px;">
+            <button type="button" class="t-btn t-btn-primary" id="qrDlPngBtn">⬇ Exporter PNG HD</button>
+            <button type="button" class="t-btn" id="qrDlSvgBtn">⬇ Exporter SVG</button>
+            <button type="button" class="t-btn" id="qrCopyPayloadBtn">📋 Copier le contenu</button>
+          </div>
+        </div>
+
+        <div class="t-card" style="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;">
+          <div id="qrPreviewWrap" style="padding:18px;border-radius:14px;background:#ffffff;border:1px solid var(--t-border);box-shadow:0 8px 24px rgba(0,0,0,0.08);">
+            <canvas id="qrPreviewCanvas" width="260" height="260" style="display:block;width:240px;height:240px;"></canvas>
+          </div>
+          <div id="qrPreviewNote" class="t-mono t-muted" style="font-size:0.74rem;max-width:340px;text-align:center;word-break:break-all;"></div>
+        </div>
+      </div>
+    `;
+
+    let qrMode: 'text' | 'wifi' | 'vcard' = 'text';
+
+    const getQrPayload = (): string => {
+      if (qrMode === 'wifi') {
+        const ssid = (pane.querySelector<HTMLInputElement>('#qrWifiSsid')?.value || '').replace(/([\\;,:"])/g, '\\$1');
+        const pass = (pane.querySelector<HTMLInputElement>('#qrWifiPass')?.value || '').replace(/([\\;,:"])/g, '\\$1');
+        const sec = pane.querySelector<HTMLSelectElement>('#qrWifiSec')?.value || 'WPA';
+        return `WIFI:T:${sec};S:${ssid};P:${pass};;`;
+      }
+      if (qrMode === 'vcard') {
+        const n = pane.querySelector<HTMLInputElement>('#qrVcName')?.value.trim() || '';
+        const tel = pane.querySelector<HTMLInputElement>('#qrVcPhone')?.value.trim() || '';
+        const em = pane.querySelector<HTMLInputElement>('#qrVcEmail')?.value.trim() || '';
+        return `BEGIN:VCARD\nVERSION:3.0\nFN:${n}\nTEL:${tel}\nEMAIL:${em}\nEND:VCARD`;
+      }
+      return pane.querySelector<HTMLTextAreaElement>('#qrTextInp')?.value.trim() || 'https://toolityy.com';
+    };
+
+    const drawQrOnCanvas = (targetCanvas: HTMLCanvasElement, sizePx: number) => {
+      const payload = getQrPayload();
+      const fg = pane.querySelector<HTMLInputElement>('#qrFgCol')?.value || '#1c1917';
+      const bg = pane.querySelector<HTMLInputElement>('#qrBgCol')?.value || '#ffffff';
+      targetCanvas.width = sizePx;
+      targetCanvas.height = sizePx;
+      const ctx = targetCanvas.getContext('2d')!;
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, sizePx, sizePx);
+
+      const QRLib = (window as any).QRCode;
+      if (!QRLib) {
+        ctx.fillStyle = fg;
+        ctx.font = '14px sans-serif';
+        ctx.fillText('Moteur QR indisponible', 20, sizePx / 2);
+        return null;
+      }
+      const tmp = document.createElement('div');
+      tmp.style.display = 'none';
+      document.body.appendChild(tmp);
+      let qrInst: any = null;
+      try {
+        qrInst = new QRLib(tmp, { text: payload, width: sizePx, height: sizePx, colorDark: fg, colorLight: bg, correctLevel: QRLib.CorrectLevel?.M ?? 0 });
+        const srcCanvas = tmp.querySelector('canvas');
+        if (srcCanvas) {
+          const pad = Math.round(sizePx * 0.06);
+          ctx.imageSmoothingEnabled = false;
+          ctx.drawImage(srcCanvas, pad, pad, sizePx - pad * 2, sizePx - pad * 2);
+        }
+      } finally {
+        tmp.remove();
+      }
+      return { payload, fg, bg, qrInst };
+    };
+
+    const refreshPreview = () => {
+      const cv = pane.querySelector<HTMLCanvasElement>('#qrPreviewCanvas');
+      if (!cv) return;
+      const info = drawQrOnCanvas(cv, 260);
+      const wrap = pane.querySelector<HTMLElement>('#qrPreviewWrap');
+      if (wrap && info) wrap.style.background = info.bg;
+      const note = pane.querySelector<HTMLElement>('#qrPreviewNote');
+      if (note && info) note.textContent = info.payload.slice(0, 140) + (info.payload.length > 140 ? '…' : '');
+    };
+
+    pane.querySelectorAll<HTMLButtonElement>('[data-qrmode]').forEach((b) => {
+      b.addEventListener('click', () => {
+        qrMode = (b.dataset.qrmode || 'text') as any;
+        pane.querySelectorAll('[data-qrmode]').forEach((x) => x.classList.toggle('t-btn-primary', x === b));
+        pane.querySelector<HTMLElement>('#qrFieldsText')!.style.display = qrMode === 'text' ? 'block' : 'none';
+        pane.querySelector<HTMLElement>('#qrFieldsWifi')!.style.display = qrMode === 'wifi' ? 'flex' : 'none';
+        pane.querySelector<HTMLElement>('#qrFieldsVcard')!.style.display = qrMode === 'vcard' ? 'flex' : 'none';
+        refreshPreview();
+      });
+    });
+
+    pane.querySelectorAll('input, textarea, select').forEach((el) => el.addEventListener('input', refreshPreview));
+
+    pane.querySelector('#qrDlPngBtn')?.addEventListener('click', async () => {
+      const sz = Number(pane.querySelector<HTMLSelectElement>('#qrSizeSel')?.value || 512);
+      const out = document.createElement('canvas');
+      drawQrOnCanvas(out, sz);
+      const blob = await new Promise<Blob | null>((res) => out.toBlob(res, 'image/png'));
+      if (blob) await studioHelpers.downloadBlob(blob, `qrcode-toolityy-${sz}px.png`);
+    });
+
+    pane.querySelector('#qrDlSvgBtn')?.addEventListener('click', async () => {
+      const sz = Number(pane.querySelector<HTMLSelectElement>('#qrSizeSel')?.value || 512);
+      const out = document.createElement('canvas');
+      const info = drawQrOnCanvas(out, sz);
+      if (!info) return;
+      const dataUrl = out.toDataURL('image/png');
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${sz}" height="${sz}" viewBox="0 0 ${sz} ${sz}"><rect width="100%" height="100%" fill="${info.bg}"/><image href="${dataUrl}" width="${sz}" height="${sz}" style="image-rendering:pixelated"/></svg>`;
+      await studioHelpers.downloadBlob(new Blob([svg], { type: 'image/svg+xml;charset=utf-8' }), 'qrcode-toolityy.svg');
+    });
+
+    pane.querySelector('#qrCopyPayloadBtn')?.addEventListener('click', async () => {
+      const txt = getQrPayload();
+      await rustApi.copyText(txt).catch(() => navigator.clipboard?.writeText(txt));
+      showToast('Contenu du QR code copié !');
+    });
+
+    refreshPreview();
+  }
+
   async function renderSysMon(fetchGpu = true) {
     const pane = $('#tbPane-sysmon');
     if (tmTimer) { window.clearTimeout(tmTimer); tmTimer = null; }
+    if (!pane.innerHTML.trim()) {
+      pane.innerHTML = '<div class="t-card" style="padding:22px;text-align:center;"><strong>📊 Chargement du Moniteur PC…</strong><p class="t-muted" style="margin:6px 0 0;">Lecture des capteurs CPU, RAM, disques et processus en cours…</p></div>';
+    }
     try {
       const s = await rustApi.getTaskManager(fetchGpu);
-      if (fetchGpu && s.gpus.length) tmCachedGpus = s.gpus;
-      const gpus = s.gpus.length ? s.gpus : tmCachedGpus;
-      tmCpuHist.push(s.cpuUsagePct);
+      const cpuPct = Number.isFinite(Number(s?.cpuUsagePct)) ? Number(s.cpuUsagePct) : 0;
+      const memPct = Number.isFinite(Number(s?.memPct)) ? Number(s.memPct) : 0;
+      const sGpus = Array.isArray(s?.gpus) ? s.gpus : [];
+      const sDisks = Array.isArray(s?.disks) ? s.disks : [];
+      const sProcs = Array.isArray(s?.processes) ? s.processes : [];
+      if (fetchGpu && sGpus.length) tmCachedGpus = sGpus;
+      const gpus = sGpus.length ? sGpus : tmCachedGpus;
+      tmCpuHist.push(cpuPct);
       if (tmCpuHist.length > 36) tmCpuHist.shift();
-      tmRamHist.push(s.memPct);
+      tmRamHist.push(memPct);
       if (tmRamHist.length > 36) tmRamHist.shift();
 
-      let procs = s.processes.filter((p) => !tmQuery || p.name.toLowerCase().includes(tmQuery.toLowerCase()) || String(p.pid).includes(tmQuery));
-      if (tmSort === 'cpu') procs.sort((a, b) => b.cpu - a.cpu);
-      else if (tmSort === 'name') procs.sort((a, b) => a.name.localeCompare(b.name));
-      else procs.sort((a, b) => b.memoryBytes - a.memoryBytes);
+      let procs = sProcs.filter((p) => !tmQuery || (p.name || '').toLowerCase().includes(tmQuery.toLowerCase()) || String(p.pid).includes(tmQuery));
+      if (tmSort === 'cpu') procs.sort((a, b) => (Number(b.cpu) || 0) - (Number(a.cpu) || 0));
+      else if (tmSort === 'name') procs.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+      else procs.sort((a, b) => (Number(b.memoryBytes) || 0) - (Number(a.memoryBytes) || 0));
 
       const gpuCardHtml = gpus.length
         ? gpus.map((g) => `
@@ -811,9 +987,9 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
           <div class="t-card">
             <div class="t-between" style="margin-bottom:6px;">
               <strong>⚡ Processeur (CPU)</strong>
-              <strong style="font-size:1.15rem;color:var(--t-accent);">${s.cpuUsagePct.toFixed(1)} %</strong>
+              <strong style="font-size:1.15rem;color:var(--t-accent);">${cpuPct.toFixed(1)} %</strong>
             </div>
-            <div class="t-bar" style="margin-bottom:6px;"><div style="width:${Math.min(100, s.cpuUsagePct)}%;"></div></div>
+            <div class="t-bar" style="margin-bottom:6px;"><div style="width:${Math.min(100, cpuPct)}%;"></div></div>
             <div class="t-muted" style="font-size:0.75rem;margin-bottom:6px;">${esc(s.cpuModel)} • ${s.cpuCores} cœurs${s.cpuFreqMhz ? ` • ${(s.cpuFreqMhz / 1000).toFixed(2)} GHz` : ''}</div>
             <canvas id="tmCpuChart" width="260" height="58" style="width:100%;height:58px;border-radius:6px;background:var(--t-surface-2);border:1px solid var(--t-border);"></canvas>
           </div>
@@ -822,10 +998,10 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
           <div class="t-card">
             <div class="t-between" style="margin-bottom:6px;">
               <strong>🧠 Mémoire (RAM)</strong>
-              <strong style="font-size:1.15rem;color:#059669;">${s.memPct} %</strong>
+              <strong style="font-size:1.15rem;color:#059669;">${memPct} %</strong>
             </div>
-            <div class="t-bar" style="margin-bottom:6px;"><div style="width:${s.memPct}%;background:linear-gradient(90deg,#059669,#34d399);"></div></div>
-            <div class="t-muted" style="font-size:0.75rem;margin-bottom:6px;">Utilisée : ${fmtBytes(s.usedMem)} / ${fmtBytes(s.totalMem)} (${fmtBytes(s.totalMem - s.usedMem)} libre)</div>
+            <div class="t-bar" style="margin-bottom:6px;"><div style="width:${memPct}%;background:linear-gradient(90deg,#059669,#34d399);"></div></div>
+            <div class="t-muted" style="font-size:0.75rem;margin-bottom:6px;">Utilisée : ${fmtBytes(s.usedMem)} / ${fmtBytes(s.totalMem)} (${fmtBytes(Math.max(0, s.totalMem - s.usedMem))} libre)</div>
             <canvas id="tmRamChart" width="260" height="58" style="width:100%;height:58px;border-radius:6px;background:var(--t-surface-2);border:1px solid var(--t-border);"></canvas>
           </div>
 
@@ -834,7 +1010,7 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
             <div style="margin-bottom:8px;">${gpuCardHtml}</div>
             <div style="border-top:1px solid var(--t-border);padding-top:7px;">
               <strong style="font-size:0.8rem;display:block;margin-bottom:5px;">💾 Disques</strong>
-              ${s.disks.slice(0, 3).map((d) => `
+              ${sDisks.slice(0, 3).map((d) => `
                 <div style="font-size:0.75rem;margin-bottom:5px;">
                   <div class="t-between"><span>${esc(d.mount)} ${esc(d.name)}</span><span>${fmtBytes(d.availBytes)} libres / ${fmtBytes(d.totalBytes)}</span></div>
                   <div class="t-bar" style="height:6px;margin-top:2px;"><div style="width:${d.usedPct}%;background:${d.usedPct > 88 ? '#dc2626' : '#f59e0b'};"></div></div>
@@ -873,7 +1049,7 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
                   <tr style="border-bottom:1px solid var(--t-border);">
                     <td style="padding:6px 10px;font-weight:600;">${esc(p.name)}</td>
                     <td style="padding:6px 10px;text-align:right;" class="t-mono t-muted">${p.pid}</td>
-                    <td style="padding:6px 10px;text-align:right;color:${p.cpu > 25 ? 'var(--t-danger)' : 'inherit'};font-weight:${p.cpu > 10 ? '700' : '400'};">${p.cpu.toFixed(1)} %</td>
+                    <td style="padding:6px 10px;text-align:right;color:${(Number(p.cpu) || 0) > 25 ? 'var(--t-danger)' : 'inherit'};font-weight:${(Number(p.cpu) || 0) > 10 ? '700' : '400'};">${(Number(p.cpu) || 0).toFixed(1)} %</td>
                     <td style="padding:6px 10px;text-align:right;" class="t-mono">${fmtBytes(p.memoryBytes)}</td>
                     <td style="padding:6px 10px;text-align:right;">
                       <button type="button" class="t-btn t-btn-sm t-btn-danger" data-kill-pid="${p.pid}" data-kill-name="${esc(p.name)}">⛔ Terminer</button>

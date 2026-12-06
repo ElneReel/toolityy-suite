@@ -4298,9 +4298,11 @@
         }
 
         const bytes = await outDoc.save();
-        downloadBlob(new Blob([bytes], { type: 'application/pdf' }), `${baseName}-pro.pdf`);
-        incrementProcessed(1);
-        showToast('PDF Pro exporté avec succès (0 octet envoyé) !');
+        const savedOk = await downloadBlob(new Blob([bytes], { type: 'application/pdf' }), `${baseName}-pro.pdf`);
+        if (savedOk !== false) {
+          incrementProcessed(1);
+          showToast('PDF Pro enregistré avec succès (0 octet envoyé) !');
+        }
       } catch (err) {
         console.error(err);
         showToast('Erreur lors de l’exportation.');

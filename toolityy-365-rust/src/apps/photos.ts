@@ -1,4 +1,4 @@
-import { rustApi } from '../api/tauriBridge';
+import { isTauriRuntime, rustApi } from '../api/tauriBridge';
 import type { FileReadDto } from '../api/tauriBridge';
 import {
   applyAutoBackgroundRemove,
@@ -433,6 +433,16 @@ export function mountPhotoViewer(
               <button class="t-btn" id="pvViewerResetBtn" style="flex:1">↺ Réinitialiser</button>
             </div>
             <span style="border-top:1px solid var(--t-border);margin:2px 0"></span>
+            <strong style="font-size:0.82rem">💾 Format &amp; Compression</strong>
+            <select class="t-select" id="pvViewerOutFmt" style="font-size:0.78rem">
+              <option value="image/jpeg">JPEG (.jpg) — Compressé</option>
+              <option value="image/webp">WebP (.webp) — Ultra léger</option>
+              <option value="image/png">PNG (.png) — Sans perte</option>
+              <option value="application/pdf">PDF (.pdf)</option>
+            </select>
+            <label style="font-size:0.76rem">Qualité JPG / WebP <span class="t-mono" id="pvViewerQualVal">90%</span>
+              <input type="range" id="pvViewerQual" min="40" max="100" value="90" style="width:100%" />
+            </label>
             <div style="display:flex;gap:6px">
               <button class="t-btn" id="pvSendExifBtn" style="flex:1">🔍 Infos EXIF</button>
               <button class="t-btn" id="pvSendIdBtn" style="flex:1">🪪 Photo ID</button>
@@ -1405,6 +1415,12 @@ export function mountPhotoViewer(
     activeLayerId = 'l_2'; undoStack = []; redoStack = [];
     $('#pvEmpty').style.display = 'none'; canvas.style.display = 'block';
     $<HTMLInputElement>('#pvOutW').value = String(docW); $<HTMLInputElement>('#pvOutH').value = String(docH);
+    const defaultMime = /\.(jpe?g)$/i.test(currentName) ? 'image/jpeg' : /\.webp$/i.test(currentName) ? 'image/webp' : 'image/png';
+    const outFmtEl = root.querySelector<HTMLSelectElement>('#pvOutFmt');
+    const vFmtEl = root.querySelector<HTMLSelectElement>('#pvViewerOutFmt');
+    if (outFmtEl) outFmtEl.value = defaultMime;
+    if (vFmtEl) vFmtEl.value = defaultMime;
+    updateExportEstimate();
     $('#pvMetaBox').innerHTML = `<strong>Nouveau montage</strong><br>${docW} × ${docH} px`;
     resetGlobalAdj(); renderLayersPanel(); setViewMode('studio'); setTool('brush');
   }
@@ -1427,6 +1443,12 @@ export function mountPhotoViewer(
     $<HTMLButtonElement>('#pvUndoBtn').disabled = true; $<HTMLButtonElement>('#pvRedoBtn').disabled = true;
     $('#pvEmpty').style.display = 'none'; canvas.style.display = 'block'; $('#pvTitleLabel').textContent = payload.name;
     $<HTMLInputElement>('#pvOutW').value = String(docW); $<HTMLInputElement>('#pvOutH').value = String(docH);
+    const defaultMime = /\.(jpe?g)$/i.test(currentName) ? 'image/jpeg' : /\.webp$/i.test(currentName) ? 'image/webp' : 'image/png';
+    const outFmtEl = root.querySelector<HTMLSelectElement>('#pvOutFmt');
+    const vFmtEl = root.querySelector<HTMLSelectElement>('#pvViewerOutFmt');
+    if (outFmtEl) outFmtEl.value = defaultMime;
+    if (vFmtEl) vFmtEl.value = defaultMime;
+    updateExportEstimate();
     $('#pvMetaBox').innerHTML = `<strong>${esc(payload.name)}</strong><br>${docW} × ${docH} px · ${fmtBytes(payload.size)}`;
     fitMode = true; resetGlobalAdj(); renderLayersPanel(); updateHistogramUI();
     if (refreshSibs && payload.path && lrCtrl) {
@@ -1658,6 +1680,12 @@ export function mountPhotoViewer(
     }
     docW = newW; docH = newH; selectionMask = null; updateSelectionUi();
     $<HTMLInputElement>('#pvOutW').value = String(docW); $<HTMLInputElement>('#pvOutH').value = String(docH);
+    const defaultMime = /\.(jpe?g)$/i.test(currentName) ? 'image/jpeg' : /\.webp$/i.test(currentName) ? 'image/webp' : 'image/png';
+    const outFmtEl = root.querySelector<HTMLSelectElement>('#pvOutFmt');
+    const vFmtEl = root.querySelector<HTMLSelectElement>('#pvViewerOutFmt');
+    if (outFmtEl) outFmtEl.value = defaultMime;
+    if (vFmtEl) vFmtEl.value = defaultMime;
+    updateExportEstimate();
     renderComposite(); updateHistogramUI();
   }
 
@@ -1668,6 +1696,12 @@ export function mountPhotoViewer(
     for (const l of layers) { const nc = makeLayerCanvas(nw, nh); nc.getContext('2d')!.drawImage(l.canvas, ox - l.x, oy - l.y, nw, nh, 0, 0, nw, nh); l.canvas = nc; l.x = 0; l.y = 0; }
     docW = nw; docH = nh; cropRect = null; selectionMask = null; updateSelectionUi();
     $<HTMLInputElement>('#pvOutW').value = String(docW); $<HTMLInputElement>('#pvOutH').value = String(docH);
+    const defaultMime = /\.(jpe?g)$/i.test(currentName) ? 'image/jpeg' : /\.webp$/i.test(currentName) ? 'image/webp' : 'image/png';
+    const outFmtEl = root.querySelector<HTMLSelectElement>('#pvOutFmt');
+    const vFmtEl = root.querySelector<HTMLSelectElement>('#pvViewerOutFmt');
+    if (outFmtEl) outFmtEl.value = defaultMime;
+    if (vFmtEl) vFmtEl.value = defaultMime;
+    updateExportEstimate();
     setTool('move'); renderComposite(); updateHistogramUI(); showToast(`Image recadrée à ${docW} × ${docH} px`);
   });
   $('#pvCancelCropBtn').addEventListener('click', () => { cropRect = null; setTool('move'); });
@@ -1954,23 +1988,90 @@ export function mountPhotoViewer(
     const est = fmt === 'image/png' ? tw * th * 1.4 : tw * th * 0.25 * exportQuality;
     $('#pvOutEstSize').textContent = `Poids estimé : ~${fmtBytes(Math.round(est))}`;
   }
-  $('#pvOutFmt').addEventListener('change', updateExportEstimate);
-  $('#pvOutQual').addEventListener('input', (e) => { exportQuality = Number((e.target as HTMLInputElement).value) / 100; $('#pvOutQualVal').textContent = `${Math.round(exportQuality * 100)}%`; updateExportEstimate(); });
+  $('#pvOutFmt').addEventListener('change', () => {
+    const vFmt = root.querySelector<HTMLSelectElement>('#pvViewerOutFmt');
+    if (vFmt) vFmt.value = $<HTMLSelectElement>('#pvOutFmt').value;
+    updateExportEstimate();
+  });
+  root.querySelector<HTMLSelectElement>('#pvViewerOutFmt')?.addEventListener('change', (e) => {
+    $<HTMLSelectElement>('#pvOutFmt').value = (e.target as HTMLSelectElement).value;
+    updateExportEstimate();
+  });
+  $('#pvOutQual').addEventListener('input', (e) => {
+    exportQuality = Number((e.target as HTMLInputElement).value) / 100;
+    $('#pvOutQualVal').textContent = `${Math.round(exportQuality * 100)}%`;
+    const vq = root.querySelector<HTMLInputElement>('#pvViewerQual');
+    const vqv = root.querySelector<HTMLElement>('#pvViewerQualVal');
+    if (vq) vq.value = String(Math.round(exportQuality * 100));
+    if (vqv) vqv.textContent = `${Math.round(exportQuality * 100)}%`;
+    updateExportEstimate();
+  });
+  root.querySelector<HTMLInputElement>('#pvViewerQual')?.addEventListener('input', (e) => {
+    exportQuality = Number((e.target as HTMLInputElement).value) / 100;
+    const pct = Math.round(exportQuality * 100);
+    $<HTMLInputElement>('#pvOutQual').value = String(pct);
+    $('#pvOutQualVal').textContent = `${pct}%`;
+    const vqv = root.querySelector<HTMLElement>('#pvViewerQualVal');
+    if (vqv) vqv.textContent = `${pct}%`;
+    updateExportEstimate();
+  });
 
   async function exportDocument() {
     if (!docW || !docH) return showToast('Aucune image à enregistrer.');
-    const fmt = $<HTMLSelectElement>('#pvOutFmt').value, tw = Math.max(16, Number($<HTMLInputElement>('#pvOutW').value) || docW), th = Math.max(16, Number($<HTMLInputElement>('#pvOutH').value) || docH);
+    let fmt = $<HTMLSelectElement>('#pvOutFmt').value;
+    const tw = Math.max(16, Number($<HTMLInputElement>('#pvOutW').value) || docW);
+    const th = Math.max(16, Number($<HTMLInputElement>('#pvOutH').value) || docH);
     const full = makeLayerCanvas(docW, docH); renderComposite(full, false);
     const out = makeLayerCanvas(tw, th); out.getContext('2d')!.drawImage(full, 0, 0, tw, th);
     const base = (currentName || 'photo').replace(/\.[^.]+$/, '');
-    if (fmt === 'application/pdf' && (window as any).PDFLib) {
-      const pdf = await (window as any).PDFLib.PDFDocument.create(), pngBytes = await new Promise<ArrayBuffer>((res) => out.toBlob((b) => b!.arrayBuffer().then(res), 'image/png'));
-      const emb = await pdf.embedPng(pngBytes), pg = pdf.addPage([tw, th]); pg.drawImage(emb, { x: 0, y: 0, width: tw, height: th });
-      await downloadBlob(new Blob([await pdf.save()], { type: 'application/pdf' }), `${base}.pdf`); return;
+    const defaultExt = fmt === 'image/jpeg' ? 'jpg' : fmt === 'image/webp' ? 'webp' : fmt === 'application/pdf' ? 'pdf' : 'png';
+
+    const encodeCanvasToMime = async (targetMime: string): Promise<Blob | null> => {
+      if (targetMime === 'application/pdf' && (window as any).PDFLib) {
+        const pdf = await (window as any).PDFLib.PDFDocument.create();
+        const jpgBytes = await new Promise<ArrayBuffer>((res) => out.toBlob((b) => b!.arrayBuffer().then(res), 'image/jpeg', exportQuality));
+        const emb = await pdf.embedJpg(jpgBytes);
+        const pg = pdf.addPage([tw, th]);
+        pg.drawImage(emb, { x: 0, y: 0, width: tw, height: th });
+        return new Blob([await pdf.save()], { type: 'application/pdf' });
+      }
+      return await new Promise<Blob | null>((res) => out.toBlob(res, targetMime, exportQuality));
+    };
+
+    if (isTauriRuntime()) {
+      const allFilters = [
+        { name: 'JPEG Compressé (.jpg)', extensions: ['jpg', 'jpeg'] },
+        { name: 'WebP Ultra léger (.webp)', extensions: ['webp'] },
+        { name: 'PNG Sans perte (.png)', extensions: ['png'] },
+        { name: 'Document PDF (.pdf)', extensions: ['pdf'] },
+      ];
+      allFilters.sort((a, b) => (a.extensions.includes(defaultExt) ? -1 : b.extensions.includes(defaultExt) ? 1 : 0));
+      let outPath = await rustApi.saveFilePath(`${base}-retouche.${defaultExt}`, allFilters);
+      if (!outPath) return;
+      if (!/\.(jpe?g|png|webp|pdf)$/i.test(outPath)) {
+        outPath = `${outPath}.${defaultExt}`;
+      }
+      // Always encode in the REAL format matching the chosen file extension!
+      const low = outPath.toLowerCase();
+      fmt = low.endsWith('.jpg') || low.endsWith('.jpeg')
+        ? 'image/jpeg'
+        : low.endsWith('.webp')
+          ? 'image/webp'
+          : low.endsWith('.pdf')
+            ? 'application/pdf'
+            : 'image/png';
+      const blob = await encodeCanvasToMime(fmt);
+      if (!blob) return showToast('Impossible d’encoder l’image.');
+      const buf = new Uint8Array(await blob.arrayBuffer());
+      let bin = '';
+      for (let i = 0; i < buf.length; i += 8192) bin += String.fromCharCode(...buf.subarray(i, i + 8192));
+      await rustApi.writeBase64File(outPath, btoa(bin));
+      showToast(`💾 Enregistré (${fmtBytes(blob.size)}) : ${outPath.split(/[\\/]/).pop()}`);
+      return;
     }
-    const ext = fmt === 'image/jpeg' ? 'jpg' : fmt === 'image/webp' ? 'webp' : 'png';
-    const blob = await new Promise<Blob | null>((res) => out.toBlob(res, fmt, exportQuality));
-    if (blob) await downloadBlob(blob, `${base}-retouche.${ext}`);
+
+    const blob = await encodeCanvasToMime(fmt);
+    if (blob) await downloadBlob(blob, `${base}-retouche.${defaultExt}`);
   }
 
   $('#pvSaveAsBtn').addEventListener('click', exportDocument); $('#pvQuickSaveBtn').addEventListener('click', exportDocument);

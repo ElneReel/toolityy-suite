@@ -1,5 +1,5 @@
 import './styles/app.css';
-import { DocxBlock, FileReadDto, MailAccount, MailFolder, MailMessage, MailProvider, rustApi, UpdateCheckResult } from './api/tauriBridge';
+import { DocxBlock, FileReadDto, isTauriRuntime, MailAccount, MailFolder, MailMessage, MailProvider, rustApi, UpdateCheckResult } from './api/tauriBridge';
 import { ensureDocumentFonts, populateFontSelect, preloadCachedFonts } from './api/fonts';
 import { mountRustSheets, SheetsController } from './apps/sheets';
 import { mountPhotoViewer, PhotoViewerController } from './apps/photos';
@@ -90,25 +90,63 @@ document.getElementById('t365ModalBackdrop')!.addEventListener('click', (e) => {
   if ((e.target as HTMLElement).id === 't365ModalBackdrop') closeModal();
 });
 
-async function desktopDownloadBlob(blob: Blob, filename = 'document') {
+let activeSaveDialogCount = 0;
+
+async function desktopDownloadBlob(blob: Blob, filename = 'document'): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+    showToast(`💾 Téléchargé : ${filename}`);
+    return true;
+  }
+  if (activeSaveDialogCount > 0) return false;
+  activeSaveDialogCount++;
   try {
     const ext = (filename.split('.').pop() || '').toLowerCase();
     const filters = ext ? [{ name: `Fichier .${ext.toUpperCase()}`, extensions: [ext] }] : undefined;
-    const outPath = await rustApi.saveFilePath(filename, filters);
-    if (!outPath) return;
+    let outPath = await rustApi.saveFilePath(filename, filters);
+    if (!outPath) {
+      showToast('Enregistrement annulé.');
+      return false;
+    }
+    // Linux GTK save dialogs may omit the extension when user types a custom name
+    if (ext && !outPath.toLowerCase().endsWith(`.${ext}`)) {
+      outPath = `${outPath}.${ext}`;
+    }
     const b64 = await blobToBase64(blob);
     await rustApi.writeBase64File(outPath, b64);
-    showToast(`💾 Enregistré : ${outPath.split(/[\\/]/).pop()}`);
+    const parts = outPath.split(/[\\/]/);
+    const savedName = parts.pop() || filename;
+    const parentName = parts.pop() || '';
+    showToast(`💾 Enregistré : ${savedName}${parentName ? ` (dans ${parentName})` : ''}`);
+    return true;
   } catch (err) {
     showToast('Erreur lors de l’enregistrement : ' + String(err));
+    return false;
+  } finally {
+    activeSaveDialogCount = Math.max(0, activeSaveDialogCount - 1);
   }
+}
+
+async function desktopDownloadBlobVoid(blob: Blob, filename = 'document'): Promise<void> {
+  await desktopDownloadBlob(blob, filename);
 }
 
 function makeStudioHelpers(rootEl: HTMLElement) {
   return {
     $: (sel: string) => rootEl.querySelector(sel) || document.querySelector(sel),
     $$: (sel: string) => Array.from(rootEl.querySelectorAll(sel)),
-    showToast,
+    showToast: (msg: string) => {
+      // Avoid premature "exporté / téléchargé" toast from legacy sync callers while native Save dialog is open
+      if (activeSaveDialogCount > 0 && /(exporté|téléchargé|prête à imprimer)/i.test(msg)) return;
+      showToast(msg);
+    },
     downloadBlob: desktopDownloadBlob,
     incrementProcessed: () => {},
     bindDropzone: (zoneEl: HTMLElement | null, inputEl: HTMLInputElement | null, onFiles: (f: File[]) => void) => {
@@ -440,17 +478,17 @@ function switchApp(appId: string) {
   if (appId === 'photos' && !mounted.photos) {
     mounted.photos = true;
     photoCtrl = mountPhotoViewer(document.getElementById('view-photos')!, {
-      showToast, downloadBlob: desktopDownloadBlob,
+      showToast, downloadBlob: desktopDownloadBlobVoid,
       openInToolbox: (tab) => { switchApp('toolbox'); toolboxCtrl?.openTab(tab); }
     });
   }
   if (appId === 'media' && !mounted.media) {
     mounted.media = true;
-    mediaCtrl = mountMediaPlayer(document.getElementById('view-media')!, { showToast, downloadBlob: desktopDownloadBlob });
+    mediaCtrl = mountMediaPlayer(document.getElementById('view-media')!, { showToast, downloadBlob: desktopDownloadBlobVoid });
   }
   if (appId === 'videoeditor' && !mounted.videoeditor) {
     mounted.videoeditor = true;
-    videoEditorCtrl = mountVideoEditor(document.getElementById('view-videoeditor')!, { showToast, downloadBlob: desktopDownloadBlob });
+    videoEditorCtrl = mountVideoEditor(document.getElementById('view-videoeditor')!, { showToast, downloadBlob: desktopDownloadBlobVoid });
   }
   if (appId === 'music' && !mounted.music) {
     mounted.music = true;
@@ -3461,6 +3499,7 @@ async function renderSettingsView() {
       { label: 'Broyeur Cryptographique 3 Passes', cat: 'Boîte à outils', keywords: 'broyer effacer detruire secret shredder', run: () => { switchApp('toolbox'); toolboxCtrl?.openTab('shred'); } },
       { label: 'Coffre de Mots de Passe (Windows Hello)', cat: 'Boîte à outils', keywords: 'mdp coffre password vault hello pin', run: () => { switchApp('toolbox'); toolboxCtrl?.openTab('vault'); } },
       { label: 'Nettoyeur EXIF / GPS & Photo d’Identité', cat: 'Boîte à outils', keywords: 'exif gps identite passeport 300 dpi', run: () => { switchApp('toolbox'); toolboxCtrl?.openTab('exif'); } },
+      { label: 'Générateur de QR Code Libre (Lien, Wi-Fi, Contact)', cat: 'Boîte à outils', keywords: 'qr code qrcode wifi lien vcard svg png', run: () => { switchApp('toolbox'); toolboxCtrl?.openTab('qrcode'); } },
       { label: 'Nouveau message e-mail', cat: 'Action', keywords: 'ecrire mail email composer', run: () => { switchApp('mail'); openComposeModal(); } },
       { label: 'Bibliothèque de Modèles (CV, Lettres, Factures & SoutienCitoyen)', cat: 'Action', keywords: 'cv modele lettre soutiencitoyen gratuit facture devis attestation', run: () => { switchApp('docs'); window.setTimeout(() => (window as any).t365OpenDocTemplates?.(), 60); } },
       { label: 'Changer de thème (Clair / Sombre / Ultra Girly)', cat: 'Action', keywords: 'theme dark light clair sombre girly rose', run: () => document.getElementById('topThemeBtn')?.click() },
