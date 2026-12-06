@@ -43,6 +43,10 @@ import {
   type SelectionMask
 } from './gimpEngine';
 import {
+  mountLightroomWorkspace,
+  type LightroomWorkspaceController,
+} from './lightroomWorkspace';
+import {
   type LayerStyleFx,
   parseImgProject,
   serializeImgProject,
@@ -53,7 +57,7 @@ export interface PhotoViewerController {
   openFile(payload: FileReadDto, refreshSibs?: boolean): Promise<void>;
 }
 
-type ViewMode = 'viewer' | 'studio';
+type ViewMode = 'library' | 'develop' | 'batch' | 'viewer' | 'studio';
 
 type ToolId =
   | 'selRect'
@@ -195,7 +199,7 @@ export function mountPhotoViewer(
 ): PhotoViewerController {
   const { showToast, downloadBlob, openInToolbox } = opts;
 
-  let viewMode: ViewMode = 'viewer';
+  let viewMode: ViewMode = 'library';
   let currentPath: string | null = null;
   let currentName = 'montage.png';
   let siblings: { path: string; name: string }[] = [];
@@ -263,9 +267,29 @@ export function mountPhotoViewer(
   let curveHighY = 192;
 
   root.innerHTML = `
-    <div class="pv-shell is-viewer" id="pvShell">
+    <div class="pv-shell is-library" id="pvShell">
+      <!-- UNIFIED LIGHTROOM TOP SWITCHER -->
+      <div class="lr-topbar">
+        <div class="lr-topbar-left">
+          <button class="t-btn t-btn-sm" id="lrTopOpenFileBtn">Ouvrir un fichier…</button>
+        </div>
+        <div class="lr-mode-tabs" role="tablist">
+          <button type="button" class="lr-mode-tab active" data-vmode="library">Bibliothèque &amp; Explorateur</button>
+          <button type="button" class="lr-mode-tab" data-vmode="develop">Développement</button>
+          <button type="button" class="lr-mode-tab" data-vmode="batch">Lot &amp; Conversion</button>
+          <button type="button" class="lr-mode-tab" data-vmode="studio">Studio Calques</button>
+          <button type="button" class="lr-mode-tab" data-vmode="viewer">Visionneuse</button>
+        </div>
+        <div class="lr-topbar-right">
+          <span class="t-mono t-muted" id="lrHeaderStatusTitle" style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
+        </div>
+      </div>
+
+      <!-- LIGHTROOM WORKSPACE HOST -->
+      <div class="lr-host" id="lrHost"></div>
+
       <!-- TOP BAR -->
-      <div class="pv-toolbar">
+      <div class="pv-toolbar ps-legacy-bar">
         <button class="t-btn t-btn-primary" id="pvOpenBtn">📂 Ouvrir</button>
         <button class="t-btn ps-studio-only" id="pvSaveProjBtn" title="Enregistrer le projet (.toolityy-img)">💼 Projet</button>
         <button class="t-btn ps-studio-only" id="pvNewDocBtn">✨ Nouveau</button>
@@ -683,10 +707,23 @@ export function mountPhotoViewer(
     } catch { /* ignore */ }
   })();
 
+  let lrCtrl: LightroomWorkspaceController | null = null;
+
   function setViewMode(mode: ViewMode) {
     viewMode = mode;
+    shell.classList.toggle('is-library', mode === 'library');
+    shell.classList.toggle('is-develop', mode === 'develop');
+    shell.classList.toggle('is-batch', mode === 'batch');
     shell.classList.toggle('is-viewer', mode === 'viewer');
     shell.classList.toggle('is-studio', mode === 'studio');
+    shell.classList.toggle('is-lr-active', mode === 'library' || mode === 'develop' || mode === 'batch');
+    root.querySelectorAll<HTMLButtonElement>('.lr-mode-tab[data-vmode]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.vmode === mode);
+    });
+    if (mode === 'library' || mode === 'develop' || mode === 'batch') {
+      lrCtrl?.setTab(mode);
+      return;
+    }
     if (mode === 'viewer') {
       selectionMask = null; cropRect = null; $('#pvCropBar').style.display = 'none';
     } else {
@@ -694,6 +731,108 @@ export function mountPhotoViewer(
     }
     renderComposite();
   }
+
+  lrCtrl = mountLightroomWorkspace($('#lrHost'), {
+    showToast,
+    downloadBlob,
+    onTitleChange: (title) => {
+      $('#lrHeaderStatusTitle').textContent = title;
+    },
+    onSendToStudio: (bakedCanvas, name, origPath) => {
+      commitLiveSession();
+      currentPath = origPath;
+      currentName = name;
+      docW = bakedCanvas.width;
+      docH = bakedCanvas.height;
+      selectionMask = null;
+      updateSelectionUi();
+      const bg = makeLayerCanvas(docW, docH);
+      bg.getContext('2d')!.drawImage(bakedCanvas, 0, 0);
+      baseOriginalCanvas = makeLayerCanvas(docW, docH);
+      baseOriginalCanvas.getContext('2d')!.drawImage(bakedCanvas, 0, 0);
+      layerSeq = 1;
+      layers = [
+        {
+          id: 'l_bg',
+          name: 'Développement Photo',
+          canvas: bg,
+          maskEnabled: true,
+          editingMask: false,
+          lockAlpha: false,
+          locked: false,
+          styles: defaultLayerStyle(),
+          x: 0,
+          y: 0,
+          visible: true,
+          opacity: 100,
+          blend: 'source-over',
+        },
+      ];
+      activeLayerId = 'l_bg';
+      undoStack = [];
+      redoStack = [];
+      $<HTMLButtonElement>('#pvUndoBtn').disabled = true;
+      $<HTMLButtonElement>('#pvRedoBtn').disabled = true;
+      $('#pvEmpty').style.display = 'none';
+      canvas.style.display = 'block';
+      $('#pvTitleLabel').textContent = name;
+      $('#lrHeaderStatusTitle').textContent = name;
+      $<HTMLInputElement>('#pvOutW').value = String(docW);
+      $<HTMLInputElement>('#pvOutH').value = String(docH);
+      fitMode = true;
+      resetGlobalAdj();
+      renderLayersPanel();
+      setViewMode('studio');
+    },
+    onSendToViewer: async (path, name, dataUrl) => {
+      if ((path.startsWith('demo://') || path.startsWith('mem://')) && dataUrl) {
+        const b64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+        await openFile({ path, name, size: Math.round((b64.length * 3) / 4), base64: b64 }, false);
+        setViewMode('viewer');
+      } else {
+        await loadPath(path, true);
+        setViewMode('viewer');
+      }
+    },
+  });
+
+  root.querySelectorAll<HTMLButtonElement>('.lr-mode-tab[data-vmode]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const target = (b.dataset.vmode || 'library') as ViewMode;
+      if ((target === 'viewer' || target === 'studio') && !docW) {
+        const focus = lrCtrl?.getFocusedItem();
+        if (focus) {
+          if (target === 'studio') {
+            hostSendFocusedToStudioOrLoad(focus.path, focus.name);
+            return;
+          } else {
+            hostLoadIntoViewer(focus.path, focus.name);
+            return;
+          }
+        }
+      }
+      setViewMode(target);
+    });
+  });
+
+  async function hostLoadIntoViewer(path: string, name: string) {
+    if (path.startsWith('demo://') || path.startsWith('mem://')) {
+      setViewMode('viewer');
+      const btn = root.querySelector<HTMLButtonElement>('#lrDevToViewerBtn');
+      if (btn) btn.click();
+      return;
+    }
+    await loadPath(path, true);
+    setViewMode('viewer');
+  }
+
+  async function hostSendFocusedToStudioOrLoad(_path: string, _name: string) {
+    const btn = root.querySelector<HTMLButtonElement>('#lrDevToStudioBtn');
+    if (btn) btn.click();
+    else setViewMode('studio');
+  }
+
+  $('#lrTopOpenFileBtn').addEventListener('click', () => pickPhoto());
 
   function getActiveLayer(): Layer | null {
     return layers.find((l) => l.id === activeLayerId) || layers[layers.length - 1] || null;
@@ -1290,6 +1429,12 @@ export function mountPhotoViewer(
     $<HTMLInputElement>('#pvOutW').value = String(docW); $<HTMLInputElement>('#pvOutH').value = String(docH);
     $('#pvMetaBox').innerHTML = `<strong>${esc(payload.name)}</strong><br>${docW} × ${docH} px · ${fmtBytes(payload.size)}`;
     fitMode = true; resetGlobalAdj(); renderLayersPanel(); updateHistogramUI();
+    if (refreshSibs && payload.path && lrCtrl) {
+      await lrCtrl.openExternalPath(payload.path, payload.name, `data:${extToMime(payload.name)};base64,${payload.base64}`);
+      if (viewMode !== 'studio' && viewMode !== 'viewer') {
+        setViewMode('develop');
+      }
+    }
     if (refreshSibs && payload.path) {
       try { const res = await rustApi.listSiblingImages(payload.path); siblings = res.files || []; sibIndex = res.index >= 0 ? res.index : siblings.findIndex((s) => s.path === payload.path); renderStrip(); }
       catch { siblings = []; sibIndex = -1; renderStrip(); }
@@ -1842,7 +1987,10 @@ export function mountPhotoViewer(
 
   window.addEventListener('keydown', (e) => {
     if (!root.classList.contains('active')) return;
-    if ((e.target as HTMLElement)?.tagName === 'INPUT' || (e.target as HTMLElement)?.tagName === 'TEXTAREA') return;
+    if ((e.target as HTMLElement)?.tagName === 'INPUT' || (e.target as HTMLElement)?.tagName === 'TEXTAREA' || (e.target as HTMLElement)?.tagName === 'SELECT') return;
+    if ((viewMode === 'library' || viewMode === 'develop' || viewMode === 'batch') && lrCtrl?.handleKeydown(e)) {
+      return;
+    }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); doUndo(); return; }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); doRedo(); return; }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && viewMode === 'studio' && docW) { e.preventDefault(); selectionMask = createRectSelection(docW, docH, 0, 0, docW, docH); updateSelectionUi(); renderComposite(); return; }

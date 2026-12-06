@@ -1,7 +1,7 @@
 {
   "name": "toolityy-365-rust",
   "private": true,
-  "version": "1.0.26",
+  "version": "1.0.27",
   "description": "Toolityy 365 — Suite bureautique complète Open Source propulsée par Rust + TypeScript + Tauri v2 (Windows, macOS, Linux)",
   "type": "module",
   "license": "MIT",

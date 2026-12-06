@@ -37,7 +37,7 @@
         <div class="dropzone" id="idpDrop" style="padding:44px 20px;">
           <input type="file" id="idpInput" accept="image/*" />
           <div class="dropzone-title" style="font-size:1.15rem;">Importez un selfie ou une photo portrait</div>
-          <div class="dropzone-sub">Gabarit biométrique officiel + planche 10×15 cm prête à imprimer à 0,25 € — 100 % local sur téléphone et PC</div>
+          <div class="dropzone-sub">Gabarits biométriques indicatifs (8 pays) + planche 10×15 cm — conformité à vérifier selon l’administration concernée (100 % local)</div>
         </div>
       </div>
 
@@ -45,7 +45,7 @@
         <div class="split-layout">
           <div class="controls-stack">
             <div class="field">
-              <label>Norme officielle / Pays</label>
+              <label>Gabarit / Pays (à vérifier selon l’administration)</label>
               <select class="select" id="idpStd">
                 ${STANDARDS.map((s) => `<option value="${s.id}">${s.label}</option>`).join('')}
               </select>
@@ -94,6 +94,9 @@
               <span>Ajouter les traits de coupe sur la planche</span>
             </label>
 
+            <div style="font-size:0.76rem;color:var(--text-muted);line-height:1.45;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:var(--bg-card);">
+              ℹ️ <strong>Aide au recadrage :</strong> les dimensions et repères sont fournis à titre indicatif — vérifiez toujours la conformité (fond uni sans ombre, expression neutre, normes récentes) selon l’administration concernée.
+            </div>
             <div class="actions-row" style="flex-wrap:wrap; gap:8px; margin-top:6px;">
               <button type="button" class="btn btn-primary" id="idpDlSheetJpg">🖨 Planche 10×15 (JPG 300 DPI)</button>
               <button type="button" class="btn btn-primary" id="idpDlSheetPdf">📄 Planche PDF A4 &amp; 10×15</button>

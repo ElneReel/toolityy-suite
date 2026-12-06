@@ -18,6 +18,26 @@ import { analyzeMailSafety } from './utils/securityAudit';
 const esc = (s: unknown) =>
   String(s ?? '').replace(/[&<>"']/g, (m) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m] || m));
 
+function sanitizeRichHtml(raw: string, allowStyleTag = false): string {
+  const dp = (window as any).DOMPurify;
+  const forbid = ['script', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'textarea', 'select', 'meta', 'link', 'base'];
+  if (!allowStyleTag) forbid.push('style');
+  if (dp) {
+    return dp.sanitize(raw, {
+      WHOLE_DOCUMENT: false,
+      ADD_TAGS: allowStyleTag ? ['style'] : [],
+      ADD_ATTR: ['target', 'bgcolor', 'align', 'valign', 'cellpadding', 'cellspacing', 'border', 'background', 'width', 'height', 'style', 'class', 'color', 'face', 'size'],
+      FORBID_TAGS: forbid,
+      FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus', 'onblur', 'onmouseenter']
+    });
+  }
+  return raw
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<(iframe|object|embed|form|meta|link|base)\b[^>]*>([\s\S]*?<\/\1>)?/gi, '')
+    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/(href|src)\s*=\s*(["'])\s*javascript:[\s\S]*?\2/gi, '$1="#"');
+}
+
 function fmtBytes(n: number): string {
   if (!n) return '0 o';
   const u = ['o', 'Ko', 'Mo', 'Go'];
@@ -489,7 +509,7 @@ function mountDocsStudio() {
         const titleInp = inner.querySelector('#odDocTitle') as HTMLInputElement | null;
         if (titleInp) titleInp.value = title;
         if (editor) {
-          editor.innerHTML = html;
+          editor.innerHTML = sanitizeRichHtml(html, false);
           editor.dispatchEvent(new Event('input', { bubbles: true }));
         }
       }
@@ -547,7 +567,7 @@ async function loadDocxFile(filePath: string) {
     const titleInp = document.querySelector('#view-docs #odDocTitle') as HTMLInputElement | null;
     if (titleInp) titleInp.value = res.title;
     if (editor) {
-      editor.innerHTML = res.html;
+      editor.innerHTML = sanitizeRichHtml(res.html, false);
       editor.dispatchEvent(new Event('input', { bubbles: true }));
     }
     const perf = document.getElementById('rDocPerf');
@@ -1215,15 +1235,7 @@ function renderMailView() {
     const accKey = targetMsg.accountId || msgAccountId;
     const msgKey = `${accKey}:${targetMsg.uid}`;
     const rawSource = targetMsg.html || `<pre style="font-family:Segoe UI,sans-serif;white-space:pre-wrap;padding:16px;">${esc(targetMsg.text || '')}</pre>`;
-    const dp = (window as any).DOMPurify;
-    let cleanHtml = dp
-      ? dp.sanitize(rawSource, {
-          WHOLE_DOCUMENT: false,
-          ADD_TAGS: ['style'],
-          ADD_ATTR: ['target', 'bgcolor', 'align', 'valign', 'cellpadding', 'cellspacing', 'border', 'background', 'width', 'height', 'style', 'class', 'color', 'face', 'size'],
-          FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'textarea', 'select']
-        })
-      : rawSource;
+    let cleanHtml = sanitizeRichHtml(rawSource, true);
     let blockedCount = 0;
     if (mailPrefs.blockRemoteImages && !allowRemoteImagesUids.has(msgKey)) {
       cleanHtml = cleanHtml.replace(/<img\b[^>]*src=["']https?:\/\/[^"']+["'][^>]*>/gi, () => {

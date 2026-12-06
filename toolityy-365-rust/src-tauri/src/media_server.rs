@@ -1,4 +1,5 @@
 use crate::store;
+use rand::RngCore;
 use serde::Serialize;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -10,6 +11,64 @@ use std::thread;
 use std::time::Instant;
 
 static STREAM_PORT: OnceLock<u16> = OnceLock::new();
+static STREAM_TOKEN: OnceLock<String> = OnceLock::new();
+
+fn session_stream_token() -> &'static str {
+    STREAM_TOKEN
+        .get_or_init(|| {
+            let mut raw = [0u8; 16];
+            rand::thread_rng().fill_bytes(&mut raw);
+            hex::encode(raw)
+        })
+        .as_str()
+}
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.as_bytes().iter().zip(b.as_bytes().iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_allowed_stream_ext(path: &str) -> bool {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "mp4" | "m4v" | "webm" | "mkv" | "mov" | "avi" | "wmv" | "flv" | "ts" | "m2ts"
+            | "mpg" | "mpeg" | "ogv" | "mp3" | "wav" | "flac" | "ogg" | "opus" | "m4a"
+            | "aac" | "wma" | "srt" | "vtt" | "png" | "jpg" | "jpeg" | "webp" | "gif"
+    )
+}
+
+fn allowed_cors_origin(origin: Option<&str>) -> &'static str {
+    match origin.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("https://tauri.localhost") => "https://tauri.localhost",
+        Some("http://tauri.localhost") => "http://tauri.localhost",
+        Some("tauri://localhost") => "tauri://localhost",
+        Some("http://localhost:1420") => "http://localhost:1420",
+        _ => "https://tauri.localhost",
+    }
+}
+
+fn extract_query_param(target: &str, key: &str) -> String {
+    let query = target.split_once('?').map(|x| x.1).unwrap_or("");
+    for part in query.split('&') {
+        if let Some((k, v)) = part.split_once('=') {
+            if k == key {
+                return url_decode(v);
+            }
+        }
+    }
+    String::new()
+}
 
 fn mime_for_ext(path: &str) -> &'static str {
     let ext = Path::new(path)
@@ -67,52 +126,73 @@ fn handle_stream_client(mut stream: TcpStream) {
     let method = parts.next().unwrap_or("GET");
     let target = parts.next().unwrap_or("/");
 
+    let mut req_origin: Option<String> = None;
+    let mut range_hdr: Option<String> = None;
+    for l in lines {
+        if let Some((k, v)) = l.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            if kl == "origin" {
+                req_origin = Some(v.trim().to_string());
+            } else if kl == "range" {
+                range_hdr = Some(v.trim().to_string());
+            }
+        }
+    }
+    let cors_origin = allowed_cors_origin(req_origin.as_deref());
+
     if method == "OPTIONS" {
-        let _ = stream.write_all(
-            b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Range\r\n\r\n",
+        let resp = format!(
+            "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: {}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Range\r\nX-Content-Type-Options: nosniff\r\n\r\n",
+            cors_origin
         );
+        let _ = stream.write_all(resp.as_bytes());
         return;
     }
 
-    let path_param = target
-        .split_once("path=")
-        .map(|(_, v)| url_decode(v.split('&').next().unwrap_or("")))
-        .unwrap_or_default();
+    let supplied_token = extract_query_param(target, "token");
+    if !ct_eq(&supplied_token, session_stream_token()) {
+        let resp = format!(
+            "HTTP/1.1 403 Forbidden\r\nAccess-Control-Allow-Origin: {}\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            cors_origin
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
+
+    let path_param = extract_query_param(target, "path");
+    if path_param.is_empty() || path_param.contains('\0') || !is_allowed_stream_ext(&path_param) {
+        let resp = format!(
+            "HTTP/1.1 403 Forbidden\r\nAccess-Control-Allow-Origin: {}\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            cors_origin
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
 
     if target.starts_with("/live") {
-        let start_sec = target
-            .split_once("&t=")
-            .or_else(|| target.split_once("?t="))
-            .and_then(|(_, v)| v.split('&').next())
-            .and_then(|s| s.parse::<f64>().ok())
+        let start_sec = extract_query_param(target, "t")
+            .parse::<f64>()
             .unwrap_or(0.0)
             .max(0.0);
-        let mode = target
-            .split_once("&mode=")
-            .or_else(|| target.split_once("?mode="))
-            .and_then(|(_, v)| v.split('&').next())
-            .unwrap_or("audio");
-        handle_live_ffmpeg_stream(stream, &path_param, start_sec, mode);
+        let mode = extract_query_param(target, "mode");
+        let use_mode = if mode == "full" { "full" } else { "audio" };
+        handle_live_ffmpeg_stream(stream, &path_param, start_sec, use_mode, cors_origin);
         return;
     }
 
     let Ok(mut file) = File::open(&path_param) else {
-        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\n\r\n");
+        let resp = format!(
+            "HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: {}\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 0\r\n\r\n",
+            cors_origin
+        );
+        let _ = stream.write_all(resp.as_bytes());
         return;
     };
     let Ok(meta) = file.metadata() else { return; };
     let total = meta.len();
     let mime = mime_for_ext(&path_param);
 
-    let mut range_hdr: Option<&str> = None;
-    for l in lines {
-        if l.to_ascii_lowercase().starts_with("range:") {
-            range_hdr = l.split_once(':').map(|x| x.1.trim());
-            break;
-        }
-    }
-
-    let (start, end, is_partial) = if let Some(rh) = range_hdr {
+    let (start, end, is_partial) = if let Some(ref rh) = range_hdr {
         if let Some(spec) = rh.strip_prefix("bytes=") {
             let (s_str, e_str) = spec.split_once('-').unwrap_or(("0", ""));
             let s = s_str.trim().parse::<u64>().unwrap_or(0).min(total.saturating_sub(1));
@@ -132,13 +212,13 @@ fn handle_stream_client(mut stream: TcpStream) {
     let content_len = if total == 0 { 0 } else { end - start + 1 };
     let header = if is_partial {
         format!(
-            "HTTP/1.1 206 Partial Content\r\nContent-Type: {}\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
-            mime, content_len, start, end, total
+            "HTTP/1.1 206 Partial Content\r\nContent-Type: {}\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: {}\r\nVary: Origin\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+            mime, content_len, start, end, total, cors_origin
         )
     } else {
         format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
-            mime, content_len
+            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: {}\r\nVary: Origin\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+            mime, content_len, cors_origin
         )
     };
 
@@ -157,13 +237,15 @@ fn handle_stream_client(mut stream: TcpStream) {
     }
 }
 
-fn handle_live_ffmpeg_stream(mut stream: TcpStream, file_path: &str, start_sec: f64, mode: &str) {
+fn handle_live_ffmpeg_stream(mut stream: TcpStream, file_path: &str, start_sec: f64, mode: &str, cors_origin: &str) {
     let Some(ffmpeg) = find_ffmpeg() else {
-        let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\n\r\n");
+        let resp = format!("HTTP/1.1 503 Service Unavailable\r\nAccess-Control-Allow-Origin: {}\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 0\r\n\r\n", cors_origin);
+        let _ = stream.write_all(resp.as_bytes());
         return;
     };
     if !Path::new(file_path).exists() {
-        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\n\r\n");
+        let resp = format!("HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: {}\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 0\r\n\r\n", cors_origin);
+        let _ = stream.write_all(resp.as_bytes());
         return;
     }
 
@@ -203,11 +285,15 @@ fn handle_live_ffmpeg_stream(mut stream: TcpStream, file_path: &str, start_sec: 
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::null());
     let Ok(mut child) = cmd.spawn() else {
-        let _ = stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\n\r\n");
+        let resp = format!("HTTP/1.1 500 Internal Server Error\r\nAccess-Control-Allow-Origin: {}\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 0\r\n\r\n", cors_origin);
+        let _ = stream.write_all(resp.as_bytes());
         return;
     };
 
-    let header = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nAccess-Control-Allow-Origin: *\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nAccess-Control-Allow-Origin: {}\r\nVary: Origin\r\nX-Content-Type-Options: nosniff\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        cors_origin
+    );
     if stream.write_all(header.as_bytes()).is_err() {
         let _ = child.kill();
         let _ = child.wait();
@@ -265,8 +351,9 @@ fn url_encode_path(file_path: &str) -> String {
 
 pub fn get_live_stream_url(file_path: &str, start_sec: f64, mode: &str) -> String {
     let port = ensure_stream_server();
+    let tok = session_stream_token();
     let m = if mode == "full" { "full" } else { "audio" };
-    format!("http://127.0.0.1:{}/live?path={}&t={:.3}&mode={}", port, url_encode_path(file_path), start_sec.max(0.0), m)
+    format!("http://127.0.0.1:{}/live?path={}&t={:.3}&mode={}&token={}", port, url_encode_path(file_path), start_sec.max(0.0), m, tok)
 }
 
 pub fn probe_media_info(file_path: &str) -> MediaProbeInfo {
@@ -369,6 +456,7 @@ pub fn ensure_stream_server() -> u16 {
 
 pub fn get_stream_url(file_path: &str) -> String {
     let port = ensure_stream_server();
+    let tok = session_stream_token();
     let mut enc = String::new();
     for b in file_path.as_bytes() {
         if b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_' || *b == b'.' {
@@ -377,7 +465,7 @@ pub fn get_stream_url(file_path: &str) -> String {
             enc.push_str(&format!("%{:02X}", b));
         }
     }
-    format!("http://127.0.0.1:{}/stream?path={}", port, enc)
+    format!("http://127.0.0.1:{}/stream?path={}&token={}", port, enc, tok)
 }
 
 // =========================================================================
@@ -829,4 +917,22 @@ pub fn detect_speech_segments(input_path: &str) -> Result<Vec<SpeechSegment>, St
         });
     }
     Ok(segs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_stream_security_checks() {
+        assert!(is_allowed_stream_ext("C:\\Videos\\film.mp4"));
+        assert!(is_allowed_stream_ext("/tmp/music.flac"));
+        assert!(!is_allowed_stream_ext("C:\\Users\\Alice\\.ssh\\id_rsa"));
+        assert!(!is_allowed_stream_ext("C:\\Windows\\System32\\config\\SAM"));
+        assert!(ct_eq("abc123", "abc123"));
+        assert!(!ct_eq("abc123", "abc124"));
+        assert!(!ct_eq("abc", "abcd"));
+        assert_eq!(allowed_cors_origin(Some("https://evil.com")), "https://tauri.localhost");
+        assert_eq!(allowed_cors_origin(Some("http://localhost:1420")), "http://localhost:1420");
+    }
 }

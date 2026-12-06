@@ -6,6 +6,7 @@ mod mail_engine;
 mod media_server;
 mod ooxml_engine;
 mod os_defaults;
+mod photo_engine;
 mod quick_drop;
 mod store;
 mod updater;
@@ -840,6 +841,62 @@ fn updater_download_and_run(download_url: String) -> Result<String, String> {
     updater::download_and_launch_update(&download_url)
 }
 
+#[tauri::command]
+fn photo_explorer_roots() -> Vec<photo_engine::PhotoExplorerRoot> {
+    photo_engine::list_explorer_roots()
+}
+
+#[tauri::command]
+async fn photo_list_dir(
+    dir_path: String,
+    recursive: bool,
+    max_items: Option<usize>,
+) -> Result<photo_engine::PhotoDirListing, String> {
+    tauri::async_runtime::spawn_blocking(move || photo_engine::list_photo_dir(&dir_path, recursive, max_items))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn photo_get_thumbnails(
+    paths: Vec<String>,
+    max_size: Option<u32>,
+) -> Result<HashMap<String, String>, String> {
+    tauri::async_runtime::spawn_blocking(move || photo_engine::get_thumbnails_batch(paths, max_size.unwrap_or(280)))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn photo_encode_rgba_to_file(
+    rgba_bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+    output_path: String,
+    format: String,
+    quality: Option<u8>,
+) -> Result<photo_engine::PhotoEncodeResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        photo_engine::encode_rgba_to_file(rgba_bytes, width, height, &output_path, &format, quality.unwrap_or(92))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn photo_batch_convert(
+    jobs: Vec<photo_engine::PhotoBatchJob>,
+) -> Result<photo_engine::PhotoBatchReport, String> {
+    tauri::async_runtime::spawn_blocking(move || photo_engine::batch_convert_photos(jobs))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn photo_open_folder(dir_path: String) -> bool {
+    os_defaults::open_folder_native(&dir_path)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = store::get_appdata_root();
@@ -966,7 +1023,13 @@ pub fn run() {
             video_export_ffmpeg,
             video_generate_proxy,
             video_extract_peaks,
-            video_detect_speech
+            video_detect_speech,
+            photo_explorer_roots,
+            photo_list_dir,
+            photo_get_thumbnails,
+            photo_encode_rgba_to_file,
+            photo_batch_convert,
+            photo_open_folder
         ])
         .run(tauri::generate_context!())
         .expect("Erreur démarrage Toolityy 365 Tauri");

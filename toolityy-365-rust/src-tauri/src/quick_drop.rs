@@ -1,14 +1,37 @@
 use crate::dlna_server::detect_local_ipv4;
 use rand::Rng;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+struct PinAttemptState {
+    fails: u32,
+    locked_until: Option<Instant>,
+}
+
+static PIN_ATTEMPTS: OnceLock<Mutex<HashMap<IpAddr, PinAttemptState>>> = OnceLock::new();
+
+fn pin_attempts_map() -> &'static Mutex<HashMap<IpAddr, PinAttemptState>> {
+    PIN_ATTEMPTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn ct_eq_pin(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.as_bytes().iter().zip(b.as_bytes().iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -66,7 +89,7 @@ fn state_lock() -> &'static Mutex<DropState> {
         Mutex::new(DropState {
             running: Arc::new(AtomicBool::new(false)),
             port: 8098,
-            pin: format!("{:04}", rand::thread_rng().gen_range(1000..=9999)),
+            pin: format!("{:06}", rand::thread_rng().gen_range(100_000..=999_999)),
             inbox_dir: default_inbox_dir(),
             shared_files: Vec::new(),
             received_files: Vec::new(),
@@ -284,7 +307,7 @@ fn write_http_response(
     body: &[u8],
 ) -> std::io::Result<()> {
     let header = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self' 'unsafe-inline'\r\nConnection: close\r\n\r\n",
         status,
         content_type,
         body.len()
@@ -292,6 +315,13 @@ fn write_http_response(
     stream.write_all(header.as_bytes())?;
     stream.write_all(body)?;
     stream.flush()
+}
+
+fn safe_ascii_header_filename(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') { c } else { '_' })
+        .take(140)
+        .collect()
 }
 
 fn handle_client(mut stream: TcpStream) -> Result<(), String> {
@@ -342,9 +372,42 @@ fn handle_client(mut stream: TcpStream) -> Result<(), String> {
         )
     };
 
+    let peer_ip = stream
+        .peer_addr()
+        .map(|a| a.ip())
+        .unwrap_or_else(|_| IpAddr::from([127, 0, 0, 1]));
+
+    {
+        let mut map = pin_attempts_map().lock().unwrap();
+        if let Some(st) = map.get_mut(&peer_ip) {
+            if let Some(until) = st.locked_until {
+                if Instant::now() < until {
+                    let _ = write_http_response(
+                        &mut stream,
+                        "429 Too Many Requests",
+                        "text/plain; charset=utf-8",
+                        b"Trop de tentatives PIN. Reessayez dans 30 secondes.",
+                    );
+                    return Ok(());
+                } else {
+                    st.locked_until = None;
+                    st.fails = 0;
+                }
+            }
+        }
+    }
+
     let supplied_pin = parse_query_param(query, "pin").unwrap_or_default();
-    if supplied_pin != expected_pin {
-        let html = b"<!DOCTYPE html><html lang='fr'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Code PIN requis - Toolityy Drop</title><style>body{font-family:system-ui,sans-serif;background:#0b1120;color:#f8fafc;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px}.card{max-width:380px;width:100%;background:#111827;border:1px solid #334155;border-radius:18px;padding:24px;text-align:center}input{width:100%;padding:12px;border-radius:10px;border:1px solid #334155;background:#0f172a;color:#fff;font-size:1.3rem;text-align:center;letter-spacing:6px;margin:14px 0;box-sizing:border-box}button{width:100%;padding:12px;border:none;border-radius:10px;background:linear-gradient(135deg,#06b6d4,#2563eb);color:#fff;font-weight:700;font-size:1rem;cursor:pointer}</style></head><body><form class='card' method='GET' action='/'><h2>Toolityy Drop</h2><p style='color:#94a3b8;font-size:0.9rem'>Entrez le code PIN affiche sur votre ordinateur.</p><input name='pin' inputmode='numeric' maxlength='4' placeholder='0000' required /><button type='submit'>Se connecter</button></form></body></html>";
+    if !ct_eq_pin(&supplied_pin, &expected_pin) {
+        if !supplied_pin.is_empty() {
+            let mut map = pin_attempts_map().lock().unwrap();
+            let st = map.entry(peer_ip).or_insert(PinAttemptState { fails: 0, locked_until: None });
+            st.fails += 1;
+            if st.fails >= 5 {
+                st.locked_until = Some(Instant::now() + Duration::from_secs(30));
+            }
+        }
+        let html = b"<!DOCTYPE html><html lang='fr'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Code PIN requis - Toolityy Drop</title><style>body{font-family:system-ui,sans-serif;background:#0b1120;color:#f8fafc;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px}.card{max-width:380px;width:100%;background:#111827;border:1px solid #334155;border-radius:18px;padding:24px;text-align:center}input{width:100%;padding:12px;border-radius:10px;border:1px solid #334155;background:#0f172a;color:#fff;font-size:1.3rem;text-align:center;letter-spacing:6px;margin:14px 0;box-sizing:border-box}button{width:100%;padding:12px;border:none;border-radius:10px;background:linear-gradient(135deg,#06b6d4,#2563eb);color:#fff;font-weight:700;font-size:1rem;cursor:pointer}</style></head><body><form class='card' method='GET' action='/'><h2>Toolityy Drop</h2><p style='color:#94a3b8;font-size:0.9rem'>Entrez le code PIN a 6 chiffres affiche sur votre ordinateur.</p><input name='pin' inputmode='numeric' maxlength='6' placeholder='000000' required /><button type='submit'>Se connecter</button></form></body></html>";
         let _ = write_http_response(
             &mut stream,
             "403 Forbidden",
@@ -352,6 +415,9 @@ fn handle_client(mut stream: TcpStream) -> Result<(), String> {
             html,
         );
         return Ok(());
+    } else {
+        let mut map = pin_attempts_map().lock().unwrap();
+        map.remove(&peer_ip);
     }
 
     if method == "GET" && path == "/" {
@@ -491,9 +557,9 @@ fn handle_client(mut stream: TcpStream) -> Result<(), String> {
         if let Some(item) = shared_files.into_iter().find(|f| f.id == id) {
             let f = File::open(&item.path).map_err(|e| e.to_string())?;
             let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-            let safe_dl_name = item.name.replace('"', "");
+            let safe_dl_name = safe_ascii_header_filename(&item.name);
             let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"{}\"\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"{}\"\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
                 len, safe_dl_name
             );
             stream
@@ -706,6 +772,25 @@ fn build_mobile_ui(pin: &str) -> String {
   </script>
 </body>
 </html>"#,
-        pin_json = serde_json::to_string(pin).unwrap_or_else(|_| "\"0000\"".into())
+        pin_json = serde_json::to_string(pin).unwrap_or_else(|_| "\"000000\"".into())
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_drop_pin_and_header_security() {
+        assert!(ct_eq_pin("654321", "654321"));
+        assert!(!ct_eq_pin("654321", "654320"));
+        assert!(!ct_eq_pin("6543", "654321"));
+        let cleaned = safe_ascii_header_filename("test\"\r\nSet-Cookie: evil=1.png");
+        assert!(!cleaned.contains('\r'));
+        assert!(!cleaned.contains('\n'));
+        assert!(!cleaned.contains('"'));
+        let st = get_status();
+        assert_eq!(st.pin.len(), 6);
+        assert!(st.pin.chars().all(|c| c.is_ascii_digit()));
+    }
 }

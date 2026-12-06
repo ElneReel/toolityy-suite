@@ -2,6 +2,10 @@ import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { openUrl } from '@tauri-apps/plugin-opener';
 
+export function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
+}
+
 export interface SysInfo {
   version: string;
   platform: string;
@@ -327,6 +331,70 @@ export interface SpeechSegment {
   end_sec: number;
 }
 
+export interface PhotoExplorerRoot {
+  id: string;
+  label: string;
+  kind: 'user' | 'drive' | 'cloud';
+  path: string;
+  totalBytes: number;
+  availBytes: number;
+}
+
+export interface PhotoExifSummary {
+  camera: string;
+  dateTaken: string;
+  iso: string;
+  fNumber: string;
+  shutter: string;
+  focalLength: string;
+  orientation: number;
+}
+
+export interface PhotoFileEntry {
+  path: string;
+  name: string;
+  ext: string;
+  size: number;
+  modifiedTs: number;
+  modifiedLabel: string;
+  width: number;
+  height: number;
+  isRaw: boolean;
+  isProject: boolean;
+  exif: PhotoExifSummary;
+}
+
+export interface PhotoDirListing {
+  dir: string;
+  parentDir: string | null;
+  breadcrumbs: { name: string; path: string }[];
+  folders: { name: string; path: string }[];
+  photos: PhotoFileEntry[];
+  rawCount: number;
+  truncated: boolean;
+}
+
+export interface PhotoBatchJob {
+  srcPath: string;
+  destPath: string;
+  format: string;
+  quality?: number;
+  maxEdge?: number | null;
+  exactWidth?: number | null;
+  exactHeight?: number | null;
+  scalePct?: number | null;
+  overwrite?: boolean;
+}
+
+export interface PhotoBatchReport {
+  total: number;
+  succeeded: number;
+  failed: number;
+  bytesBefore: number;
+  bytesAfter: number;
+  results: { srcPath: string; destPath: string; ok: boolean; sizeBefore: number; sizeAfter: number; error?: string | null }[];
+}
+
 export const rustApi = {
   toAssetUrl: (filePath: string) => convertFileSrc(filePath),
   // System & Defaults
@@ -455,5 +523,27 @@ export const rustApi = {
   videoExtractPeaks: (inputPath: string, bins = 96) => invoke<number[]>('video_extract_peaks', { inputPath, bins }),
   videoDetectSpeech: (inputPath: string) => invoke<SpeechSegment[]>('video_detect_speech', { inputPath }),
   fetchSoutienModels: () => invoke<string>('docs_fetch_soutien_models'),
-  getCachedSoutienModels: () => invoke<string | null>('docs_get_cached_soutien_models')
+  getCachedSoutienModels: () => invoke<string | null>('docs_get_cached_soutien_models'),
+  photoExplorerRoots: () => invoke<PhotoExplorerRoot[]>('photo_explorer_roots'),
+  photoListDir: (dirPath: string, recursive = false, maxItems?: number) =>
+    invoke<PhotoDirListing>('photo_list_dir', { dirPath, recursive, maxItems: maxItems ?? null }),
+  photoGetThumbnails: (paths: string[], maxSize = 280) =>
+    invoke<Record<string, string>>('photo_get_thumbnails', { paths, maxSize }),
+  photoEncodeRgbaToFile: (args: {
+    rgbaBytes: number[];
+    width: number;
+    height: number;
+    outputPath: string;
+    format: string;
+    quality?: number;
+  }) => invoke<{ path: string; size: number }>('photo_encode_rgba_to_file', {
+    rgbaBytes: args.rgbaBytes,
+    width: args.width,
+    height: args.height,
+    outputPath: args.outputPath,
+    format: args.format,
+    quality: args.quality ?? 92,
+  }),
+  photoBatchConvert: (jobs: PhotoBatchJob[]) => invoke<PhotoBatchReport>('photo_batch_convert', { jobs }),
+  photoOpenFolder: (dirPath: string) => invoke<boolean>('photo_open_folder', { dirPath })
 };
