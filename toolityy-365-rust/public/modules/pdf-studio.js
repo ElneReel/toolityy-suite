@@ -44,7 +44,7 @@
     const { $, $$, showToast, downloadBlob, incrementProcessed, bindDropzone } = helpers;
 
     if (window.pdfjsLib) {
-      window.pdfjsLib.GlobalWorkerOptions.workerSrc = './vendor/pdf.worker.min.js';
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc = '/vendor/pdf.worker.min.js';
     }
 
     const panel = root.closest('.workspace-panel');
@@ -116,7 +116,9 @@
                     <div class="gdoc-menu-sep"></div>
                     <button type="button" class="gdoc-menu-item" data-menu-act="print"><span>🖨 Imprimer le document</span><kbd>Ctrl+P</kbd></button>
                     <button type="button" class="gdoc-menu-item" data-menu-act="export-pdf"><span>⬇ Exporter en PDF (.pdf)</span></button>
-                    <button type="button" class="gdoc-menu-item" data-menu-act="export-docx"><span>📝 Exporter en Word (.doc)</span></button>
+                    <button type="button" class="gdoc-menu-item" data-menu-act="export-docx"><span>📝 Exporter en Word (.docx)</span></button>
+                    <button type="button" class="gdoc-menu-item" data-menu-act="export-xlsx"><span>📊 Exporter en Excel (.xlsx)</span></button>
+                    <button type="button" class="gdoc-menu-item" data-menu-act="export-pptx"><span>📽️ Exporter en PowerPoint (.pptx)</span></button>
                     <button type="button" class="gdoc-menu-item" data-menu-act="export-zip"><span>🖼 Exporter toutes pages (.zip PNG)</span></button>
                   </div>
                 </div>
@@ -272,8 +274,10 @@
           </select>
           <select id="psExportFormat" class="select" title="Format d’exportation" style="width:auto;padding:4px 7px;font-size:0.76rem;">
             <option value="pdf">PDF (.pdf)</option>
-            <option value="docx">Word (.doc)</option>
-            <option value="csv">Excel / CSV (.csv)</option>
+            <option value="docx">Word natif (.docx)</option>
+            <option value="xlsx">Excel natif (.xlsx)</option>
+            <option value="pptx">PowerPoint (.pptx)</option>
+            <option value="csv">Tableur CSV (.csv)</option>
             <option value="html">Page Web (.html)</option>
             <option value="rtf">Texte enrichi (.rtf)</option>
             <option value="txt">Texte brut (.txt)</option>
@@ -2912,6 +2916,8 @@
         else if (act === 'print') printDocument();
         else if (act === 'export-pdf') { $('#psExportFormat', root).value = 'pdf'; $('#psExportPdfBtn', root).click(); }
         else if (act === 'export-docx') { $('#psExportFormat', root).value = 'docx'; $('#psExportPdfBtn', root).click(); }
+        else if (act === 'export-xlsx') { $('#psExportFormat', root).value = 'xlsx'; $('#psExportPdfBtn', root).click(); }
+        else if (act === 'export-pptx') { $('#psExportFormat', root).value = 'pptx'; $('#psExportPdfBtn', root).click(); }
         else if (act === 'export-zip') { $('#psExportFormat', root).value = 'zip-png'; $('#psExportPdfBtn', root).click(); }
         else if (act === 'undo') doUndo();
         else if (act === 'redo') doRedo();
@@ -3852,19 +3858,32 @@
       btn.textContent = 'Exportation…';
 
       try {
-        // TEXT / HTML / WORD (.doc) / EXCEL (.csv) / RTF EXPORTS
-        if (['txt', 'html', 'docx', 'csv', 'rtf'].includes(expFmt)) {
+        // TEXT / HTML / NATIVE WORD (.docx) / NATIVE EXCEL (.xlsx) / CSV / RTF EXPORTS
+        if (['txt', 'html', 'docx', 'xlsx', 'csv', 'rtf'].includes(expFmt)) {
+          const xmlEsc = (s) => String(s ?? '')
+            .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&apos;');
+
           const pagesText = [];
+          const pagesRows = [];
           const allCsvRows = [];
           for (let i = 0; i < pages.length; i++) {
             const rows = await extractStructuredRowsFromPage(pages[i]);
+            const extraTexts = pages[i].items.filter((x) => x.type === 'text').map((x) => x.text).filter(Boolean);
+            const finalRows = rows.length ? rows.slice() : (pages[i].ocrText ? pages[i].ocrText.split('\n').map((l) => [l]) : []);
+            extraTexts.forEach((et) => finalRows.push([et]));
+            pagesRows.push(finalRows);
+
             const joined = rows.map((r) => r.join(' ')).join('\n') || pages[i].ocrText || '';
-            const extraTexts = pages[i].items.filter((x) => x.type === 'text').map((x) => x.text).join('\n');
-            pagesText.push([joined, extraTexts].filter(Boolean).join('\n'));
+            pagesText.push([joined, extraTexts.join('\n')].filter(Boolean).join('\n'));
             if (expFmt === 'csv') {
               if (i > 0) allCsvRows.push([]);
               allCsvRows.push([`--- Page ${i + 1} ---`]);
-              rows.forEach((r) => allCsvRows.push(r));
+              finalRows.forEach((r) => allCsvRows.push(r));
             }
           }
 
@@ -3882,6 +3901,100 @@
             downloadBlob(new Blob([csv], { type: 'text/csv;charset=utf-8' }), `${baseName}.csv`);
             incrementProcessed(1);
             return showToast('Tableaux & lignes exportés en CSV (compatible Excel) !');
+          }
+
+          if (expFmt === 'xlsx') {
+            if (!window.JSZip) throw new Error('JSZip non disponible');
+            const zip = new window.JSZip();
+            const colLetter = (n) => {
+              let s = '', x = n + 1;
+              while (x > 0) { const m = (x - 1) % 26; s = String.fromCharCode(65 + m) + s; x = Math.floor((x - 1) / 26); }
+              return s;
+            };
+            const sheetEntries = [];
+            const sheetRels = [];
+            const contentOverrides = [];
+
+            for (let pi = 0; pi < pagesRows.length; pi++) {
+              const sIdx = pi + 1;
+              const rows = pagesRows[pi].length ? pagesRows[pi] : [['(Page sans texte détecté — essayez l’OCR local)']];
+              const rowXml = rows.map((row, ri) => {
+                const cellsXml = row.map((rawVal, ci) => {
+                  const val = String(rawVal ?? '').trim();
+                  const ref = `${colLetter(ci)}${ri + 1}`;
+                  const numCandidate = val.replace(/\s/g, '').replace(',', '.');
+                  if (val && /^-?\d+(\.\d+)?$/.test(numCandidate) && Number.isFinite(Number(numCandidate))) {
+                    return `<c r="${ref}" t="n"><v>${numCandidate}</v></c>`;
+                  }
+                  return `<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${xmlEsc(val)}</t></is></c>`;
+                }).join('');
+                return `<row r="${ri + 1}">${cellsXml}</row>`;
+              }).join('');
+              const sheetXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${rowXml}</sheetData></worksheet>`;
+              zip.file(`xl/worksheets/sheet${sIdx}.xml`, sheetXml);
+              sheetEntries.push(`<sheet name="Page ${sIdx}" sheetId="${sIdx}" r:id="rId${sIdx}"/>`);
+              sheetRels.push(`<Relationship Id="rId${sIdx}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${sIdx}.xml"/>`);
+              contentOverrides.push(`<Override PartName="/xl/worksheets/sheet${sIdx}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`);
+            }
+
+            zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>${contentOverrides.join('')}</Types>`);
+            zip.file('_rels/.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`);
+            zip.file('xl/workbook.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>${sheetEntries.join('')}</sheets></workbook>`);
+            zip.file('xl/_rels/workbook.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${sheetRels.join('')}</Relationships>`);
+
+            const xlsxBlob = await zip.generateAsync({ type: 'blob', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+            downloadBlob(xlsxBlob, `${baseName}.xlsx`);
+            incrementProcessed(1);
+            return showToast('Classeur Excel natif (.XLSX) généré 100 % en local !');
+          }
+
+          if (expFmt === 'docx') {
+            if (!window.JSZip) throw new Error('JSZip non disponible');
+            const zip = new window.JSZip();
+            const bodyParts = [];
+            for (let pi = 0; pi < pagesRows.length; pi++) {
+              if (pi > 0) bodyParts.push('<w:p><w:r><w:br w:type="page"/></w:r></w:p>');
+              const rows = pagesRows[pi];
+              let ri = 0;
+              while (ri < rows.length) {
+                const row = rows[ri];
+                if (row.length >= 2) {
+                  // Group consecutive multi-column rows into a real Word table (<w:tbl>)
+                  const tblRows = [];
+                  let maxCols = 0;
+                  while (ri < rows.length && rows[ri].length >= 2) {
+                    maxCols = Math.max(maxCols, rows[ri].length);
+                    tblRows.push(rows[ri]);
+                    ri++;
+                  }
+                  const trXml = tblRows.map((r) => {
+                    const cells = [];
+                    for (let c = 0; c < maxCols; c++) {
+                      cells.push(`<w:tc><w:p><w:r><w:t xml:space="preserve">${xmlEsc(r[c] || '')}</w:t></w:r></w:p></w:tc>`);
+                    }
+                    return `<w:tr>${cells.join('')}</w:tr>`;
+                  }).join('');
+                  bodyParts.push(`<w:tbl><w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4" w:color="CBD5E1"/><w:bottom w:val="single" w:sz="4" w:color="CBD5E1"/><w:left w:val="single" w:sz="4" w:color="CBD5E1"/><w:right w:val="single" w:sz="4" w:color="CBD5E1"/><w:insideH w:val="single" w:sz="4" w:color="E2E8F0"/><w:insideV w:val="single" w:sz="4" w:color="E2E8F0"/></w:tblBorders></w:tblPr>${trXml}</w:tbl>`);
+                } else {
+                  const line = String(row[0] || '').trim();
+                  const isHeading = line.length > 0 && line.length <= 72 && (line === line.toUpperCase() || /^(\d+[\.\)]\s+|CHAPITRE|ARTICLE|TITRE)/i.test(line));
+                  if (isHeading) {
+                    bodyParts.push(`<w:p><w:r><w:rPr><w:b/><w:sz w:val="26"/></w:rPr><w:t xml:space="preserve">${xmlEsc(line)}</w:t></w:r></w:p>`);
+                  } else {
+                    bodyParts.push(`<w:p><w:r><w:t xml:space="preserve">${xmlEsc(line)}</w:t></w:r></w:p>`);
+                  }
+                  ri++;
+                }
+              }
+            }
+            const docXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${bodyParts.join('')}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134"/></w:sectPr></w:body></w:document>`;
+            zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`);
+            zip.file('_rels/.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`);
+            zip.file('word/document.xml', docXml);
+            const docxBlob = await zip.generateAsync({ type: 'blob', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
+            downloadBlob(docxBlob, `${baseName}.docx`);
+            incrementProcessed(1);
+            return showToast('Document Microsoft Word natif (.DOCX) généré 100 % en local !');
           }
 
           if (expFmt === 'rtf') {
@@ -3904,11 +4017,70 @@
             incrementProcessed(1);
             return showToast('Document exporté en page Web (.HTML) !');
           }
-          if (expFmt === 'docx') {
-            downloadBlob(new Blob(['\uFEFF' + fullHtml], { type: 'application/msword;charset=utf-8' }), `${baseName}.doc`);
-            incrementProcessed(1);
-            return showToast('Document exporté pour Microsoft Word (.DOC) !');
+        }
+
+        // NATIVE POWERPOINT (.pptx) — 1 HD SLIDE PER PDF PAGE
+        if (expFmt === 'pptx') {
+          if (!window.JSZip) throw new Error('JSZip non disponible');
+          const zip = new window.JSZip();
+          const slideOverrides = [];
+          const presRels = [];
+          const sldIdLst = [];
+          const slideW = 12192000; // 16:9 widescreen EMU
+          const slideH = 6858000;
+
+          for (let i = 0; i < pages.length; i++) {
+            const p = pages[i];
+            const c = document.createElement('canvas');
+            let pagePt = { w: 595.28, h: 841.89 };
+            if (p.blankA4) {
+              c.width = 1190;
+              c.height = 1684;
+              const ctx = c.getContext('2d');
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(0, 0, c.width, c.height);
+            } else {
+              const pg = await sources[p.sourceIdx].pdfJsDoc.getPage(p.origIndex + 1);
+              const rot = (pg.rotate + p.extraRot) % 360;
+              const vp0 = pg.getViewport({ scale: 1, rotation: rot });
+              pagePt = { w: vp0.width, h: vp0.height };
+              const vp = pg.getViewport({ scale: 1.6, rotation: rot });
+              c.width = Math.round(vp.width);
+              c.height = Math.round(vp.height);
+              await pg.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
+            }
+            const ann = document.createElement('canvas');
+            ann.width = c.width;
+            ann.height = c.height;
+            drawAnnotations(ann.getContext('2d'), p.items, c.width, c.height, { forExport: true, pagePt });
+            c.getContext('2d').drawImage(ann, 0, 0);
+            const jpgBlob = await new Promise((res) => c.toBlob(res, 'image/jpeg', 0.90));
+            const sIdx = i + 1;
+            zip.file(`ppt/media/slide${sIdx}.jpg`, jpgBlob);
+
+            const aspect = c.width / Math.max(1, c.height);
+            let cxEmu = slideW, cyEmu = Math.round(slideW / aspect);
+            if (cyEmu > slideH) { cyEmu = slideH; cxEmu = Math.round(slideH * aspect); }
+            const offX = Math.round((slideW - cxEmu) / 2);
+            const offY = Math.round((slideH - cyEmu) / 2);
+
+            const slideXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:pic><p:nvPicPr><p:cNvPr id="2" name="Page ${sIdx}"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rId1"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="${offX}" y="${offY}"/><a:ext cx="${cxEmu}" cy="${cyEmu}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic></p:spTree></p:cSld></p:sld>`;
+            zip.file(`ppt/slides/slide${sIdx}.xml`, slideXml);
+            zip.file(`ppt/slides/_rels/slide${sIdx}.xml.rels`, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/slide${sIdx}.jpg"/></Relationships>`);
+            slideOverrides.push(`<Override PartName="/ppt/slides/slide${sIdx}.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>`);
+            presRels.push(`<Relationship Id="rId${sIdx}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide${sIdx}.xml"/>`);
+            sldIdLst.push(`<p:sldId id="${255 + sIdx}" r:id="rId${sIdx}"/>`);
           }
+
+          zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="jpg" ContentType="image/jpeg"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>${slideOverrides.join('')}</Types>`);
+          zip.file('_rels/.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>`);
+          zip.file('ppt/presentation.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:sldIdLst>${sldIdLst.join('')}</p:sldIdLst><p:sldSz cx="${slideW}" cy="${slideH}"/><p:notesSz cx="6858000" cy="9144000"/></p:presentation>`);
+          zip.file('ppt/_rels/presentation.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${presRels.join('')}</Relationships>`);
+
+          const pptxBlob = await zip.generateAsync({ type: 'blob', mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation' });
+          downloadBlob(pptxBlob, `${baseName}.pptx`);
+          incrementProcessed(1);
+          return showToast('Présentation PowerPoint native (.PPTX) générée 100 % en local !');
         }
 
         // ALL PAGES -> ZIP OF HD PNGs
@@ -4298,11 +4470,9 @@
         }
 
         const bytes = await outDoc.save();
-        const savedOk = await downloadBlob(new Blob([bytes], { type: 'application/pdf' }), `${baseName}-pro.pdf`);
-        if (savedOk !== false) {
-          incrementProcessed(1);
-          showToast('PDF Pro enregistré avec succès (0 octet envoyé) !');
-        }
+        downloadBlob(new Blob([bytes], { type: 'application/pdf' }), `${baseName}-pro.pdf`);
+        incrementProcessed(1);
+        showToast('PDF Pro exporté avec succès (0 octet envoyé) !');
       } catch (err) {
         console.error(err);
         showToast('Erreur lors de l’exportation.');
