@@ -82,33 +82,62 @@ export type TransitionKind =
 
 export type SubtitleStyleKind = 'classic' | 'karaoke' | 'pill' | 'neon' | 'outline';
 
-export type VideoMaskKind = 'none' | 'circle' | 'rounded' | 'splitLeft' | 'splitRight' | 'splitTop' | 'splitBottom';
+export type VideoMaskKind =
+  | 'none'
+  | 'circle'
+  | 'rounded'
+  | 'splitLeft'
+  | 'splitRight'
+  | 'splitTop'
+  | 'splitBottom'
+  | 'heart'
+  | 'star';
 
-export type VideoVfxKind = 'none' | 'shake' | 'vhs' | 'cineBars' | 'glitchLoop' | 'pulse';
+export type VideoVfxKind =
+  | 'none'
+  | 'shake'
+  | 'vhs'
+  | 'cineBars'
+  | 'glitchLoop'
+  | 'pulse'
+  | 'grain'
+  | 'particles'
+  | 'recFrame'
+  | 'progressBar'
+  | 'vignette';
+
+export type SpeedRampKind = 'flat' | 'montage' | 'bullet' | 'rampUp' | 'rampDown';
+export type AudioEqKind = 'normal' | 'podcast' | 'bass' | 'phone' | 'echo' | 'denoise';
+export type CensorModeKind = 'mosaic' | 'blur' | 'black';
 
 export interface SerializedVideoClip {
   id: string;
   track: 'video1' | 'video2' | 'text' | 'audio';
   name: string;
   sourcePath?: string;
-  mediaType: 'video' | 'image' | 'audio' | 'text';
+  mediaType: 'video' | 'image' | 'audio' | 'text' | 'censor';
   startSec: number;
   durationSec: number;
   inOffsetSec: number;
   text?: string;
   textColor?: string;
+  hiColor?: string;
   fontSize?: number;
   subtitleStyle?: SubtitleStyleKind;
   volume: number;
   speed: number;
+  speedRamp?: SpeedRampKind;
+  audioEq?: AudioEqKind;
   opacity: number;
   brightness: number;
   contrast: number;
   saturate: number;
   temperature?: number;
+  hueDeg?: number;
   vignette?: number;
   blurPx?: number;
   lutPreset?: string;
+  blendMode?: GlobalCompositeOperation;
   transitionIn?: TransitionKind;
   transitionDurSec?: number;
   fadeInSec: number;
@@ -122,6 +151,10 @@ export interface SerializedVideoClip {
   maskKind?: VideoMaskKind;
   vfxKind?: VideoVfxKind;
   autoBlurBg?: boolean;
+  censorMode?: CensorModeKind;
+  censorW?: number;
+  censorH?: number;
+  censorStrength?: number;
   chromaKey?: {
     enabled: boolean;
     color: string;
@@ -243,18 +276,23 @@ export function parseVidProject(rawJson: string): ToolityyVidProject {
       inOffsetSec: Math.max(0, Number(c.inOffsetSec) || 0),
       text: c.text != null ? String(c.text) : undefined,
       textColor: c.textColor ? String(c.textColor) : '#ffffff',
+      hiColor: c.hiColor ? String(c.hiColor) : '#facc15',
       fontSize: Number(c.fontSize) || 54,
       subtitleStyle: c.subtitleStyle || 'karaoke',
       volume: Math.max(0, Math.min(200, Number(c.volume ?? 100))),
       speed: Math.max(0.1, Math.min(16, Number(c.speed ?? 1))),
+      speedRamp: c.speedRamp || 'flat',
+      audioEq: c.audioEq || 'normal',
       opacity: Math.max(0, Math.min(100, Number(c.opacity ?? 100))),
       brightness: Number(c.brightness ?? 100),
       contrast: Number(c.contrast ?? 100),
       saturate: Number(c.saturate ?? 100),
       temperature: Number(c.temperature ?? 0),
+      hueDeg: Number(c.hueDeg ?? 0),
       vignette: Number(c.vignette ?? 0),
       blurPx: Number(c.blurPx ?? 0),
       lutPreset: c.lutPreset || 'none',
+      blendMode: (c.blendMode || 'source-over') as GlobalCompositeOperation,
       transitionIn: c.transitionIn || 'none',
       transitionDurSec: Number(c.transitionDurSec ?? 0.5),
       fadeInSec: Math.max(0, Number(c.fadeInSec ?? 0)),
@@ -268,6 +306,10 @@ export function parseVidProject(rawJson: string): ToolityyVidProject {
       maskKind: c.maskKind || 'none',
       vfxKind: c.vfxKind || 'none',
       autoBlurBg: Boolean(c.autoBlurBg),
+      censorMode: c.censorMode || 'mosaic',
+      censorW: Number(c.censorW ?? 26),
+      censorH: Number(c.censorH ?? 26),
+      censorStrength: Number(c.censorStrength ?? 16),
       chromaKey: c.chromaKey,
       keyframes: Array.isArray(c.keyframes) ? c.keyframes : []
     }))
