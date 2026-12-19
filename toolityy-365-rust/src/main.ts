@@ -3548,6 +3548,9 @@ async function renderSettingsView() {
       { label: 'Bibliothèque de Modèles (CV, Lettres, Factures & SoutienCitoyen)', cat: 'Action', keywords: 'cv modele lettre soutiencitoyen gratuit facture devis attestation', run: () => { switchApp('docs'); window.setTimeout(() => (window as any).t365OpenDocTemplates?.(), 60); } },
       { label: 'Changer de thème (Clair / Sombre / Ultra Girly)', cat: 'Action', keywords: 'theme dark light clair sombre girly rose', run: () => document.getElementById('topThemeBtn')?.click() },
       { label: 'Activer le thème Ultra Girly 💖', cat: 'Action', keywords: 'girly rose pink kawaii coeur pastel glamour', run: () => applyThemeSelection('girly') },
+      { label: 'Studio Vidéo Pro 4K (LUTs, VFX, Karaoké, Flou)', cat: 'Action', keywords: 'video 4k montage create lut vfx chroma key sous-titres karaoke flou', run: () => switchApp('video') },
+      { label: 'Catalogue Photo & Retouche en bloc (Lightroom)', cat: 'Action', keywords: 'photo lightroom catalogue retouche lot raw export webp jpeg', run: () => switchApp('photos') },
+      { label: 'Vérifier les mises à jour Toolityy Suite', cat: 'Action', keywords: 'update mise a jour version nouvelle telecharger', run: () => { switchApp('settings'); window.setTimeout(() => document.getElementById('sCheckUpd')?.click(), 60); } },
       { label: 'Démarrer / Pause Minuteur Focus (25 min)', cat: 'Action', keywords: 'focus pomodoro timer chrono', run: () => toggleFocusTimer() },
       ...recents.slice(0, 8).map((r) => ({
         label: r.name,
@@ -3625,6 +3628,14 @@ async function renderSettingsView() {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       openCommandPalette();
+      return;
+    }
+    if (e.key === 'Escape') {
+      const bd = document.getElementById('t365ModalBackdrop');
+      if (bd && bd.style.display === 'flex') {
+        e.preventDefault();
+        closeModal();
+      }
     }
   });
 
