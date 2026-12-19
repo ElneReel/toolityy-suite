@@ -3549,6 +3549,12 @@ async function renderSettingsView() {
       { label: 'Changer de thème (Clair / Sombre / Ultra Girly)', cat: 'Action', keywords: 'theme dark light clair sombre girly rose', run: () => document.getElementById('topThemeBtn')?.click() },
       { label: 'Activer le thème Ultra Girly 💖', cat: 'Action', keywords: 'girly rose pink kawaii coeur pastel glamour', run: () => applyThemeSelection('girly') },
       { label: 'Studio Vidéo Pro 4K (LUTs, VFX, Karaoké, Flou)', cat: 'Action', keywords: 'video 4k montage create lut vfx chroma key sous-titres karaoke flou', run: () => switchApp('video') },
+      { label: '🎹 Toolityy DAW — Beatmaker, Synthé & Enregistreur Vocal', cat: 'Action', keywords: 'daw musique beatmaker sequenceur rec micro voix guitare synth wav', run: () => {
+        openModal(`<div style="display:flex;flex-direction:column;gap:8px;width:min(1180px,92vw);height:82vh;">
+          <div class="t-between"><strong>🎹 Toolityy DAW — Beatmaker &amp; Studio Vocal (100 % Local)</strong><button type="button" class="t-btn t-btn-sm" id="dawModalCl">Fermer (Échap)</button></div>
+          <iframe src="./modules/daw.html" allow="microphone" style="flex:1;width:100%;border:1px solid var(--t-border);border-radius:10px;background:#090b10;"></iframe>
+        </div>`).querySelector('#dawModalCl')?.addEventListener('click', closeModal);
+      } },
       { label: 'Catalogue Photo & Retouche en bloc (Lightroom)', cat: 'Action', keywords: 'photo lightroom catalogue retouche lot raw export webp jpeg', run: () => switchApp('photos') },
       { label: 'Vérifier les mises à jour Toolityy Suite', cat: 'Action', keywords: 'update mise a jour version nouvelle telecharger', run: () => { switchApp('settings'); window.setTimeout(() => document.getElementById('sCheckUpd')?.click(), 60); } },
       { label: 'Démarrer / Pause Minuteur Focus (25 min)', cat: 'Action', keywords: 'focus pomodoro timer chrono', run: () => toggleFocusTimer() },
