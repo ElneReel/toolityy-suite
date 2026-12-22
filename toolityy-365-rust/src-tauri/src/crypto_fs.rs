@@ -259,8 +259,23 @@ pub fn scan_duplicates_rayon(folder_path: &str, recursive: bool) -> DupScanResul
 
     let mut groups = Vec::new();
     let mut reclaimable_bytes = 0u64;
-    for (hash, files) in by_hash {
+    for (hash, mut files) in by_hash {
         if files.len() < 2 { continue; }
+        // Sort deterministically so index 0 ([Original]) is the cleanest original
+        // (avoids "- Copie", "- Copy", "(1)" suffixes and prefers shorter name/path).
+        files.sort_by(|a, b| {
+            fn copy_penalty(item: &DupFileItem) -> (u8, usize, usize, usize) {
+                let low = item.name.to_lowercase();
+                let stem = low.rsplit_once('.').map(|(s, _)| s).unwrap_or(&low);
+                let has_copy_word = stem.contains(" - copie")
+                    || stem.contains(" - copy")
+                    || stem.ends_with(" copie")
+                    || stem.ends_with(" copy");
+                let paren_copies = stem.matches(" (").count();
+                (u8::from(has_copy_word), paren_copies, item.name.len(), item.path.len())
+            }
+            copy_penalty(a).cmp(&copy_penalty(b)).then_with(|| a.path.cmp(&b.path))
+        });
         let sz = files[0].size;
         reclaimable_bytes += sz * (files.len() as u64 - 1);
         groups.push(DupGroup { hash: hash.chars().take(16).collect(), size: sz, files });

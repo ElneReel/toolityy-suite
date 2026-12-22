@@ -5,6 +5,51 @@ export interface ToolboxController {
   openTab: (tab: string, filePath?: string) => void;
 }
 
+/**
+ * Returns every duplicate file path across all groups while strictly preserving
+ * index 0 (`[Original]`) of each group.
+ */
+export function collectDuplicatesKeepingOriginal(r: DupScanResult | null | undefined, groupIndex?: number): string[] {
+  if (!r || !Array.isArray(r.groups)) return [];
+  const targetGroups = typeof groupIndex === 'number' ? (r.groups[groupIndex] ? [r.groups[groupIndex]] : []) : r.groups;
+  const out: string[] = [];
+  for (const g of targetGroups) {
+    if (!g || !Array.isArray(g.files) || g.files.length < 2) continue;
+    for (let i = 1; i < g.files.length; i++) {
+      if (g.files[i]?.path) out.push(g.files[i].path);
+    }
+  }
+  return out;
+}
+
+/**
+ * Moves the chosen file inside a group to index 0 so it becomes the `[Original]`
+ * preserved during bulk duplicate cleanup.
+ */
+export function promoteDupOriginal(r: DupScanResult, groupIndex: number, fileIndex: number): void {
+  const g = r.groups[groupIndex];
+  if (!g || fileIndex <= 0 || fileIndex >= g.files.length) return;
+  const [picked] = g.files.splice(fileIndex, 1);
+  g.files.unshift(picked);
+}
+
+/**
+ * Removes trashed file paths from `DupScanResult`, drops groups reduced below 2 files,
+ * and recalculates `reclaimableBytes`.
+ */
+export function removeTrashedFromDupResult(r: DupScanResult, trashedPaths: Set<string>): void {
+  let reclaimable = 0;
+  r.groups = r.groups.filter((g) => {
+    g.files = g.files.filter((f) => !trashedPaths.has(f.path));
+    if (g.files.length < 2) return false;
+    const unitSize = g.files[0]?.size ?? g.size ?? 0;
+    g.size = unitSize;
+    reclaimable += unitSize * (g.files.length - 1);
+    return true;
+  });
+  r.reclaimableBytes = reclaimable;
+}
+
 const esc = (s: string) =>
   String(s ?? '').replace(/[&<>"']/g, (m) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m] || m));
 
@@ -394,20 +439,23 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
     });
   }
 
+  let dupLastCleanedBanner = '';
+
   function renderDups() {
     const pane = $('#tbPane-dups');
     pane.innerHTML = `
       <div class="t-card">
-        <div class="t-between" style="margin-bottom:12px;">
+        <div class="t-between" style="margin-bottom:12px;flex-wrap:wrap;gap:8px;">
           <div>
             <h3 style="margin:0 0 4px;">👯 Trouver et nettoyer les fichiers en double</h3>
-            <p class="t-muted" style="margin:0;">Repère les photos ou documents copiés plusieurs fois pour libérer de la place. Les copies supprimées vont dans la Corbeille Windows.</p>
+            <p class="t-muted" style="margin:0;">Repère les photos, vidéos ou documents copiés plusieurs fois pour libérer de la place. Les copies supprimées vont dans la Corbeille.</p>
           </div>
-          <div class="t-row">
+          <div class="t-row" style="flex-wrap:wrap;gap:8px;">
             <label style="font-size:0.82rem;"><input type="checkbox" id="dupRec" checked /> Inclure les sous-dossiers</label>
             <button type="button" class="t-btn t-btn-primary" id="dupBtn">📂 Choisir un dossier à analyser</button>
           </div>
         </div>
+        ${dupLastCleanedBanner ? `<div style="padding:10px 12px;border-radius:9px;background:rgba(16,185,129,0.14);border:1px solid rgba(16,185,129,0.35);color:var(--t-ok);font-weight:600;font-size:0.84rem;margin-bottom:10px;">${esc(dupLastCleanedBanner)}</div>` : ''}
         <div id="dupOut">${dupResult ? renderDupHtml(dupResult) : '<p class="t-muted">Choisissez par exemple votre dossier Téléchargements ou Images.</p>'}</div>
       </div>
     `;
@@ -415,37 +463,146 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
       const dir = await rustApi.pickFolder();
       if (!dir) return;
       const rec = (pane.querySelector('#dupRec') as HTMLInputElement).checked;
+      dupLastCleanedBanner = '';
       pane.querySelector('#dupOut')!.textContent = '⏳ Recherche des doublons en cours…';
       dupResult = await rustApi.scanDuplicates(dir, rec);
       renderDups();
     });
+
+    // Global 1-click: Delete ALL duplicates across ALL groups while keeping [Original] (index 0)
+    pane.querySelector<HTMLButtonElement>('#dupCleanAllBtn')?.addEventListener('click', async (ev) => {
+      if (!dupResult) return;
+      const btn = ev.currentTarget as HTMLButtonElement;
+      const toDelete = collectDuplicatesKeepingOriginal(dupResult);
+      if (!toDelete.length) return;
+      const savedBytes = dupResult.reclaimableBytes;
+      const keptCount = dupResult.groups.length;
+      if (!confirm(`Supprimer les ${toDelete.length} fichier(s) en double (${fmtBytes(savedBytes)}) vers la Corbeille ?\n\n✅ L'original [🟢 Original] de chaque groupe (${keptCount} fichier(s)) sera conservé intact.`)) {
+        return;
+      }
+      btn.disabled = true;
+      btn.textContent = `⏳ Nettoyage de ${toDelete.length} doublon(s)…`;
+      try {
+        const count = await rustApi.trashItems(toDelete);
+        removeTrashedFromDupResult(dupResult, new Set(toDelete));
+        dupLastCleanedBanner = `✅ ${count} doublon(s) envoyé(s) à la Corbeille (${fmtBytes(savedBytes)} libérés) — les ${keptCount} originaux ont été conservés !`;
+        showToast(`${count} doublons supprimés (${fmtBytes(savedBytes)} libérés) !`);
+        renderDups();
+      } catch (e) {
+        btn.disabled = false;
+        btn.textContent = `🗑 Supprimer tous les doublons (garder les originaux)`;
+        showToast('Erreur : ' + String(e));
+      }
+    });
+
+    // Per-group 1-click: Delete duplicates of a single group while keeping its [Original]
+    pane.querySelectorAll<HTMLButtonElement>('[data-dg-clean]').forEach((b) => b.addEventListener('click', async () => {
+      if (!dupResult) return;
+      const gi = Number(b.dataset.dgClean);
+      const g = dupResult.groups[gi];
+      if (!g) return;
+      const toDelete = collectDuplicatesKeepingOriginal(dupResult, gi);
+      if (!toDelete.length) return;
+      const groupSaved = (g.files[0]?.size ?? g.size) * toDelete.length;
+      if (!confirm(`Envoyer les ${toDelete.length} copie(s) de ce groupe (${fmtBytes(groupSaved)}) dans la Corbeille en gardant :\n🟢 ${g.files[0].path} ?`)) {
+        return;
+      }
+      b.disabled = true;
+      try {
+        const count = await rustApi.trashItems(toDelete);
+        removeTrashedFromDupResult(dupResult, new Set(toDelete));
+        showToast(`${count} copie(s) envoyée(s) à la Corbeille (${fmtBytes(groupSaved)} libérés).`);
+        renderDups();
+      } catch (e) {
+        b.disabled = false;
+        showToast('Erreur : ' + String(e));
+      }
+    }));
+
+    // Promote a specific copy to [Original] before cleaning
+    pane.querySelectorAll<HTMLButtonElement>('[data-dp-keep]').forEach((b) => b.addEventListener('click', () => {
+      if (!dupResult) return;
+      const [giStr, fiStr] = (b.dataset.dpKeep || '').split(':');
+      promoteDupOriginal(dupResult, Number(giStr), Number(fiStr));
+      showToast('Fichier défini comme Original à conserver.');
+      renderDups();
+    }));
+
+    // Reveal file in system file manager
+    pane.querySelectorAll<HTMLButtonElement>('[data-dp-open]').forEach((b) => b.addEventListener('click', () => {
+      const p = b.dataset.dpOpen || '';
+      if (p) rustApi.showItemInFolder(p);
+    }));
+
+    // Single file trash button
     pane.querySelectorAll<HTMLButtonElement>('[data-dt]').forEach((b) => b.addEventListener('click', async () => {
       const p = b.dataset.dt || '';
-      if (!confirm(`Mettre ce fichier dans la Corbeille Windows ?\n${p}`)) return;
-      await rustApi.trashItem(p);
-      showToast('Fichier envoyé dans la Corbeille.');
-      b.closest('.dup-row')?.remove();
+      const isOrig = b.dataset.dtOrig === '1';
+      const msg = isOrig
+        ? `Attention : ce fichier est marqué [Original].\nLe mettre quand même dans la Corbeille ?\n${p}`
+        : `Mettre cette copie en double dans la Corbeille ?\n${p}`;
+      if (!confirm(msg)) return;
+      b.disabled = true;
+      try {
+        await rustApi.trashItem(p);
+        if (dupResult) removeTrashedFromDupResult(dupResult, new Set([p]));
+        showToast('Fichier envoyé dans la Corbeille.');
+        renderDups();
+      } catch (e) {
+        b.disabled = false;
+        showToast('Erreur : ' + String(e));
+      }
     }));
   }
 
   function renderDupHtml(r: DupScanResult): string {
-    if (!r.groups.length) return `<p style="color:var(--t-ok);font-weight:700;">✅ Aucun fichier en double trouvé (${r.scannedFiles} fichiers vérifiés) !</p>`;
+    if (!r.groups.length) return `<p style="color:var(--t-ok);font-weight:700;">✅ Aucun fichier en double restant (${r.scannedFiles} fichiers vérifiés) !</p>`;
+    const totalDupCount = r.groups.reduce((acc, g) => acc + Math.max(0, g.files.length - 1), 0);
     return `
-      <div style="padding:10px 12px;border-radius:9px;background:rgba(217,119,6,0.12);margin-bottom:12px;font-size:0.85rem;">
-        <strong>${r.groups.length} groupe(s) de doublons</strong> sur ${r.scannedFiles} fichiers — Espace récupérable : <strong style="color:var(--t-danger);">${fmtBytes(r.reclaimableBytes)}</strong>
+      <div class="t-between" style="padding:10px 14px;border-radius:9px;background:rgba(217,119,6,0.13);border:1px solid rgba(217,119,6,0.32);margin-bottom:12px;font-size:0.85rem;flex-wrap:wrap;gap:10px;">
+        <div>
+          <strong>${r.groups.length} groupe(s) de doublons</strong> (${totalDupCount} copie(s) en trop sur ${r.scannedFiles} fichiers) — Espace récupérable : <strong style="color:var(--t-danger);">${fmtBytes(r.reclaimableBytes)}</strong>
+        </div>
+        <button type="button" class="t-btn t-btn-danger" id="dupCleanAllBtn" style="font-weight:700;">
+          🗑 Supprimer tous les doublons (${totalDupCount} • +${fmtBytes(r.reclaimableBytes)}) — Garder les originaux
+        </button>
       </div>
-      <div style="display:flex;flex-direction:column;gap:8px;max-height:440px;overflow-y:auto;">
-        ${r.groups.slice(0, 60).map((g) => `
+      <div style="display:flex;flex-direction:column;gap:8px;max-height:460px;overflow-y:auto;">
+        ${r.groups.slice(0, 250).map((g, gi) => {
+          const unitSize = g.files[0]?.size ?? g.size ?? 0;
+          const groupReclaim = unitSize * Math.max(0, g.files.length - 1);
+          const extraCount = Math.max(0, g.files.length - 1);
+          return `
           <div style="border:1px solid var(--t-border);border-radius:9px;padding:9px 12px;background:var(--t-surface-2);">
-            <strong>${g.files.length} copies identiques • ${fmtBytes(g.size)}</strong>
-            ${g.files.map((f, i) => `
-              <div class="dup-row t-between" style="padding:4px 0;border-top:1px solid var(--t-border);font-size:0.8rem;">
-                <span style="overflow:hidden;text-overflow:ellipsis;">${i === 0 ? '🟢 [Original] ' : '🟠 [Double] '}${esc(f.path)}</span>
-                <button type="button" class="t-btn t-btn-sm t-btn-danger" data-dt="${esc(f.path)}">🗑 Corbeille</button>
+            <div class="t-between" style="margin-bottom:6px;flex-wrap:wrap;gap:6px;">
+              <strong style="font-size:0.84rem;">
+                ${g.files.length} copies identiques • Taille du fichier : <span style="color:var(--t-accent, #38bdf8);">${fmtBytes(unitSize)}</span> • Récupérable : <span style="color:var(--t-danger);">${fmtBytes(groupReclaim)}</span>
+              </strong>
+              <button type="button" class="t-btn t-btn-sm t-btn-danger" data-dg-clean="${gi}" title="Supprimer uniquement les ${extraCount} doublon(s) de ce groupe et garder l'original">
+                🗑 Supprimer ${extraCount > 1 ? `les ${extraCount} doublons` : 'le doublon'} (garder l'original)
+              </button>
+            </div>
+            ${g.files.map((f, i) => {
+              const fSize = fmtBytes(f.size ?? unitSize);
+              return `
+              <div class="dup-row t-between" style="padding:5px 0;border-top:1px solid var(--t-border);font-size:0.8rem;gap:10px;">
+                <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1;" title="${esc(f.path)}">
+                  ${i === 0 ? '🟢 <strong>[Original]</strong> ' : '🟠 [Double] '}${esc(f.path)}
+                </span>
+                <div class="t-row" style="gap:6px;flex-shrink:0;">
+                  <span style="font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:0.76rem;font-weight:700;padding:2px 8px;border-radius:6px;background:rgba(148,163,184,0.14);border:1px solid var(--t-border);white-space:nowrap;" title="Taille exacte du fichier (${(f.size ?? unitSize).toLocaleString('fr-FR')} octets)">
+                    ${fSize}
+                  </span>
+                  <button type="button" class="t-btn t-btn-sm" data-dp-open="${esc(f.path)}" title="Afficher dans le dossier">📂</button>
+                  ${i > 0 ? `<button type="button" class="t-btn t-btn-sm" data-dp-keep="${gi}:${i}" title="Garder cette copie comme Original">⭐ Garder</button>` : ''}
+                  <button type="button" class="t-btn t-btn-sm t-btn-danger" data-dt="${esc(f.path)}" data-dt-orig="${i === 0 ? '1' : '0'}">🗑 Corbeille</button>
+                </div>
               </div>
-            `).join('')}
+              `;
+            }).join('')}
           </div>
-        `).join('')}
+          `;
+        }).join('')}
       </div>
     `;
   }

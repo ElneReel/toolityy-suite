@@ -442,6 +442,7 @@ export const rustApi = {
   openAppDataFolder: () => invoke<boolean>('sys_open_appdata'),
   showItemInFolder: (filePath: string) => invoke<boolean>('sys_show_in_folder', { filePath }),
   trashItem: (filePath: string) => invoke<boolean>('sys_trash_item', { filePath }),
+  trashItems: (filePaths: string[]) => invoke<number>('sys_trash_items', { filePaths }),
   getSupportedExtensions: () => invoke<SupportedExt[]>('sys_supported_extensions'),
   registerDefaultApps: () => invoke<{ ok: boolean; registeredCount: number; exePath: string }>('sys_register_defaults'),
   openDefaultAppsSettings: () => invoke<boolean>('sys_open_defaults_settings'),

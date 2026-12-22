@@ -74,9 +74,41 @@ fn sys_show_in_folder(file_path: String) -> bool {
 }
 
 #[tauri::command]
-fn sys_trash_item(file_path: String) -> Result<bool, String> {
-    trash::delete(&file_path).map_err(|e| e.to_string())?;
-    Ok(true)
+async fn sys_trash_item(file_path: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        trash::delete(&file_path).map_err(|e| e.to_string())?;
+        Ok(true)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn sys_trash_items(file_paths: Vec<String>) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if file_paths.is_empty() {
+            return Ok(0usize);
+        }
+        if trash::delete_all(&file_paths).is_ok() {
+            return Ok(file_paths.len());
+        }
+        let mut deleted = 0usize;
+        let mut last_err: Option<String> = None;
+        for p in &file_paths {
+            match trash::delete(p) {
+                Ok(()) => deleted += 1,
+                Err(e) => last_err = Some(e.to_string()),
+            }
+        }
+        if deleted == 0 {
+            if let Some(err) = last_err {
+                return Err(err);
+            }
+        }
+        Ok(deleted)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1058,6 +1090,7 @@ pub fn run() {
             sys_open_appdata,
             sys_show_in_folder,
             sys_trash_item,
+            sys_trash_items,
             sys_supported_extensions,
             sys_register_defaults,
             sys_open_defaults_settings,
