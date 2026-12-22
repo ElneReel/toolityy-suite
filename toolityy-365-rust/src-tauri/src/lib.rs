@@ -224,10 +224,10 @@ fn sys_read_clipboard() -> String {
 }
 
 #[tauri::command]
-async fn sys_take_startup_file(state: tauri::State<'_, StartupFileState>) -> Option<FileReadDto> {
+fn sys_take_startup_file(state: tauri::State<'_, StartupFileState>) -> Option<FileReadDto> {
     let path_opt = state.0.lock().ok()?.take();
     let p_str = path_opt?;
-    fs_read_direct(p_str).await.ok()
+    read_file_direct_sync(p_str).ok()
 }
 
 // =========================================================================
@@ -322,9 +322,7 @@ async fn rust_write_pptx(file_path: String, slides: Vec<ooxml_engine::PptxSlideD
 // =========================================================================
 // FILESYSTEM, CRYPTO, RAYON DUPLICATES, RENAME, SIBLINGS, BACKUP
 // =========================================================================
-#[tauri::command]
-async fn fs_read_direct(file_path: String) -> Result<FileReadDto, String> {
-  tauri::async_runtime::spawn_blocking(move || {
+fn read_file_direct_sync(file_path: String) -> Result<FileReadDto, String> {
     let meta = fs::metadata(&file_path).map_err(|e| e.to_string())?;
     let name = Path::new(&file_path).file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
     store::add_recent_file(&file_path, &name, meta.len());
@@ -342,9 +340,13 @@ async fn fs_read_direct(file_path: String) -> Result<FileReadDto, String> {
         B64.encode(fs::read(&file_path).map_err(|e| e.to_string())?)
     };
     Ok(FileReadDto { path: file_path, name, size: meta.len(), base64 })
-  })
-  .await
-  .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn fs_read_direct(file_path: String) -> Result<FileReadDto, String> {
+    tauri::async_runtime::spawn_blocking(move || read_file_direct_sync(file_path))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
