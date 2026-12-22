@@ -54,7 +54,7 @@ jobs:
         if: matrix.os_name == 'windows'
         shell: pwsh
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }} secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           New-Item -ItemType Directory -Path "toolityy-365-rust/src-tauri/libs" -Force | Out-Null
           if (-not (Test-Path "toolityy-365-rust/src-tauri/libs/ffmpeg.exe")) {
@@ -107,7 +107,7 @@ jobs:
       - name: Build Toolityy Suite (${{ matrix.os_name }})
         uses: tauri-apps/tauri-action@v0
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }} secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NO_STRIP: 'true'
         with:
           projectPath: toolityy-365-rust
