@@ -224,10 +224,10 @@ fn sys_read_clipboard() -> String {
 }
 
 #[tauri::command]
-fn sys_take_startup_file(state: tauri::State<'_, StartupFileState>) -> Option<FileReadDto> {
+async fn sys_take_startup_file(state: tauri::State<'_, StartupFileState>) -> Option<FileReadDto> {
     let path_opt = state.0.lock().ok()?.take();
     let p_str = path_opt?;
-    fs_read_direct(p_str).ok()
+    fs_read_direct(p_str).await.ok()
 }
 
 // =========================================================================
