@@ -65,6 +65,14 @@ fn state_lock() -> &'static Mutex<ServerState> {
     })
 }
 
+/// Poison-tolerant lock: this server parses untrusted LAN input, so if one
+/// handler panics while holding the state, every later `.lock().unwrap()`
+/// would panic on the poisoned mutex and permanently kill the server.
+/// Recover the guard instead.
+fn lock_state() -> std::sync::MutexGuard<'static, ServerState> {
+    state_lock().lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn detect_local_ipv4() -> String {
     if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
         if sock.connect("8.8.8.8:80").is_ok() {
@@ -332,7 +340,7 @@ fn handle_lan_http(mut stream: TcpStream, local_ip: String, port: u16) {
     }
 
     let (dlna_name, items) = {
-        let st = state_lock().lock().unwrap();
+        let st = lock_state();
         (st.dlna_name.clone(), st.items.clone())
     };
     let base_url = format!("http://{}:{}", local_ip, port);
@@ -537,7 +545,7 @@ fn spawn_ssdp_responder(running: Arc<AtomicBool>, local_ip: String, port: u16) {
 }
 
 pub fn get_status() -> LanServerStatus {
-    let st = state_lock().lock().unwrap();
+    let st = lock_state();
     let running = st.running.load(Ordering::Relaxed);
     let ip = detect_local_ipv4();
     let video_count = st.items.iter().filter(|x| x.kind == "video").count();
@@ -564,7 +572,7 @@ pub fn start_server(folders: Vec<String>, port: u16, name: String) -> Result<Lan
     let dlna_name = if name.trim().is_empty() { "Toolityy Media Server".into() } else { name.trim().to_string() };
 
     let was_running = {
-        let mut st = state_lock().lock().unwrap();
+        let mut st = lock_state();
         st.folders = folders;
         st.items = items;
         st.dlna_name = dlna_name;
@@ -584,7 +592,7 @@ pub fn start_server(folders: Vec<String>, port: u16, name: String) -> Result<Lan
 
     let flag = Arc::new(AtomicBool::new(true));
     {
-        let mut st = state_lock().lock().unwrap();
+        let mut st = lock_state();
         st.port = actual_port;
         st.running = flag.clone();
     }
@@ -611,7 +619,7 @@ pub fn start_server(folders: Vec<String>, port: u16, name: String) -> Result<Lan
 
 pub fn stop_server() -> LanServerStatus {
     {
-        let st = state_lock().lock().unwrap();
+        let st = lock_state();
         st.running.store(false, Ordering::Relaxed);
     }
     get_status()

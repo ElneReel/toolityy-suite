@@ -330,16 +330,29 @@ export function mountMediaPlayer(
       gainNode.connect(analyser);
       analyser.connect(audioCtx.destination);
       audioConnected = true;
-      drawAudioSpectrum();
+      startSpectrum();
     } catch {}
   }
 
-  function drawAudioSpectrum() {
+  let spectrumRunning = false;
+  let spectrumData: Uint8Array<ArrayBuffer> | null = null;
+
+  function startSpectrum() {
+    if (spectrumRunning) return;
+    spectrumRunning = true;
     requestAnimationFrame(drawAudioSpectrum);
-    if (!isAudioOnly || !analyser || video.paused) return;
+  }
+
+  function drawAudioSpectrum() {
+    // The loop only lives while audio is actually playing on screen:
+    // previously it rescheduled itself at 60 fps for the whole session,
+    // even during video playback or while the view was hidden.
+    if (!isAudioOnly || !analyser || video.paused || !root.classList.contains('active')) { spectrumRunning = false; return; }
+    requestAnimationFrame(drawAudioSpectrum);
     const ctx = vizCanvas.getContext('2d');
     if (!ctx) return;
-    const data = new Uint8Array(analyser.frequencyBinCount);
+    if (!spectrumData || spectrumData.length !== analyser.frequencyBinCount) spectrumData = new Uint8Array(analyser.frequencyBinCount);
+    const data = spectrumData;
     analyser.getByteFrequencyData(data);
     ctx.fillStyle = '#090d16';
     ctx.fillRect(0, 0, vizCanvas.width, vizCanvas.height);
@@ -717,6 +730,11 @@ export function mountMediaPlayer(
     else { video.pause(); $('#mpPlayBtn').textContent = '▶ Lire'; }
   }
   $('#mpPlayBtn').addEventListener('click', togglePlay);
+  video.addEventListener('play', () => startSpectrum());
+  // Restart the spectrum when the view becomes visible again mid-playback.
+  new MutationObserver(() => { if (root.classList.contains('active')) startSpectrum(); })
+    .observe(root, { attributes: true, attributeFilter: ['class'] });
+
   video.addEventListener('click', togglePlay);
   $('#mpBack10').addEventListener('click', () => { seekToSec(getCurrentTimeSec() - 10); });
   $('#mpFwd10').addEventListener('click', () => { seekToSec(getCurrentTimeSec() + 10); });

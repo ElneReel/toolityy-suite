@@ -1,15 +1,15 @@
 import './styles/app.css';
 import { DocxBlock, FileReadDto, isTauriRuntime, MailAccount, MailFolder, MailMessage, MailProvider, rustApi, UpdateCheckResult } from './api/tauriBridge';
 import { ensureDocumentFonts, populateFontSelect, preloadCachedFonts } from './api/fonts';
-import { mountRustSheets, SheetsController } from './apps/sheets';
-import { mountPhotoViewer, PhotoViewerController } from './apps/photos';
-import { mountMediaPlayer, MediaPlayerController } from './apps/mediaPlayer';
-import { mountVideoEditor, VideoEditorController } from './apps/videoEditor';
-import { mountMusicPlayer, MusicPlayerController } from './apps/musicPlayer';
-import { mountCloudDrive } from './apps/cloudDrive';
-import { mountMediaServerView } from './apps/mediaServer';
-import { mountQuickDropView } from './apps/quickDrop';
-import { mountRustToolbox, ToolboxController } from './apps/toolbox';
+// Heavy apps are NOT statically imported: their mount functions are loaded with
+// dynamic import() on first open of their view (see switchApp). Only the
+// controller types are imported here (erased at compile time, zero runtime cost).
+import type { SheetsController } from './apps/sheets';
+import type { PhotoViewerController } from './apps/photos';
+import type { MediaPlayerController } from './apps/mediaPlayer';
+import type { VideoEditorController } from './apps/videoEditor';
+import type { MusicPlayerController } from './apps/musicPlayer';
+import type { ToolboxController } from './apps/toolbox';
 import { applySuiteLanguage, getUiStrings, installTranslatedContextMenu, SUITE_LANGS } from './utils/i18n';
 import { normalizeSavePath } from './utils/pathFormat';
 import { GIRLY_SVG_ICONS, GIRLY_TILE_STYLES, type SuiteThemeMode } from './utils/girlyIcons';
@@ -450,7 +450,46 @@ document.getElementById('t365MpStop')?.addEventListener('click', () => {
   updateMiniPlayerWidget();
 });
 
-function switchApp(appId: string) {
+// =========================================================================
+// LAZY CLASSIC SCRIPTS — vendors & studio modules (formerly all loaded from
+// index.html at startup: ~1.5 MB parsed before the first screen). Each one is
+// now fetched once, memoized, on first open of the view that needs it.
+// Dependencies are awaited BEFORE the module that consumes them.
+// =========================================================================
+const scriptPromises = new Map<string, Promise<void>>();
+function loadScriptOnce(src: string): Promise<void> {
+  const existing = scriptPromises.get(src);
+  if (existing) return existing;
+  const p = new Promise<void>((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = src;
+    s.onload = () => resolve();
+    s.onerror = () => { scriptPromises.delete(src); reject(new Error(`Échec de chargement : ${src}`)); };
+    document.head.appendChild(s);
+  });
+  scriptPromises.set(src, p);
+  return p;
+}
+const VENDOR_SCRIPT = {
+  jszip: './vendor/jszip.min.js',
+  purify: './vendor/purify.min.js',
+  pdfLib: './vendor/pdf-lib.min.js',
+  pdfJs: './vendor/pdf.min.js',
+  qrcode: './vendor/qrcode.js',
+  tesseract: './vendor/tesseract.min.js'
+} as const;
+const MODULE_SCRIPT = {
+  pdfStudio: './modules/pdf-studio.js',
+  exifStudio: './modules/exif-studio.js',
+  idPhotoStudio: './modules/id-photo-studio.js',
+  officeDocs: './modules/office-docs.js',
+  officeSlides: './modules/office-slides.js'
+} as const;
+function ensureScripts(srcs: readonly string[]): Promise<void[]> {
+  return Promise.all(srcs.map((s) => loadScriptOnce(s)));
+}
+
+async function switchApp(appId: string): Promise<void> {
   if (!APP_TITLES[appId]) return;
   currentAppId = appId;
   document.querySelectorAll<HTMLButtonElement>('.t365-nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.app === appId));
@@ -460,64 +499,93 @@ function switchApp(appId: string) {
   updateMiniPlayerWidget();
 
   if (appId === 'home') renderHomeView();
-  if (appId === 'mail') renderMailView();
+  if (appId === 'mail') { await ensureScripts([VENDOR_SCRIPT.purify]); renderMailView(); }
   if (appId === 'calendar') renderCalendarView();
   if (appId === 'contacts') renderContactsView();
   if (appId === 'notes') renderNotesTasksView();
   if (appId === 'settings') renderSettingsView();
 
-  if (appId === 'docs' && !mounted.docs) { mounted.docs = true; mountDocsStudio(); }
-  if (appId === 'sheets' && !mounted.sheets) { mounted.sheets = true; sheetsCtrl = mountRustSheets(document.getElementById('view-sheets')!, { showToast }); }
-  if (appId === 'slides' && !mounted.slides) { mounted.slides = true; mountSlidesStudio(); }
+  if (appId === 'docs' && !mounted.docs) {
+    mounted.docs = true;
+    await ensureScripts([VENDOR_SCRIPT.purify, VENDOR_SCRIPT.jszip, MODULE_SCRIPT.officeDocs]);
+    mountDocsStudio();
+  }
+  if (appId === 'sheets' && !mounted.sheets) {
+    mounted.sheets = true;
+    const m = await import('./apps/sheets');
+    sheetsCtrl = m.mountRustSheets(document.getElementById('view-sheets')!, { showToast });
+  }
+  if (appId === 'slides' && !mounted.slides) {
+    mounted.slides = true;
+    await ensureScripts([VENDOR_SCRIPT.jszip, VENDOR_SCRIPT.pdfLib, MODULE_SCRIPT.officeSlides]);
+    mountSlidesStudio();
+  }
   if (appId === 'pdf' && !mounted.pdf) {
     mounted.pdf = true;
+    await ensureScripts([VENDOR_SCRIPT.pdfJs, VENDOR_SCRIPT.pdfLib, VENDOR_SCRIPT.jszip, VENDOR_SCRIPT.tesseract, MODULE_SCRIPT.pdfStudio]);
     const v = document.getElementById('view-pdf')!;
     if ((window as any).renderPdfStudioPro) (window as any).renderPdfStudioPro(v, makeStudioHelpers(v));
   }
   if (appId === 'photos' && !mounted.photos) {
     mounted.photos = true;
-    photoCtrl = mountPhotoViewer(document.getElementById('view-photos')!, {
+    // photos/lightroom optionally export to PDF through window.PDFLib (guarded
+    // in their code): preload it so the feature behaves exactly as before.
+    await ensureScripts([VENDOR_SCRIPT.pdfLib]);
+    const m = await import('./apps/photos');
+    photoCtrl = m.mountPhotoViewer(document.getElementById('view-photos')!, {
       showToast, downloadBlob: desktopDownloadBlobVoid,
-      openInToolbox: (tab) => { switchApp('toolbox'); toolboxCtrl?.openTab(tab); }
+      openInToolbox: (tab) => { void switchApp('toolbox').then(() => toolboxCtrl?.openTab(tab)); }
     });
   }
   if (appId === 'media' && !mounted.media) {
     mounted.media = true;
-    mediaCtrl = mountMediaPlayer(document.getElementById('view-media')!, { showToast, downloadBlob: desktopDownloadBlobVoid });
+    const m = await import('./apps/mediaPlayer');
+    mediaCtrl = m.mountMediaPlayer(document.getElementById('view-media')!, { showToast, downloadBlob: desktopDownloadBlobVoid });
   }
   if (appId === 'videoeditor' && !mounted.videoeditor) {
     mounted.videoeditor = true;
-    videoEditorCtrl = mountVideoEditor(document.getElementById('view-videoeditor')!, { showToast, downloadBlob: desktopDownloadBlobVoid });
+    const m = await import('./apps/videoEditor');
+    videoEditorCtrl = m.mountVideoEditor(document.getElementById('view-videoeditor')!, { showToast, downloadBlob: desktopDownloadBlobVoid });
   }
   if (appId === 'music' && !mounted.music) {
     mounted.music = true;
-    musicCtrl = mountMusicPlayer(document.getElementById('view-music')!, {
+    const m = await import('./apps/musicPlayer');
+    musicCtrl = m.mountMusicPlayer(document.getElementById('view-music')!, {
       showToast,
-      openInToolbox: (tab) => { switchApp('toolbox'); toolboxCtrl?.openTab(tab); }
+      openInToolbox: (tab) => { void switchApp('toolbox').then(() => toolboxCtrl?.openTab(tab)); }
     });
   }
   if (appId === 'cloud' && !mounted.cloud) {
     mounted.cloud = true;
-    mountCloudDrive(document.getElementById('view-cloud')!, {
+    const m = await import('./apps/cloudDrive');
+    m.mountCloudDrive(document.getElementById('view-cloud')!, {
       showToast,
       openPath: async (p) => { await routeOpenedFile(await rustApi.readFileDirect(p)); }
     });
   }
   if (appId === 'tvserver' && !mounted.tvserver) {
     mounted.tvserver = true;
-    mountMediaServerView(document.getElementById('view-tvserver')!, { showToast });
+    await ensureScripts([VENDOR_SCRIPT.qrcode]);
+    const m = await import('./apps/mediaServer');
+    m.mountMediaServerView(document.getElementById('view-tvserver')!, { showToast });
   }
   if (appId === 'drop' && !mounted.drop) {
     mounted.drop = true;
-    mountQuickDropView(document.getElementById('view-drop')!, {
+    await ensureScripts([VENDOR_SCRIPT.qrcode]);
+    const m = await import('./apps/quickDrop');
+    m.mountQuickDropView(document.getElementById('view-drop')!, {
       showToast,
       openPath: async (p) => { await routeOpenedFile(await rustApi.readFileDirect(p)); }
     });
   }
   if (appId === 'toolbox' && !mounted.toolbox) {
     mounted.toolbox = true;
+    // The toolbox renders the EXIF / ID-photo studios and QR codes on tab open
+    // (guarded window.* lookups in toolbox.ts): preload their scripts + vendors.
+    await ensureScripts([VENDOR_SCRIPT.qrcode, VENDOR_SCRIPT.jszip, VENDOR_SCRIPT.pdfLib, MODULE_SCRIPT.exifStudio, MODULE_SCRIPT.idPhotoStudio]);
+    const m = await import('./apps/toolbox');
     const v = document.getElementById('view-toolbox')!;
-    toolboxCtrl = mountRustToolbox(v, makeStudioHelpers(v));
+    toolboxCtrl = m.mountRustToolbox(v, makeStudioHelpers(v));
   }
 }
 
@@ -594,7 +662,7 @@ function mountDocsStudio() {
 }
 
 async function loadDocxFile(filePath: string) {
-  switchApp('docs');
+  await switchApp('docs');
   try {
     const res = await rustApi.readDocxRust(filePath);
     if (res.fonts?.length && appSettings.autoDownloadFonts !== false) {
@@ -660,7 +728,7 @@ async function loadPptxFile(filePath: string) {
     };
     localStorage.setItem('toolityy_office_slides_v1', JSON.stringify(deck));
     mounted.slides = false;
-    switchApp('slides');
+    await switchApp('slides');
     showToast(`Diaporama « ${res.title} » ouvert (${res.slides.length} pages) !`);
   } catch (err) {
     showToast('Impossible d’ouvrir cette présentation : ' + String(err));
@@ -691,27 +759,27 @@ function dispatchMultiToInput(inp: HTMLInputElement | null, items: { bytes: Uint
 async function routeOpenedFile(payload: FileReadDto) {
   const ext = (payload.name.split('.').pop() || '').toLowerCase();
   if (ext === 'docx') return loadDocxFile(payload.path);
-  if (ext === 'xlsx') { switchApp('sheets'); await sheetsCtrl?.openXlsxPath(payload.path); return; }
-  if (ext === 'csv' || ext === 'tsv') { switchApp('sheets'); await sheetsCtrl?.openCsvText(payload.name, new TextDecoder().decode(base64ToUint8(payload.base64))); return; }
+  if (ext === 'xlsx') { await switchApp('sheets'); await sheetsCtrl?.openXlsxPath(payload.path); return; }
+  if (ext === 'csv' || ext === 'tsv') { await switchApp('sheets'); await sheetsCtrl?.openCsvText(payload.name, new TextDecoder().decode(base64ToUint8(payload.base64))); return; }
   if (ext === 'pptx') return loadPptxFile(payload.path);
   if (ext === 'pdf') {
-    switchApp('pdf');
+    await switchApp('pdf');
     window.setTimeout(() => dispatchToInput(document.getElementById('psInput') as HTMLInputElement | null, base64ToUint8(payload.base64), payload.name, 'application/pdf'), 100);
     return;
   }
-  if (/^(png|jpe?g|webp|gif|bmp|svg|ico|avif|toolityy-img)$/.test(ext)) { switchApp('photos'); await photoCtrl?.openFile(payload); return; }
-  if (ext === 'toolityy-vid') { switchApp('videoeditor'); await videoEditorCtrl?.openProjectPath(payload.path); return; }
-  if (/^(mp4|mkv|webm|avi|mov|m4v|wmv|flv|ts|m2ts|mpg|mpeg|ogv)$/.test(ext)) { switchApp('media'); await mediaCtrl?.openMediaPath(payload.path); return; }
-  if (/^(mp3|wav|flac|ogg|m4a|aac|opus|wma)$/.test(ext)) { switchApp('music'); await musicCtrl?.openAudioPath(payload.path); return; }
+  if (/^(png|jpe?g|webp|gif|bmp|svg|ico|avif|toolityy-img)$/.test(ext)) { await switchApp('photos'); await photoCtrl?.openFile(payload); return; }
+  if (ext === 'toolityy-vid') { await switchApp('videoeditor'); await videoEditorCtrl?.openProjectPath(payload.path); return; }
+  if (/^(mp4|mkv|webm|avi|mov|m4v|wmv|flv|ts|m2ts|mpg|mpeg|ogv)$/.test(ext)) { await switchApp('media'); await mediaCtrl?.openMediaPath(payload.path); return; }
+  if (/^(mp3|wav|flac|ogg|m4a|aac|opus|wma)$/.test(ext)) { await switchApp('music'); await musicCtrl?.openAudioPath(payload.path); return; }
   if (/^(txt|md|html|htm|rtf)$/.test(ext)) {
-    switchApp('docs');
+    await switchApp('docs');
     window.setTimeout(() => dispatchToInput(document.getElementById('odImportInput') as HTMLInputElement | null, base64ToUint8(payload.base64), payload.name, 'text/plain'), 100);
     return;
   }
-  if (ext === 'eml') { switchApp('mail'); mailState.selectedMsg = await rustApi.mailOpenEml(payload.path); renderMailView(); return; }
+  if (ext === 'eml') { await switchApp('mail'); mailState.selectedMsg = await rustApi.mailOpenEml(payload.path); renderMailView(); return; }
   if (ext === 'ics') { await importIcsText(new TextDecoder().decode(base64ToUint8(payload.base64))); switchApp('calendar'); return; }
   if (ext === 'vcf') { await importContactsFromVcf(new TextDecoder().decode(base64ToUint8(payload.base64))); switchApp('contacts'); return; }
-  if (ext === 't365enc') { switchApp('toolbox'); toolboxCtrl?.openTab('crypto', payload.path); }
+  if (ext === 't365enc') { await switchApp('toolbox'); toolboxCtrl?.openTab('crypto', payload.path); }
 }
 
 document.querySelectorAll<HTMLButtonElement>('.t365-nav-btn[data-app]').forEach((b) => b.addEventListener('click', () => switchApp(b.dataset.app || 'home')));
@@ -744,7 +812,7 @@ document.getElementById('topOpenFileBtn')!.addEventListener('click', async () =>
   const otherPaths = picked.filter((p) => !p.toLowerCase().endsWith('.pdf'));
   if (pdfPaths.length > 1) {
     const payloads = await Promise.all(pdfPaths.map((p) => rustApi.readFileDirect(p)));
-    switchApp('pdf');
+    await switchApp('pdf');
     window.setTimeout(() => {
       dispatchMultiToInput(
         document.getElementById('psInput') as HTMLInputElement | null,
@@ -1039,8 +1107,7 @@ async function renderHomeView() {
   v.querySelectorAll<HTMLButtonElement>('[data-j]').forEach((b) => b.addEventListener('click', () => switchApp(b.dataset.j || 'home')));
   v.querySelector('#hDefBtn')!.addEventListener('click', () => switchApp('settings'));
   v.querySelector('#hTplBtn')!.addEventListener('click', () => {
-    switchApp('docs');
-    window.setTimeout(() => (window as any).t365OpenDocTemplates?.(), 60);
+    void switchApp('docs').then(() => (window as any).t365OpenDocTemplates?.());
   });
   v.querySelector('#hOpenBtn')!.addEventListener('click', () => document.getElementById('topOpenFileBtn')!.click());
   v.querySelector('#hPick')!.addEventListener('click', () => document.getElementById('topOpenFileBtn')!.click());
@@ -3118,7 +3185,7 @@ function renderContactsView(q = '') {
     await rustApi.storeSet('contacts', contactsList);
     renderContactsView('');
   });
-  v.querySelectorAll<HTMLButtonElement>('[data-cm]').forEach((b) => b.addEventListener('click', () => { switchApp('mail'); openComposeModal({ to: b.dataset.cm }); }));
+  v.querySelectorAll<HTMLButtonElement>('[data-cm]').forEach((b) => b.addEventListener('click', () => { void switchApp('mail').then(() => openComposeModal({ to: b.dataset.cm })); }));
   v.querySelectorAll<HTMLButtonElement>('[data-cdel]').forEach((b) => b.addEventListener('click', async () => { contactsList = contactsList.filter((x) => x.id !== b.dataset.cdel); await rustApi.storeSet('contacts', contactsList); renderContactsView(q); }));
   v.querySelector('#ctExpVcf')!.addEventListener('click', () => {
     const vcf = contactsList.map((c) => `BEGIN:VCARD\r\nVERSION:3.0\r\nFN:${c.name}\r\nEMAIL:${c.email}\r\nTEL:${c.phone}\r\nORG:${c.company}\r\nEND:VCARD`).join('\r\n');
@@ -3401,7 +3468,7 @@ async function renderSettingsView() {
   const startMedia = launch?.media || params.get('media');
   const startT = Number(launch?.t ?? params.get('t') ?? 0);
   if (startApp && APP_TITLES[startApp]) {
-    switchApp(startApp);
+    await switchApp(startApp);
     if (startMedia) {
       if (startApp === 'media') await (mediaCtrl as MediaPlayerController | null)?.openMediaPath(startMedia, true, startT);
       else if (startApp === 'music') await (musicCtrl as MusicPlayerController | null)?.openAudioPath(startMedia);
@@ -3539,13 +3606,13 @@ async function renderSettingsView() {
         keywords: `${id} ${title}`,
         run: () => switchApp(id)
       })),
-      { label: 'Radar d’Espace Disque', cat: 'Boîte à outils', keywords: 'disque espace gros fichiers stockage radar', run: () => { switchApp('toolbox'); toolboxCtrl?.openTab('disk'); } },
-      { label: 'Broyeur Cryptographique 3 Passes', cat: 'Boîte à outils', keywords: 'broyer effacer detruire secret shredder', run: () => { switchApp('toolbox'); toolboxCtrl?.openTab('shred'); } },
-      { label: 'Coffre de Mots de Passe (Windows Hello)', cat: 'Boîte à outils', keywords: 'mdp coffre password vault hello pin', run: () => { switchApp('toolbox'); toolboxCtrl?.openTab('vault'); } },
-      { label: 'Nettoyeur EXIF / GPS & Photo d’Identité', cat: 'Boîte à outils', keywords: 'exif gps identite passeport 300 dpi', run: () => { switchApp('toolbox'); toolboxCtrl?.openTab('exif'); } },
-      { label: 'Générateur de QR Code Libre (Lien, Wi-Fi, Contact)', cat: 'Boîte à outils', keywords: 'qr code qrcode wifi lien vcard svg png', run: () => { switchApp('toolbox'); toolboxCtrl?.openTab('qrcode'); } },
-      { label: 'Nouveau message e-mail', cat: 'Action', keywords: 'ecrire mail email composer', run: () => { switchApp('mail'); openComposeModal(); } },
-      { label: 'Bibliothèque de Modèles (CV, Lettres, Factures & SoutienCitoyen)', cat: 'Action', keywords: 'cv modele lettre soutiencitoyen gratuit facture devis attestation', run: () => { switchApp('docs'); window.setTimeout(() => (window as any).t365OpenDocTemplates?.(), 60); } },
+      { label: 'Radar d’Espace Disque', cat: 'Boîte à outils', keywords: 'disque espace gros fichiers stockage radar', run: () => { void switchApp('toolbox').then(() => toolboxCtrl?.openTab('disk')); } },
+      { label: 'Broyeur Cryptographique 3 Passes', cat: 'Boîte à outils', keywords: 'broyer effacer detruire secret shredder', run: () => { void switchApp('toolbox').then(() => toolboxCtrl?.openTab('shred')); } },
+      { label: 'Coffre de Mots de Passe (Windows Hello)', cat: 'Boîte à outils', keywords: 'mdp coffre password vault hello pin', run: () => { void switchApp('toolbox').then(() => toolboxCtrl?.openTab('vault')); } },
+      { label: 'Nettoyeur EXIF / GPS & Photo d’Identité', cat: 'Boîte à outils', keywords: 'exif gps identite passeport 300 dpi', run: () => { void switchApp('toolbox').then(() => toolboxCtrl?.openTab('exif')); } },
+      { label: 'Générateur de QR Code Libre (Lien, Wi-Fi, Contact)', cat: 'Boîte à outils', keywords: 'qr code qrcode wifi lien vcard svg png', run: () => { void switchApp('toolbox').then(() => toolboxCtrl?.openTab('qrcode')); } },
+      { label: 'Nouveau message e-mail', cat: 'Action', keywords: 'ecrire mail email composer', run: () => { void switchApp('mail').then(() => openComposeModal()); } },
+      { label: 'Bibliothèque de Modèles (CV, Lettres, Factures & SoutienCitoyen)', cat: 'Action', keywords: 'cv modele lettre soutiencitoyen gratuit facture devis attestation', run: () => { void switchApp('docs').then(() => (window as any).t365OpenDocTemplates?.()); } },
       { label: 'Changer de thème (Clair / Sombre / Ultra Girly)', cat: 'Action', keywords: 'theme dark light clair sombre girly rose', run: () => document.getElementById('topThemeBtn')?.click() },
       { label: 'Activer le thème Ultra Girly 💖', cat: 'Action', keywords: 'girly rose pink kawaii coeur pastel glamour', run: () => applyThemeSelection('girly') },
       { label: 'Studio Vidéo Pro 4K (LUTs, VFX, Karaoké, Flou)', cat: 'Action', keywords: 'video 4k montage create lut vfx chroma key sous-titres karaoke flou', run: () => switchApp('video') },
@@ -3568,7 +3635,7 @@ async function renderSettingsView() {
         label: `${c.name}${c.email ? ` (${c.email})` : ''}`,
         cat: 'Contact',
         keywords: `${c.name} ${c.email} ${c.phone}`,
-        run: () => { if (c.email) { switchApp('mail'); openComposeModal({ to: c.email }); } else { switchApp('contacts'); } }
+        run: () => { if (c.email) { void switchApp('mail').then(() => openComposeModal({ to: c.email })); } else { switchApp('contacts'); } }
       })),
       ...notesList.slice(0, 10).map((n) => ({
         label: n.title || 'Note sans titre',

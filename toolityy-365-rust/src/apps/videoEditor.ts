@@ -1280,7 +1280,29 @@ export function mountVideoEditor(
     const blob = await new Promise<Blob | null>((res) => canvas.toBlob(res, 'image/png'));
     if (blob) await downloadBlob(blob, `${projName}-miniature.png`);
   });
-  $('#veDelClipBtn').addEventListener('click', () => { if (!selectedClipId) return; pushUndo(); clips = clips.filter((c) => c.id !== selectedClipId); selectedClipId = null; renderTimeline(); syncInspector(); renderFrame(); });
+  function releaseClipMedia(clip: TimelineClip) {
+    for (const el of [clip.videoEl, clip.audioEl]) {
+      if (!el) continue;
+      try { el.pause(); el.removeAttribute('src'); el.load(); } catch { /* ignore */ }
+    }
+    // Blob URLs (synth audio, voice-over, imported images) are owned by the
+    // project: revoke only when no remaining clip still references the same
+    // URL (duplicated clips share it). Stream URLs are left to the backend.
+    if (clip.mediaUrl && clip.mediaUrl.startsWith('blob:') && !clips.some((c) => c.mediaUrl === clip.mediaUrl)) {
+      URL.revokeObjectURL(clip.mediaUrl);
+    }
+    clip.videoEl = undefined; clip.audioEl = undefined; clip.imgEl = undefined;
+  }
+
+  $('#veDelClipBtn').addEventListener('click', () => {
+    if (!selectedClipId) return;
+    pushUndo();
+    const removed = clips.find((c) => c.id === selectedClipId);
+    clips = clips.filter((c) => c.id !== selectedClipId);
+    if (removed) releaseClipMedia(removed);
+    selectedClipId = null;
+    renderTimeline(); syncInspector(); renderFrame();
+  });
 
   $('#veProxyBtn').addEventListener('click', async () => {
     const c = clips.find((x) => x.id === selectedClipId && x.sourcePath); if (!c || !c.sourcePath) return;
@@ -1444,7 +1466,7 @@ export function mountVideoEditor(
         if (cancelExportRequested) { $('#veExportBanner').style.display = 'none'; isExporting = false; showToast('Exportation annulée.'); return; }
         const ext = (outPath.split('.').pop() || 'mp4').toLowerCase();
         if (ext === 'webm') {
-          const u8 = new Uint8Array(await blob.arrayBuffer()); let bin = ''; for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
+          const u8 = new Uint8Array(await blob.arrayBuffer()); let bin = ''; for (let i = 0; i < u8.length; i += 0x8000) bin += String.fromCharCode(...u8.subarray(i, i + 0x8000));
           await rustApi.writeBase64File(outPath, btoa(bin)); $('#veExportBanner').style.display = 'none'; isExporting = false; showToast('Export WebM terminé !'); return;
         }
         try {

@@ -378,7 +378,7 @@ export function mountMusicPlayer(
 
       audioReady = true;
       applyDspSettings();
-      drawVisualizer();
+      startVisualizer();
     } catch {}
   }
 
@@ -407,7 +407,26 @@ export function mountMusicPlayer(
     });
   }
 
+  let vizRunning = false;
+  let vizFreqBuf: Uint8Array<ArrayBuffer> | null = null;
+  let vizTimeBuf: Uint8Array<ArrayBuffer> | null = null;
+
+  function vizBuf(cur: Uint8Array<ArrayBuffer> | null, size: number): Uint8Array<ArrayBuffer> {
+    return cur && cur.length === size ? cur : new Uint8Array(size);
+  }
+
+  function startVisualizer() {
+    if (vizRunning) return;
+    vizRunning = true;
+    requestAnimationFrame(drawVisualizer);
+  }
+
   function drawVisualizer() {
+    // The loop only lives while a deck is actually playing and the view is on
+    // screen: previously it rescheduled and redrew at 60 fps for the whole
+    // session, even paused and hidden, allocating fresh buffers every frame.
+    const anyPlaying = !deckA.paused || !deckB.paused;
+    if (!anyPlaying || !root.classList.contains('active')) { vizRunning = false; return; }
     requestAnimationFrame(drawVisualizer);
     const ctx = vizCanvas.getContext('2d');
     if (!ctx || !analyserMain) return;
@@ -416,7 +435,8 @@ export function mountMusicPlayer(
     ctx.fillRect(0, 0, w, h);
 
     if (vizMode === 'spectrum') {
-      const bins = new Uint8Array(analyserMain.frequencyBinCount);
+      const bins = vizBuf(vizFreqBuf, analyserMain.frequencyBinCount);
+      vizFreqBuf = bins;
       analyserMain.getByteFrequencyData(bins);
       const bars = 64;
       const bw = (w - 32) / bars;
@@ -435,7 +455,8 @@ export function mountMusicPlayer(
         ctx.fillRect(16 + i * bw, h - 22 - peakHold[i], bw - 3, 2.5);
       }
     } else if (vizMode === 'wave') {
-      const td = new Uint8Array(analyserMain.fftSize);
+      const td = vizBuf(vizTimeBuf, analyserMain.fftSize);
+      vizTimeBuf = td;
       analyserMain.getByteTimeDomainData(td);
       ctx.strokeStyle = '#38bdf8';
       ctx.lineWidth = 2.5;
@@ -448,7 +469,8 @@ export function mountMusicPlayer(
       ctx.stroke();
     } else if (vizMode === 'vu' && analyserL && analyserR) {
       const rms = (an: AnalyserNode) => {
-        const buf = new Uint8Array(an.fftSize);
+        const buf = vizBuf(vizTimeBuf, an.fftSize);
+        vizTimeBuf = buf;
         an.getByteTimeDomainData(buf);
         let sum = 0;
         for (let i = 0; i < buf.length; i++) { const v = (buf[i] - 128) / 128; sum += v * v; }
@@ -642,6 +664,7 @@ export function mountMusicPlayer(
   });
 
   function bindDeckEvents(deck: HTMLAudioElement, tag: 'A' | 'B') {
+    deck.addEventListener('play', () => startVisualizer());
     deck.addEventListener('timeupdate', () => {
       if (activeDeck !== tag) return;
       const t = deck.currentTime;
@@ -669,6 +692,10 @@ export function mountMusicPlayer(
   }
   bindDeckEvents(deckA, 'A');
   bindDeckEvents(deckB, 'B');
+
+  // Restart the visualizer when the view becomes visible again mid-playback.
+  new MutationObserver(() => { if (root.classList.contains('active')) startVisualizer(); })
+    .observe(root, { attributes: true, attributeFilter: ['class'] });
 
   async function openAudioPath(filePath: string) {
     try {

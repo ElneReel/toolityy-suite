@@ -1359,23 +1359,37 @@
     // =======================================================================
     // PAGE RENDERING + TEXT LAYER EXTRACTION (FOR CLICK-TO-EDIT EXISTING TEXT)
     // =======================================================================
+    // Render pipeline state: a sequence token + the in-flight pdf.js task let
+    // us cancel superseded renders (fast page flips / zoom clicks used to run
+    // overlapping renders on the same canvas and throw or paint torn pages).
+    let pageRenderSeq = 0;
+    let pageRenderTask = null;
+
     async function renderActivePage() {
       const p = curPage();
       if (!p) return;
+      const seq = ++pageRenderSeq;
+      if (pageRenderTask) { try { pageRenderTask.cancel(); } catch {} pageRenderTask = null; }
       updateUndoRedoUI();
       currentPageTextBoxes = [];
+      // HiDPI: paint the page bitmap at devicePixelRatio (capped at 2 so a
+      // large page at 220% zoom cannot allocate an enormous canvas), while
+      // the CSS size and the overlay/annotation space stay in CSS pixels.
+      const renderDpr = Math.min(window.devicePixelRatio || 1, 2);
 
       if (p.blankA4) {
         currentPagePt = { w: 595.28, h: 841.89 };
         const w = Math.round(794 * zoom);
         const h = Math.round(1123 * zoom);
-        baseCanvas.width = w;
-        baseCanvas.height = h;
+        baseCanvas.width = Math.round(w * renderDpr);
+        baseCanvas.height = Math.round(h * renderDpr);
+        baseCanvas.style.width = `${w}px`;
+        baseCanvas.style.height = `${h}px`;
         overlayCanvas.width = w;
         overlayCanvas.height = h;
         baseCtx.fillStyle = '#ffffff';
-        baseCtx.fillRect(0, 0, w, h);
-        drawPagePattern(baseCtx, w, h, p.pageStyle);
+        baseCtx.fillRect(0, 0, baseCanvas.width, baseCanvas.height);
+        drawPagePattern(baseCtx, baseCanvas.width, baseCanvas.height, p.pageStyle);
         drawRulers(w, h);
         redrawOverlay();
         return;
@@ -1383,18 +1397,33 @@
 
       const src = sources[p.sourceIdx];
       const pdfPage = await src.pdfJsDoc.getPage(p.origIndex + 1);
+      if (seq !== pageRenderSeq) return;
       const rot = (pdfPage.rotate + p.extraRot) % 360;
       const baseVp = pdfPage.getViewport({ scale: 1, rotation: rot });
       currentPagePt = { w: baseVp.width, h: baseVp.height };
       const fitScale = (780 / baseVp.width) * zoom;
       const vp = pdfPage.getViewport({ scale: fitScale, rotation: rot });
+      const renderVp = renderDpr !== 1
+        ? pdfPage.getViewport({ scale: fitScale * renderDpr, rotation: rot })
+        : vp;
 
-      baseCanvas.width = Math.round(vp.width);
-      baseCanvas.height = Math.round(vp.height);
-      overlayCanvas.width = baseCanvas.width;
-      overlayCanvas.height = baseCanvas.height;
+      baseCanvas.width = Math.round(renderVp.width);
+      baseCanvas.height = Math.round(renderVp.height);
+      baseCanvas.style.width = `${Math.round(vp.width)}px`;
+      baseCanvas.style.height = `${Math.round(vp.height)}px`;
+      overlayCanvas.width = Math.round(vp.width);
+      overlayCanvas.height = Math.round(vp.height);
 
-      await pdfPage.render({ canvasContext: baseCtx, viewport: vp }).promise;
+      pageRenderTask = pdfPage.render({ canvasContext: baseCtx, viewport: renderVp });
+      try {
+        await pageRenderTask.promise;
+      } catch (err) {
+        if (err && err.name === 'RenderingCancelledException') return;
+        throw err;
+      } finally {
+        if (seq === pageRenderSeq) pageRenderTask = null;
+      }
+      if (seq !== pageRenderSeq) return;
 
       // Extract text bounding boxes for "Edit existing PDF text" & search
       try {
@@ -1418,14 +1447,54 @@
         currentPageTextBoxes = [];
       }
 
-      drawRulers(baseCanvas.width, baseCanvas.height);
+      drawRulers(Math.round(vp.width), Math.round(vp.height));
       redrawOverlay();
     }
 
+    // Thumbnails are painted lazily: a 200-page PDF used to trigger 200
+    // getPage+render jobs on every reorder / rotate / search. Now a page's
+    // miniature is rendered only when its card approaches the viewport, and
+    // a rebuild invalidates the previous run's pending renders.
+    let thumbObserver = null;
+    let thumbRunSeq = 0;
+
     async function renderThumbnails() {
+      const runSeq = ++thumbRunSeq;
+      if (thumbObserver) { thumbObserver.disconnect(); thumbObserver = null; }
       const list = $('#psThumbsList', root);
       list.innerHTML = '';
       $('#psPagesCount', root).textContent = `Pages (${pages.length})`;
+      const paintThumb = (tc, pg) => {
+        if (runSeq !== thumbRunSeq || !tc.isConnected) return;
+        const tctx = tc.getContext('2d');
+        if (pg.blankA4) {
+          tctx.fillStyle = '#ffffff';
+          tctx.fillRect(0, 0, tc.width, tc.height);
+          return;
+        }
+        const srcT = sources[pg.sourceIdx];
+        if (!srcT) return;
+        srcT.pdfJsDoc.getPage(pg.origIndex + 1).then((pdfPage) => {
+          if (runSeq !== thumbRunSeq || !tc.isConnected) return;
+          const rot = (pdfPage.rotate + pg.extraRot) % 360;
+          const vp0 = pdfPage.getViewport({ scale: 1, rotation: rot });
+          const sc = 115 / vp0.width;
+          const vp = pdfPage.getViewport({ scale: sc, rotation: rot });
+          tc.width = Math.round(vp.width);
+          tc.height = Math.round(vp.height);
+          pdfPage.render({ canvasContext: tctx, viewport: vp });
+        }).catch(() => {});
+      };
+      if ('IntersectionObserver' in window) {
+        thumbObserver = new IntersectionObserver((entries) => {
+          entries.forEach((en) => {
+            if (en.isIntersecting && en.target._paintThumb) {
+              en.target._paintThumb();
+              thumbObserver.unobserve(en.target);
+            }
+          });
+        }, { root: list, rootMargin: '300px 0px' });
+      }
 
       for (let i = 0; i < pages.length; i++) {
         const p = pages[i];
@@ -1492,24 +1561,12 @@
 
         list.appendChild(card);
 
-        // Render miniature async
+        // Paint the miniature only when the card nears the viewport
+        // (immediately when IntersectionObserver is unavailable).
         const tc = card.querySelector('canvas');
-        const tctx = tc.getContext('2d');
-        if (p.blankA4) {
-          tctx.fillStyle = '#ffffff';
-          tctx.fillRect(0, 0, tc.width, tc.height);
-        } else {
-          const src = sources[p.sourceIdx];
-          src.pdfJsDoc.getPage(p.origIndex + 1).then((pdfPage) => {
-            const rot = (pdfPage.rotate + p.extraRot) % 360;
-            const vp0 = pdfPage.getViewport({ scale: 1, rotation: rot });
-            const sc = 115 / vp0.width;
-            const vp = pdfPage.getViewport({ scale: sc, rotation: rot });
-            tc.width = Math.round(vp.width);
-            tc.height = Math.round(vp.height);
-            pdfPage.render({ canvasContext: tctx, viewport: vp });
-          }).catch(() => {});
-        }
+        tc._paintThumb = () => paintThumb(tc, p);
+        if (thumbObserver) thumbObserver.observe(tc);
+        else tc._paintThumb();
       }
     }
 
@@ -2933,7 +2990,7 @@
         else if (act === 'fullscreen') toggleFullscreen();
         else if (act === 'zoom-fit') fitZoomToViewport();
         else if (act === 'zoom-100') { zoom = 1.0; $('#psZoomLabel', root).textContent = '100%'; renderActivePage(); }
-        else if (act === 'toggle-rulers') { showRulers = !showRulers; drawRulers(baseCanvas.width, baseCanvas.height); }
+        else if (act === 'toggle-rulers') { showRulers = !showRulers; drawRulers(overlayCanvas.width, overlayCanvas.height); }
         else if (act === 'toggle-grid') $('#psGridToggleBtn', root).click();
         else if (act === 'toggle-left') $('#psStudioBody', root).classList.toggle('hide-left');
         else if (act === 'toggle-right') $('#psStudioBody', root).classList.toggle('hide-right');
@@ -2985,7 +3042,14 @@
         return;
       }
       if (document.activeElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)) return;
-      if ((e.ctrlKey || e.metaKey) && key === 'z') { e.preventDefault(); doUndo(); }
+      if ((e.ctrlKey || e.metaKey) && key === 's') {
+        // Ctrl+S exports the document instead of saving the web page.
+        e.preventDefault();
+        const expBtn = $('#psExportPdfBtn', root);
+        const studioEl = $('#psStudio', root);
+        if (expBtn && studioEl && studioEl.style.display !== 'none') expBtn.click();
+      }
+      else if ((e.ctrlKey || e.metaKey) && key === 'z') { e.preventDefault(); doUndo(); }
       else if ((e.ctrlKey || e.metaKey) && key === 'y') { e.preventDefault(); doRedo(); }
       else if ((e.ctrlKey || e.metaKey) && key === 'b') { e.preventDefault(); toggleBold(); }
       else if ((e.ctrlKey || e.metaKey) && key === 'i') { e.preventDefault(); toggleItalic(); }
@@ -2994,6 +3058,8 @@
       else if ((e.ctrlKey || e.metaKey) && key === 'f') { e.preventDefault(); const s = $('#psSearchInput', root); if (s) { s.focus(); s.select(); } }
       else if ((e.ctrlKey || e.metaKey) && key === 'p') { e.preventDefault(); printDocument(); }
       else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedId) { e.preventDefault(); deleteSelectedItem(); }
+      else if (key === '+' || key === '=') { e.preventDefault(); $('#psZoomIn', root).click(); }
+      else if (key === '-') { e.preventDefault(); $('#psZoomOut', root).click(); }
       else if (selectedId && ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
         const p = curPage();
         const it = p ? p.items.find((x) => x.id === selectedId) : null;
@@ -3109,20 +3175,41 @@
     async function loadPdfBuffer(buf, name, append = false) {
       const bytes = new Uint8Array(buf.slice(0));
       let pdfJsDoc;
+      // Surface download/parse progress on the dropzone for large PDFs
+      // (pdf.js reports bytes loaded; total is known from the buffer size).
+      const dropSub = $('#psDrop .dropzone-sub', root);
+      const dropSubOrig = dropSub ? dropSub.textContent : '';
+      const onLoadProgress = ({ loaded, total }) => {
+        if (dropSub && total > 0) {
+          dropSub.textContent = `Chargement du PDF… ${Math.min(100, Math.round((loaded / total) * 100))} % (${(total / 1048576).toFixed(1)} Mo)`;
+        }
+      };
+      const openTask = (data, password) => {
+        const task = window.pdfjsLib.getDocument(password ? { data, password } : { data });
+        task.onProgress = onLoadProgress;
+        return task;
+      };
       try {
-        pdfJsDoc = await window.pdfjsLib.getDocument({ data: buf.slice(0) }).promise;
+        pdfJsDoc = await openTask(buf.slice(0)).promise;
       } catch (err) {
         if (err && (err.name === 'PasswordException' || /password/i.test(err.message || ''))) {
           const pwd = window.prompt('Ce PDF est protégé par mot de passe. Entrez le mot de passe pour l’ouvrir :');
-          if (pwd === null) return;
-          pdfJsDoc = await window.pdfjsLib.getDocument({ data: buf.slice(0), password: pwd }).promise;
+          if (pwd === null) { if (dropSub) dropSub.textContent = dropSubOrig; return; }
+          pdfJsDoc = await openTask(buf.slice(0), pwd).promise;
         } else {
+          if (dropSub) dropSub.textContent = dropSubOrig;
           throw err;
         }
       }
+      if (dropSub) dropSub.textContent = dropSubOrig;
       const srcIdx = append ? sources.length : 0;
 
       if (!append) {
+        // Free the previous document's pdf.js worker memory (parsed pages,
+        // fonts and image caches) instead of leaking it on every new file.
+        for (const oldSrc of sources) {
+          if (oldSrc.pdfJsDoc) { try { await oldSrc.pdfJsDoc.destroy(); } catch {} }
+        }
         sources = [{ bytes, pdfJsDoc }];
         pages = [];
         activePageIdx = 0;
@@ -3574,6 +3661,7 @@
         } else {
           out.innerHTML = html.join('');
         }
+        try { await v2Doc.destroy(); } catch {}
       } catch (err) {
         console.error(err);
         out.textContent = 'Impossible de comparer ce PDF v2.';

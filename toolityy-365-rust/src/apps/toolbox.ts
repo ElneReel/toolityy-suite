@@ -80,6 +80,9 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
     clipHistory = Array.isArray(list) ? list : [];
   });
   setInterval(async () => {
+    // Views stay mounted for the whole session: skip the Rust clipboard poll
+    // entirely while the toolbox is not on screen (same convention as QuickDrop).
+    if (!root.classList.contains('active')) return;
     try {
       const txt = await rustApi.readClipboard();
       if (!txt || txt === lastClipSeen || !txt.trim()) return;

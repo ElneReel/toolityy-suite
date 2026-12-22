@@ -95,8 +95,24 @@ fn sys_open_defaults_settings() -> bool {
 }
 
 #[tauri::command]
-fn sys_monitor() -> crypto_fs::SystemMonitorDto {
-    crypto_fs::get_system_monitor()
+async fn sys_monitor() -> crypto_fs::SystemMonitorDto {
+    // get_system_monitor() builds a full sysinfo snapshot (all processes);
+    // it is polled by the dashboard, so keep it off the UI thread.
+    tauri::async_runtime::spawn_blocking(crypto_fs::get_system_monitor)
+        .await
+        .unwrap_or_else(|_| crypto_fs::SystemMonitorDto {
+            hostname: String::new(),
+            username: String::new(),
+            platform: String::new(),
+            cpu_model: String::new(),
+            cpu_cores: 0,
+            total_mem: 0,
+            used_mem: 0,
+            mem_pct: 0,
+            uptime_sec: 0,
+            appdata_bytes: 0,
+            appdata_files: 0,
+        })
 }
 
 #[tauri::command]
@@ -122,8 +138,10 @@ fn fs_read_text(file_path: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn media_search_subtitles(query: String, lang: String, video_path: Option<String>) -> Result<Vec<crypto_fs::SubtitleSearchHit>, String> {
-    crypto_fs::search_subtitles_online(&query, &lang, video_path)
+async fn media_search_subtitles(query: String, lang: String, video_path: Option<String>) -> Result<Vec<crypto_fs::SubtitleSearchHit>, String> {
+    tauri::async_runtime::spawn_blocking(move || crypto_fs::search_subtitles_online(&query, &lang, video_path))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -139,8 +157,10 @@ fn docs_get_cached_soutien_models() -> Option<String> {
 }
 
 #[tauri::command]
-fn media_download_subtitle(download_url: String, video_path: Option<String>, lang: String) -> Result<crypto_fs::DownloadedSubResult, String> {
-    crypto_fs::download_subtitle_file(&download_url, video_path, &lang)
+async fn media_download_subtitle(download_url: String, video_path: Option<String>, lang: String) -> Result<crypto_fs::DownloadedSubResult, String> {
+    tauri::async_runtime::spawn_blocking(move || crypto_fs::download_subtitle_file(&download_url, video_path, &lang))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -214,63 +234,97 @@ fn sys_take_startup_file(state: tauri::State<'_, StartupFileState>) -> Option<Fi
 // HIGH-PERFORMANCE RUST CALC ENGINE & NATIVE .DOCX / .XLSX / .PPTX ENGINE
 // =========================================================================
 #[tauri::command]
-fn rust_calc_sheet(cells: HashMap<String, String>) -> calc_engine::CalcResponse {
-    calc_engine::evaluate_sheet_rust(calc_engine::CalcRequest { cells })
+async fn rust_calc_sheet(cells: HashMap<String, String>) -> calc_engine::CalcResponse {
+    tauri::async_runtime::spawn_blocking(move || {
+        calc_engine::evaluate_sheet_rust(calc_engine::CalcRequest { cells })
+    })
+    .await
+    .unwrap_or_else(|_| calc_engine::CalcResponse {
+        values: HashMap::new(),
+        numeric: HashMap::new(),
+        evaluated_count: 0,
+        elapsed_us: 0,
+    })
 }
 
 #[tauri::command]
-fn rust_read_docx(file_path: String) -> Result<ooxml_engine::DocxReadResult, String> {
-    let meta_sz = fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
-    let name = Path::new(&file_path).file_name().and_then(|s| s.to_str()).unwrap_or("doc.docx");
-    store::add_recent_file(&file_path, name, meta_sz);
-    ooxml_engine::read_docx_native(&file_path)
+async fn rust_read_docx(file_path: String) -> Result<ooxml_engine::DocxReadResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let meta_sz = fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
+        let name = Path::new(&file_path).file_name().and_then(|s| s.to_str()).unwrap_or("doc.docx");
+        store::add_recent_file(&file_path, name, meta_sz);
+        ooxml_engine::read_docx_native(&file_path)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn rust_write_docx(file_path: String, blocks: Vec<ooxml_engine::DocxBlock>) -> Result<u64, String> {
-    let sz = ooxml_engine::write_docx_native(&file_path, blocks)?;
-    let name = Path::new(&file_path).file_name().and_then(|s| s.to_str()).unwrap_or("doc.docx");
-    store::add_recent_file(&file_path, name, sz);
-    Ok(sz)
+async fn rust_write_docx(file_path: String, blocks: Vec<ooxml_engine::DocxBlock>) -> Result<u64, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let sz = ooxml_engine::write_docx_native(&file_path, blocks)?;
+        let name = Path::new(&file_path).file_name().and_then(|s| s.to_str()).unwrap_or("doc.docx");
+        store::add_recent_file(&file_path, name, sz);
+        Ok(sz)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn rust_read_xlsx(file_path: String) -> Result<ooxml_engine::XlsxReadResult, String> {
-    let meta_sz = fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
-    let name = Path::new(&file_path).file_name().and_then(|s| s.to_str()).unwrap_or("sheet.xlsx");
-    store::add_recent_file(&file_path, name, meta_sz);
-    ooxml_engine::read_xlsx_native(&file_path)
+async fn rust_read_xlsx(file_path: String) -> Result<ooxml_engine::XlsxReadResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let meta_sz = fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
+        let name = Path::new(&file_path).file_name().and_then(|s| s.to_str()).unwrap_or("sheet.xlsx");
+        store::add_recent_file(&file_path, name, meta_sz);
+        ooxml_engine::read_xlsx_native(&file_path)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn rust_write_xlsx(file_path: String, sheets: Vec<ooxml_engine::SheetData>) -> Result<u64, String> {
-    let sz = ooxml_engine::write_xlsx_native(&file_path, sheets)?;
-    let name = Path::new(&file_path).file_name().and_then(|s| s.to_str()).unwrap_or("sheet.xlsx");
-    store::add_recent_file(&file_path, name, sz);
-    Ok(sz)
+async fn rust_write_xlsx(file_path: String, sheets: Vec<ooxml_engine::SheetData>) -> Result<u64, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let sz = ooxml_engine::write_xlsx_native(&file_path, sheets)?;
+        let name = Path::new(&file_path).file_name().and_then(|s| s.to_str()).unwrap_or("sheet.xlsx");
+        store::add_recent_file(&file_path, name, sz);
+        Ok(sz)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn rust_read_pptx(file_path: String) -> Result<ooxml_engine::PptxReadResult, String> {
-    let meta_sz = fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
-    let name = Path::new(&file_path).file_name().and_then(|s| s.to_str()).unwrap_or("slides.pptx");
-    store::add_recent_file(&file_path, name, meta_sz);
-    ooxml_engine::read_pptx_native(&file_path)
+async fn rust_read_pptx(file_path: String) -> Result<ooxml_engine::PptxReadResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let meta_sz = fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
+        let name = Path::new(&file_path).file_name().and_then(|s| s.to_str()).unwrap_or("slides.pptx");
+        store::add_recent_file(&file_path, name, meta_sz);
+        ooxml_engine::read_pptx_native(&file_path)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn rust_write_pptx(file_path: String, slides: Vec<ooxml_engine::PptxSlideData>) -> Result<u64, String> {
-    let sz = ooxml_engine::write_pptx_native(&file_path, slides)?;
-    let name = Path::new(&file_path).file_name().and_then(|s| s.to_str()).unwrap_or("slides.pptx");
-    store::add_recent_file(&file_path, name, sz);
-    Ok(sz)
+async fn rust_write_pptx(file_path: String, slides: Vec<ooxml_engine::PptxSlideData>) -> Result<u64, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let sz = ooxml_engine::write_pptx_native(&file_path, slides)?;
+        let name = Path::new(&file_path).file_name().and_then(|s| s.to_str()).unwrap_or("slides.pptx");
+        store::add_recent_file(&file_path, name, sz);
+        Ok(sz)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // =========================================================================
 // FILESYSTEM, CRYPTO, RAYON DUPLICATES, RENAME, SIBLINGS, BACKUP
 // =========================================================================
 #[tauri::command]
-fn fs_read_direct(file_path: String) -> Result<FileReadDto, String> {
+async fn fs_read_direct(file_path: String) -> Result<FileReadDto, String> {
+  tauri::async_runtime::spawn_blocking(move || {
     let meta = fs::metadata(&file_path).map_err(|e| e.to_string())?;
     let name = Path::new(&file_path).file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
     store::add_recent_file(&file_path, &name, meta.len());
@@ -288,21 +342,28 @@ fn fs_read_direct(file_path: String) -> Result<FileReadDto, String> {
         B64.encode(fs::read(&file_path).map_err(|e| e.to_string())?)
     };
     Ok(FileReadDto { path: file_path, name, size: meta.len(), base64 })
+  })
+  .await
+  .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn fs_write_base64(file_path: String, base64_data: String) -> Result<u64, String> {
-    let bytes = B64.decode(base64_data).map_err(|e| e.to_string())?;
-    let target = Path::new(&file_path);
-    if let Some(parent) = target.parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = fs::create_dir_all(parent);
+async fn fs_write_base64(file_path: String, base64_data: String) -> Result<u64, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = B64.decode(base64_data).map_err(|e| e.to_string())?;
+        let target = Path::new(&file_path);
+        if let Some(parent) = target.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
         }
-    }
-    fs::write(target, &bytes).map_err(|e| format!("Écriture impossible dans {} : {}", file_path, e))?;
-    let name = target.file_name().and_then(|s| s.to_str()).unwrap_or("fichier");
-    store::add_recent_file(&file_path, name, bytes.len() as u64);
-    Ok(bytes.len() as u64)
+        fs::write(target, &bytes).map_err(|e| format!("Écriture impossible dans {} : {}", file_path, e))?;
+        let name = target.file_name().and_then(|s| s.to_str()).unwrap_or("fichier");
+        store::add_recent_file(&file_path, name, bytes.len() as u64);
+        Ok(bytes.len() as u64)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -316,23 +377,39 @@ fn fs_list_siblings(file_path: String) -> crypto_fs::SiblingImagesResult {
 }
 
 #[tauri::command]
-fn fs_encrypt_file(input_path: String, output_path: String, password: String) -> Result<u64, String> {
-    crypto_fs::encrypt_disk_file(&input_path, &output_path, &password)
+async fn fs_encrypt_file(input_path: String, output_path: String, password: String) -> Result<u64, String> {
+    tauri::async_runtime::spawn_blocking(move || crypto_fs::encrypt_disk_file(&input_path, &output_path, &password))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn fs_decrypt_file(input_path: String, output_path: String, password: String) -> Result<u64, String> {
-    crypto_fs::decrypt_disk_file(&input_path, &output_path, &password)
+async fn fs_decrypt_file(input_path: String, output_path: String, password: String) -> Result<u64, String> {
+    tauri::async_runtime::spawn_blocking(move || crypto_fs::decrypt_disk_file(&input_path, &output_path, &password))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn fs_hash_file(file_path: String) -> Result<crypto_fs::HashResult, String> {
-    crypto_fs::hash_disk_file(&file_path)
+async fn fs_hash_file(file_path: String) -> Result<crypto_fs::HashResult, String> {
+    tauri::async_runtime::spawn_blocking(move || crypto_fs::hash_disk_file(&file_path))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn fs_scan_duplicates(folder_path: String, recursive: bool) -> crypto_fs::DupScanResult {
-    crypto_fs::scan_duplicates_rayon(&folder_path, recursive)
+async fn fs_scan_duplicates(folder_path: String, recursive: bool) -> crypto_fs::DupScanResult {
+    let fallback_path = folder_path.clone();
+    tauri::async_runtime::spawn_blocking(move || crypto_fs::scan_duplicates_rayon(&folder_path, recursive))
+        .await
+        .unwrap_or_else(|_| crypto_fs::DupScanResult {
+            folder_path: fallback_path,
+            scanned_files: 0,
+            total_bytes: 0,
+            reclaimable_bytes: 0,
+            groups: Vec::new(),
+            elapsed_ms: 0,
+        })
 }
 
 #[tauri::command]
@@ -455,38 +532,52 @@ fn mail_delete_account(id: String) -> Result<bool, String> {
 }
 
 #[tauri::command]
-fn mail_test_account(acc: mail_engine::MailAccountInput) -> Result<bool, String> {
-    mail_engine::test_connection(acc)
+async fn mail_test_account(acc: mail_engine::MailAccountInput) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || mail_engine::test_connection(acc))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn mail_list_folders(account_id: String) -> Result<Vec<mail_engine::MailFolder>, String> {
-    mail_engine::list_folders(&account_id)
+async fn mail_list_folders(account_id: String) -> Result<Vec<mail_engine::MailFolder>, String> {
+    tauri::async_runtime::spawn_blocking(move || mail_engine::list_folders(&account_id))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn mail_fetch_messages(account_id: String, folder: String, limit: usize) -> Result<Vec<mail_engine::MailMessageDto>, String> {
-    mail_engine::fetch_folder_messages(&account_id, &folder, limit)
+async fn mail_fetch_messages(account_id: String, folder: String, limit: usize) -> Result<Vec<mail_engine::MailMessageDto>, String> {
+    tauri::async_runtime::spawn_blocking(move || mail_engine::fetch_folder_messages(&account_id, &folder, limit))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn mail_fetch_body(account_id: String, folder: String, uid: u32) -> Result<mail_engine::MailMessageDto, String> {
-    mail_engine::fetch_message_body(&account_id, &folder, uid)
+async fn mail_fetch_body(account_id: String, folder: String, uid: u32) -> Result<mail_engine::MailMessageDto, String> {
+    tauri::async_runtime::spawn_blocking(move || mail_engine::fetch_message_body(&account_id, &folder, uid))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn mail_send(account_id: String, payload: mail_engine::SendMailPayload) -> Result<String, String> {
-    mail_engine::send_mail(&account_id, payload)
+async fn mail_send(account_id: String, payload: mail_engine::SendMailPayload) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || mail_engine::send_mail(&account_id, payload))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn mail_delete(account_id: String, folder: String, uid: u32) -> Result<bool, String> {
-    mail_engine::delete_message(&account_id, &folder, uid)
+async fn mail_delete(account_id: String, folder: String, uid: u32) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || mail_engine::delete_message(&account_id, &folder, uid))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn mail_toggle_flag(account_id: String, folder: String, uid: u32, flagged: bool) -> Result<bool, String> {
-    mail_engine::toggle_flag(&account_id, &folder, uid, flagged)
+async fn mail_toggle_flag(account_id: String, folder: String, uid: u32, flagged: bool) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || mail_engine::toggle_flag(&account_id, &folder, uid, flagged))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -511,8 +602,10 @@ async fn mail_create_folder(account_id: String, folder_name: String) -> Result<b
 }
 
 #[tauri::command]
-fn mail_open_eml(file_path: String) -> Result<mail_engine::MailMessageDto, String> {
-    mail_engine::parse_eml_file(&file_path)
+async fn mail_open_eml(file_path: String) -> Result<mail_engine::MailMessageDto, String> {
+    tauri::async_runtime::spawn_blocking(move || mail_engine::parse_eml_file(&file_path))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 // =========================================================================
@@ -529,8 +622,16 @@ fn fonts_load_cached() -> Vec<font_manager::LoadedFontFace> {
 }
 
 #[tauri::command]
-fn fonts_ensure(font_name: String) -> font_manager::EnsureFontResult {
-    font_manager::ensure_font_available(&font_name)
+async fn fonts_ensure(font_name: String) -> font_manager::EnsureFontResult {
+    let fallback_name = font_name.clone();
+    tauri::async_runtime::spawn_blocking(move || font_manager::ensure_font_available(&font_name))
+        .await
+        .unwrap_or_else(|_| font_manager::EnsureFontResult {
+            requested: fallback_name,
+            resolved: String::new(),
+            status: "unavailable".to_string(),
+            faces: Vec::new(),
+        })
 }
 
 #[derive(Serialize)]

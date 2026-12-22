@@ -149,17 +149,8 @@
   </div>
   <div class="t365-toast" id="t365Toast" role="status" aria-live="polite"></div>
 
-  <script src="./vendor/jszip.min.js"></script>
-  <script src="./vendor/purify.min.js"></script>
-  <script src="./vendor/pdf-lib.min.js"></script>
-  <script src="./vendor/pdf.min.js"></script>
-  <script src="./vendor/qrcode.js"></script>
-  <script src="./vendor/tesseract.min.js"></script>
-  <script src="./modules/pdf-studio.js"></script>
-  <script src="./modules/exif-studio.js"></script>
-  <script src="./modules/id-photo-studio.js"></script>
-  <script src="./modules/office-docs.js"></script>
-  <script src="./modules/office-slides.js"></script>
+  <!-- Vendors & studio modules are loaded lazily by src/main.ts (loadScriptOnce)
+       on first open of the view that needs them — nothing heavy at startup. -->
 
   <script type="module" src="/src/main.ts"></script>
 </body>

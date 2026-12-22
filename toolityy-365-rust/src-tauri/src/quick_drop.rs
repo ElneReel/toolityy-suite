@@ -22,6 +22,18 @@ fn pin_attempts_map() -> &'static Mutex<HashMap<IpAddr, PinAttemptState>> {
     PIN_ATTEMPTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Poison-tolerant lock helpers: these servers parse untrusted LAN input,
+/// so if one handler panics while holding the state, every later
+/// `.lock().unwrap()` would panic on the poisoned mutex and permanently
+/// kill the server. Recover the guard instead.
+fn lock_state() -> std::sync::MutexGuard<'static, DropState> {
+    state_lock().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_pin_attempts() -> std::sync::MutexGuard<'static, HashMap<IpAddr, PinAttemptState>> {
+    pin_attempts_map().lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn ct_eq_pin(a: &str, b: &str) -> bool {
     if a.len() != b.len() {
         return false;
@@ -120,14 +132,14 @@ fn snapshot_locked(st: &DropState) -> QuickDropStatus {
 }
 
 pub fn get_status() -> QuickDropStatus {
-    let st = state_lock().lock().unwrap();
+    let st = lock_state();
     snapshot_locked(&st)
 }
 
 pub fn start_server(port: u16) -> Result<QuickDropStatus, String> {
     let base_port = if port < 1024 { 8098 } else { port };
     {
-        let st = state_lock().lock().unwrap();
+        let st = lock_state();
         if st.running.load(Ordering::Relaxed) {
             return Ok(snapshot_locked(&st));
         }
@@ -149,7 +161,7 @@ pub fn start_server(port: u16) -> Result<QuickDropStatus, String> {
     let inbox_dir = default_inbox_dir();
 
     {
-        let mut st = state_lock().lock().unwrap();
+        let mut st = lock_state();
         st.running.store(false, Ordering::Relaxed);
         st.running = running_flag.clone();
         st.port = actual_port;
@@ -180,7 +192,7 @@ pub fn start_server(port: u16) -> Result<QuickDropStatus, String> {
 }
 
 pub fn stop_server() -> QuickDropStatus {
-    let st = state_lock().lock().unwrap();
+    let st = lock_state();
     st.running.store(false, Ordering::Relaxed);
     snapshot_locked(&st)
 }
@@ -204,20 +216,20 @@ pub fn set_shared_files(paths: Vec<String>) -> QuickDropStatus {
             });
         }
     }
-    let mut st = state_lock().lock().unwrap();
+    let mut st = lock_state();
     st.shared_files = list;
     snapshot_locked(&st)
 }
 
 pub fn set_shared_note(note: String) -> QuickDropStatus {
-    let mut st = state_lock().lock().unwrap();
+    let mut st = lock_state();
     st.shared_note = note.chars().take(32_000).collect();
     snapshot_locked(&st)
 }
 
 pub fn open_inbox_folder() -> bool {
     let dir = {
-        let st = state_lock().lock().unwrap();
+        let st = lock_state();
         st.inbox_dir.clone()
     };
     let _ = fs::create_dir_all(&dir);
@@ -363,7 +375,7 @@ fn handle_client(mut stream: TcpStream) -> Result<(), String> {
     }
 
     let (expected_pin, inbox_dir, shared_files, shared_note) = {
-        let st = state_lock().lock().unwrap();
+        let st = lock_state();
         (
             st.pin.clone(),
             st.inbox_dir.clone(),
@@ -378,7 +390,7 @@ fn handle_client(mut stream: TcpStream) -> Result<(), String> {
         .unwrap_or_else(|_| IpAddr::from([127, 0, 0, 1]));
 
     {
-        let mut map = pin_attempts_map().lock().unwrap();
+        let mut map = lock_pin_attempts();
         if let Some(st) = map.get_mut(&peer_ip) {
             if let Some(until) = st.locked_until {
                 if Instant::now() < until {
@@ -400,7 +412,7 @@ fn handle_client(mut stream: TcpStream) -> Result<(), String> {
     let supplied_pin = parse_query_param(query, "pin").unwrap_or_default();
     if !ct_eq_pin(&supplied_pin, &expected_pin) {
         if !supplied_pin.is_empty() {
-            let mut map = pin_attempts_map().lock().unwrap();
+            let mut map = lock_pin_attempts();
             let st = map.entry(peer_ip).or_insert(PinAttemptState { fails: 0, locked_until: None });
             st.fails += 1;
             if st.fails >= 5 {
@@ -416,7 +428,7 @@ fn handle_client(mut stream: TcpStream) -> Result<(), String> {
         );
         return Ok(());
     } else {
-        let mut map = pin_attempts_map().lock().unwrap();
+        let mut map = lock_pin_attempts();
         map.remove(&peer_ip);
     }
 
@@ -432,7 +444,7 @@ fn handle_client(mut stream: TcpStream) -> Result<(), String> {
     }
 
     if method == "GET" && path == "/api/state" {
-        let st = state_lock().lock().unwrap();
+        let st = lock_state();
         let json = serde_json::json!({
             "sharedFiles": st.shared_files,
             "sharedNote": st.shared_note,
@@ -535,7 +547,7 @@ fn handle_client(mut stream: TcpStream) -> Result<(), String> {
             received_at: chrono::Local::now().format("%H:%M:%S").to_string(),
         };
         {
-            let mut st = state_lock().lock().unwrap();
+            let mut st = lock_state();
             st.received_files.insert(0, entry);
             if st.received_files.len() > 80 {
                 st.received_files.truncate(80);

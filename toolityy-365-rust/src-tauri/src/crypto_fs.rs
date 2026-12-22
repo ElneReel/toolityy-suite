@@ -127,6 +127,47 @@ fn quick_sha256(p: &Path) -> Option<String> {
     Some(hex::encode(h.finalize()))
 }
 
+/// Span hashed at each end of a file by the partial (sampling) hash below.
+const PARTIAL_SPAN: u64 = 64 * 1024;
+
+/// Sampling hash used as a cheap pre-filter for duplicate detection: hashes
+/// only the first and last PARTIAL_SPAN bytes (plus the file size). Files of
+/// at most 2 * PARTIAL_SPAN are hashed in full, so for them this value is a
+/// complete content hash. Reading ~128 KB instead of whole multi-GB files
+/// makes the duplicate scan orders of magnitude faster on media folders.
+fn partial_sha256(p: &Path, size: u64) -> Option<String> {
+    let mut f = File::open(p).ok()?;
+    let mut h = Sha256::new();
+    h.update(size.to_le_bytes());
+    let mut buf = [0u8; 65536];
+    if size <= PARTIAL_SPAN * 2 {
+        loop {
+            let n = f.read(&mut buf).ok()?;
+            if n == 0 { break; }
+            h.update(&buf[..n]);
+        }
+    } else {
+        let mut left = PARTIAL_SPAN as usize;
+        while left > 0 {
+            let want = left.min(buf.len());
+            let n = f.read(&mut buf[..want]).ok()?;
+            if n == 0 { break; }
+            h.update(&buf[..n]);
+            left -= n;
+        }
+        f.seek(SeekFrom::Start(size - PARTIAL_SPAN)).ok()?;
+        let mut left = PARTIAL_SPAN as usize;
+        while left > 0 {
+            let want = left.min(buf.len());
+            let n = f.read(&mut buf[..want]).ok()?;
+            if n == 0 { break; }
+            h.update(&buf[..n]);
+            left -= n;
+        }
+    }
+    Some(hex::encode(h.finalize()))
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DupFileItem {
     pub path: String,
@@ -181,10 +222,35 @@ pub fn scan_duplicates_rayon(folder_path: &str, recursive: bool) -> DupScanResul
     }
 
     let candidates: Vec<DupFileItem> = by_size.into_values().filter(|v| v.len() >= 2).flatten().collect();
-    let hashed: Vec<(String, DupFileItem)> = candidates
+    // Stage 2: cheap sampling hash (~128 KB read per file) eliminates almost
+    // all remaining false candidates without reading whole files.
+    let sampled: Vec<(String, DupFileItem)> = candidates
         .into_par_iter()
-        .filter_map(|item| Some((quick_sha256(Path::new(&item.path))?, item)))
+        .filter_map(|item| Some((partial_sha256(Path::new(&item.path), item.size)?, item)))
         .collect();
+    let mut by_partial: HashMap<(u64, String), Vec<DupFileItem>> = HashMap::new();
+    for (ph, item) in sampled {
+        by_partial.entry((item.size, ph)).or_default().push(item);
+    }
+    // Stage 3: full SHA-256 only for files still colliding after sampling.
+    // Small files were already hashed in full by the sampling stage, so
+    // their sampling hash is reused directly as the final hash.
+    let mut hashed: Vec<(String, DupFileItem)> = Vec::new();
+    let mut need_full: Vec<DupFileItem> = Vec::new();
+    for ((size, ph), files) in by_partial {
+        if files.len() < 2 { continue; }
+        if size <= PARTIAL_SPAN * 2 {
+            hashed.extend(files.into_iter().map(|item| (ph.clone(), item)));
+        } else {
+            need_full.extend(files);
+        }
+    }
+    hashed.extend(
+        need_full
+            .into_par_iter()
+            .filter_map(|item| Some((quick_sha256(Path::new(&item.path))?, item)))
+            .collect::<Vec<_>>(),
+    );
 
     let mut by_hash: HashMap<String, Vec<DupFileItem>> = HashMap::new();
     for (h, item) in hashed {
@@ -334,11 +400,12 @@ fn list_siblings_by_exts(file_path: &str, exts: &[&str]) -> SiblingImagesResult 
 
 pub fn read_text_file_smart(file_path: &str) -> Result<String, String> {
     let bytes = fs::read(file_path).map_err(|e| e.to_string())?;
-    match String::from_utf8(bytes.clone()) {
+    match String::from_utf8(bytes) {
         Ok(s) => Ok(s.trim_start_matches('\u{feff}').to_string()),
-        Err(_) => {
-            // Fallback Latin1 / Windows-1252 for French .srt/.csv files
-            let decoded: String = bytes.into_iter().map(|b| b as char).collect();
+        Err(e) => {
+            // Fallback Latin1 / Windows-1252 for French .srt/.csv files.
+            // into_bytes() recovers the buffer instead of cloning it upfront.
+            let decoded: String = e.into_bytes().into_iter().map(|b| b as char).collect();
             Ok(decoded)
         }
     }

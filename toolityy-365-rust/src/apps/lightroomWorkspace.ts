@@ -1095,11 +1095,18 @@ export function mountLightroomWorkspace(
     c.width = img.naturalWidth;
     c.height = img.naturalHeight;
     c.getContext('2d')!.drawImage(img, 0, 0);
-    if (previewSourceCache.size > 16) {
-      const firstKey = previewSourceCache.keys().next().value;
-      if (firstKey) previewSourceCache.delete(firstKey);
-    }
     previewSourceCache.set(item.path, c);
+    // Bound the cache by total pixels, not just by count: 16 full-res
+    // canvases from a 50 MP camera would otherwise exceed several GB of RAM.
+    let totalPx = 0;
+    for (const cv of previewSourceCache.values()) totalPx += cv.width * cv.height;
+    while ((previewSourceCache.size > 16 || totalPx > 150_000_000) && previewSourceCache.size > 1) {
+      const firstKey = previewSourceCache.keys().next().value;
+      if (!firstKey) break;
+      const old = previewSourceCache.get(firstKey)!;
+      totalPx -= old.width * old.height;
+      previewSourceCache.delete(firstKey);
+    }
     return c;
   }
 
@@ -1460,12 +1467,14 @@ export function mountLightroomWorkspace(
   }
 
   let devPreviewRaf = 0;
+  let devRenderSeq = 0;
   function scheduleDevelopPreview() {
     cancelAnimationFrame(devPreviewRaf);
     devPreviewRaf = requestAnimationFrame(() => renderDevelopPreview());
   }
 
   async function renderDevelopPreview() {
+    const seq = ++devRenderSeq;
     const focus = getFocusedItem();
     const cv = $<HTMLCanvasElement>('#lrDevCanvas');
     const emptyEl = $('#lrDevEmpty');
@@ -1481,6 +1490,9 @@ export function mountLightroomWorkspace(
 
     try {
       const src = await loadFullSourceCanvas(focus);
+      // A newer render was requested while this one loaded its source:
+      // drop this stale frame instead of overwriting the fresher preview.
+      if (seq !== devRenderSeq) return;
       emptyEl.style.display = 'none';
       cv.style.display = 'block';
 

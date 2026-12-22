@@ -161,6 +161,24 @@ export function mountRustSheets(
     $('#rsGridWrap').style.fontFamily = `'${activeFont}', sans-serif`;
   });
 
+  $('#rsGridWrap').addEventListener('click', (e) => {
+    const td = (e.target as HTMLElement).closest<HTMLTableCellElement>('[data-cell]');
+    if (!td) return;
+    selectedCell = td.dataset.cell || 'A1';
+    $('#rsGridWrap').querySelectorAll('.rs-sel').forEach((x) => x.classList.remove('rs-sel'));
+    td.classList.add('rs-sel');
+    syncFormulaBar();
+  });
+  $('#rsGridWrap').addEventListener('dblclick', (e) => {
+    const td = (e.target as HTMLElement).closest<HTMLTableCellElement>('[data-cell]');
+    if (!td) return;
+    selectedCell = td.dataset.cell || 'A1';
+    syncFormulaBar();
+    const inp = $<HTMLInputElement>('#rsFormulaInput');
+    inp.focus();
+    inp.select();
+  });
+
   async function recalcAndRender() {
     const sh = sheets[activeSheetIdx];
     const res = await rustApi.calcSheetRust(sh.cells);
@@ -203,21 +221,9 @@ export function mountRustSheets(
     html += '</tbody></table>';
     $('#rsGridWrap').innerHTML = html;
 
-    $('#rsGridWrap').querySelectorAll<HTMLTableCellElement>('[data-cell]').forEach((td) => {
-      td.addEventListener('click', () => {
-        selectedCell = td.dataset.cell || 'A1';
-        $('#rsGridWrap').querySelectorAll('.rs-sel').forEach((x) => x.classList.remove('rs-sel'));
-        td.classList.add('rs-sel');
-        syncFormulaBar();
-      });
-      td.addEventListener('dblclick', () => {
-        selectedCell = td.dataset.cell || 'A1';
-        syncFormulaBar();
-        const inp = $<HTMLInputElement>('#rsFormulaInput');
-        inp.focus();
-        inp.select();
-      });
-    });
+    // Cell selection is handled by delegation on #rsGridWrap (bound once at
+    // mount): this function rebuilds the whole table on every recalculation,
+    // so per-cell listeners would be re-attached thousands of times.
   }
 
   function renderTabs() {
