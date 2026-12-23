@@ -29,6 +29,31 @@
     return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
   }
 
+  // A canvas writes no resolution: without it, print software picks its own size.
+  async function with300Dpi(blob) {
+    const u8 = new Uint8Array(await blob.arrayBuffer());
+    if (u8[0] === 0x89 && u8[1] === 0x50) {
+      const chunk = new Uint8Array(21); // length 9, "pHYs", x and y pixels per metre, unit, CRC
+      const dv = new DataView(chunk.buffer);
+      dv.setUint32(0, 9);
+      chunk.set([0x70, 0x48, 0x59, 0x73], 4);
+      dv.setUint32(8, 11811);
+      dv.setUint32(12, 11811);
+      chunk[16] = 1;
+      let crc = 0xFFFFFFFF;
+      for (let i = 4; i < 17; i++) {
+        crc ^= chunk[i];
+        for (let k = 0; k < 8; k++) crc = (crc & 1) ? (0xEDB88320 ^ (crc >>> 1)) : (crc >>> 1);
+      }
+      dv.setUint32(17, ~crc >>> 0);
+      return new Blob([u8.subarray(0, 33), chunk, u8.subarray(33)], { type: blob.type }); // after IHDR
+    }
+    if (u8[0] === 0xFF && u8[2] === 0xFF && u8[3] === 0xE0 && u8[6] === 0x4A && u8[7] === 0x46) {
+      u8.set([1, DPI >> 8, DPI & 255, DPI >> 8, DPI & 255], 13); // JFIF density, dots per inch
+    }
+    return new Blob([u8], { type: blob.type });
+  }
+
   window.renderIdPhotoStudio = function renderIdPhotoStudio(root, helpers) {
     const { $, showToast, downloadBlob, incrementProcessed, bindDropzone } = helpers;
 
@@ -328,7 +353,13 @@
       sheetPrevCanvas.width = sheet.width;
       sheetPrevCanvas.height = sheet.height;
       sheetPrevCtx.drawImage(sheet, 0, 0);
-      $('#idpSheetInfo', root).textContent = `10×15 cm (300 DPI) • ${total} × (${std.wMm}×${std.hMm} mm)`;
+      let info = `10×15 cm (300 DPI) • ${total} × (${std.wMm}×${std.hMm} mm)`;
+      if (srcImg) {
+        const cover = Math.max((std.wMm * MM_TO_PX) / srcImg.naturalWidth, (std.hMm * MM_TO_PX) / srcImg.naturalHeight);
+        const realDpi = Math.round(DPI / (cover * (zoomPct / 100)));
+        if (realDpi < 200) info += ` • ⚠ photo trop petite à ce zoom (≈ ${realDpi} DPI réels) : impression floue`;
+      }
+      $('#idpSheetInfo', root).textContent = info;
     }
 
     // Touch & mouse dragging directly on preview canvas
@@ -405,20 +436,23 @@
     });
 
     $('#idpChangeBtn', root).addEventListener('click', () => {
-      $('#idpWorkspace', root).style.display = 'none';
-      $('#idpUploadWrap', root).style.display = 'block';
+      // The current photo stays in place if the choice is cancelled.
+      $('#idpInput', root).click();
     });
 
     // File upload
     bindDropzone($('#idpDrop', root), $('#idpInput', root), (files) => {
       const f = files[0];
-      if (!f || !f.type.startsWith('image/')) return showToast('Sélectionnez une photo portrait.');
+      $('#idpInput', root).value = ''; // so that the same photo can be chosen again
+      if (!f || (f.type && !f.type.startsWith('image/'))) return showToast('Sélectionnez une photo portrait.');
       const url = URL.createObjectURL(f);
       const img = new Image();
       img.onload = () => {
         URL.revokeObjectURL(url);
         srcImg = img;
         offsetX = 0; offsetY = 0; zoomPct = 100; rotDeg = 0;
+        $('#idpZoom', root).value = 100; $('#idpZoomVal', root).textContent = '100%';
+        $('#idpRot', root).value = 0; $('#idpRotVal', root).textContent = '0°';
         $('#idpUploadWrap', root).style.display = 'none';
         $('#idpWorkspace', root).style.display = 'block';
         updateAll();
@@ -426,10 +460,23 @@
       };
       img.onerror = () => {
         URL.revokeObjectURL(url);
-        showToast('Impossible de lire cette image.');
+        showToast('Impossible de lire cette image (format non pris en charge, comme HEIC, ou fichier abîmé).');
       };
       img.src = url;
     });
+
+    async function exportCanvas(c, mime, quality, name, doneMsg) {
+      try {
+        const raw = await new Promise((res) => c.toBlob(res, mime, quality));
+        if (!raw) throw new Error('encode failed');
+        if (await downloadBlob(await with300Dpi(raw), name) === false) return;
+        incrementProcessed(1);
+        showToast(doneMsg);
+      } catch (err) {
+        console.error(err);
+        showToast('Erreur lors de la création de l’image.');
+      }
+    }
 
     // Export 1: Single HD PNG (300 DPI exact)
     $('#idpDlSinglePng', root).addEventListener('click', () => {
@@ -438,29 +485,20 @@
       c.width = Math.round(std.wMm * MM_TO_PX);
       c.height = Math.round(std.hMm * MM_TO_PX);
       renderSinglePhotoToCanvas(c, false);
-      c.toBlob((blob) => {
-        if (!blob) return;
-        downloadBlob(blob, `photo-identite-${std.wMm}x${std.hMm}mm-300dpi.png`);
-        incrementProcessed(1);
-        showToast('Photo d’identité 300 DPI téléchargée !');
-      }, 'image/png');
+      exportCanvas(c, 'image/png', undefined, `photo-identite-${std.wMm}x${std.hMm}mm-300dpi.png`, 'Photo d’identité 300 DPI téléchargée !');
     });
 
     // Export 2: 10x15 cm Print Sheet JPG @ 300 DPI
     $('#idpDlSheetJpg', root).addEventListener('click', () => {
       if (!srcImg) return;
       const { sheet, total } = buildSheetCanvas(MM_TO_PX);
-      sheet.toBlob((blob) => {
-        if (!blob) return;
-        downloadBlob(blob, `planche-10x15-${total}-photos-300dpi.jpg`);
-        incrementProcessed(1);
-        showToast('Planche 10×15 cm (300 DPI) téléchargée !');
-      }, 'image/jpeg', 0.96);
+      exportCanvas(sheet, 'image/jpeg', 0.96, `planche-10x15-${total}-photos-300dpi.jpg`, 'Planche 10×15 cm (300 DPI) téléchargée !');
     });
 
     // Export 3: Exact 1:1 Print PDF (Page 1: 10×15 cm + Page 2: A4 centered at 100% scale!)
     $('#idpDlSheetPdf', root).addEventListener('click', async () => {
-      if (!srcImg || !window.PDFLib) return;
+      if (!srcImg) return;
+      if (!window.PDFLib) return showToast('Module PDF indisponible : relancez l’application ou utilisez la planche JPG.');
       const btn = $('#idpDlSheetPdf', root);
       btn.disabled = true;
       try {
@@ -489,7 +527,7 @@
         doc.setTitle(`ID Photo Sheet 10x15 (${std.wMm}x${std.hMm} mm)`);
         doc.setProducer('toolityy.com');
         const bytes = await doc.save();
-        downloadBlob(new Blob([bytes], { type: 'application/pdf' }), `planche-identite-${total}-photos.pdf`);
+        if (await downloadBlob(new Blob([bytes], { type: 'application/pdf' }), `planche-identite-${total}-photos.pdf`) === false) return;
         incrementProcessed(1);
         showToast('Planche PDF 1:1 (A4 + 10×15) prête à imprimer !');
       } catch (err) {

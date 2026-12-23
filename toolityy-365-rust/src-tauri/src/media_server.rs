@@ -43,7 +43,7 @@ fn is_allowed_stream_ext(path: &str) -> bool {
     matches!(
         ext.as_str(),
         "mp4" | "m4v" | "webm" | "mkv" | "mov" | "avi" | "wmv" | "flv" | "ts" | "m2ts"
-            | "mpg" | "mpeg" | "ogv" | "mp3" | "wav" | "flac" | "ogg" | "opus" | "m4a"
+            | "mpg" | "mpeg" | "vob" | "3gp" | "ogv" | "mp3" | "wav" | "flac" | "ogg" | "opus" | "m4a"
             | "aac" | "wma" | "srt" | "vtt" | "png" | "jpg" | "jpeg" | "webp" | "gif"
     )
 }
@@ -513,29 +513,49 @@ pub fn find_ffmpeg() -> Option<String> {
     None
 }
 
+/// Same archive and hash as in .github/workflows/build-toolityy-suite.yml.
+#[cfg(target_os = "windows")]
+const FFMPEG_URL: &str = "https://github.com/ffbinaries/ffbinaries-prebuilt/releases/download/v6.1/ffmpeg-6.1-win-64.zip";
+#[cfg(target_os = "windows")]
+const FFMPEG_SHA256: &str = "B0FB4BCEF9D4B5F7A77D2E4854F80D4CE3E43809BC29FD1F97CAA1B467F96993";
+
+/// Downloads the archive and unpacks it only if its hash is the expected one.
+#[cfg(target_os = "windows")]
+fn fetch_ffmpeg(url: &str, sha256: &str, bin_dir: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    fs::create_dir_all(bin_dir).map_err(|e| e.to_string())?;
+    let zip = bin_dir.join(format!("ffmpeg-{:08x}.zip", rand::random::<u32>()));
+    let quote = |p: &Path| p.to_string_lossy().replace('\'', "''");
+    let ps_script = format!(
+        "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; $zip='{}'; \
+         Invoke-WebRequest -Uri '{}' -OutFile $zip -UseBasicParsing; \
+         if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne '{}') {{ exit 3 }}; \
+         Expand-Archive -LiteralPath $zip -DestinationPath '{}' -Force",
+        quote(&zip),
+        url,
+        sha256,
+        quote(bin_dir)
+    );
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+        .creation_flags(0x08000000)
+        .output();
+    let _ = fs::remove_file(&zip);
+    let out = out.map_err(|e| format!("Téléchargement impossible : {}", e))?;
+    match out.status.code() {
+        Some(0) => Ok(()),
+        Some(3) => Err("Le fichier FFmpeg reçu n’est pas celui attendu : rien n’a été installé.".into()),
+        _ => Err(format!("Échec installation FFmpeg : {}", String::from_utf8_lossy(&out.stderr))),
+    }
+}
+
 pub fn install_ffmpeg_local() -> Result<String, String> {
     if let Some(p) = find_ffmpeg() {
         return Ok(p);
     }
     #[cfg(target_os = "windows")]
     {
-        // Download official lightweight static ffmpeg.exe build from GitHub (ffbinaries / gyan) via PowerShell Expand-Archive
-        let bin_dir = store::get_appdata_root().join("bin");
-        let _ = fs::create_dir_all(&bin_dir);
-        let ps_script = format!(
-            "$ProgressPreference='SilentlyContinue'; $zip = Join-Path $env:TEMP 'ffmpeg-toolityy.zip'; \
-             Invoke-WebRequest -Uri 'https://github.com/ffbinaries/ffbinaries-prebuilt/releases/download/v6.1/ffmpeg-6.1-win-64.zip' -OutFile $zip -UseBasicParsing; \
-             Expand-Archive -Path $zip -DestinationPath '{}' -Force; \
-             Remove-Item $zip -Force",
-            bin_dir.to_string_lossy().replace('\'', "''")
-        );
-        let out = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
-            .output()
-            .map_err(|e| format!("Téléchargement impossible : {}", e))?;
-        if !out.status.success() {
-            return Err(format!("Échec installation FFmpeg : {}", String::from_utf8_lossy(&out.stderr)));
-        }
+        fetch_ffmpeg(FFMPEG_URL, FFMPEG_SHA256, &store::get_appdata_root().join("bin"))?;
         let target = local_ffmpeg_path();
         if target.exists() {
             return Ok(target.to_string_lossy().to_string());
@@ -546,6 +566,14 @@ pub fn install_ffmpeg_local() -> Result<String, String> {
     {
         Err("Veuillez installer ffmpeg via votre gestionnaire de paquets (brew install ffmpeg / apt install ffmpeg).".into())
     }
+}
+
+/// Sibling name for a file being written: it takes its final name only once
+/// complete, so a failed run is never mistaken for a good file.
+fn partial_path(out: &Path) -> PathBuf {
+    let ext = out.extension().and_then(|e| e.to_str()).unwrap_or("tmp");
+    let stem = out.file_stem().unwrap_or_default().to_string_lossy();
+    out.with_file_name(format!("{}.{:08x}.part.{}", stem, rand::random::<u32>(), ext))
 }
 
 pub fn transcode_for_playback(input_path: &str, force_full_video: bool) -> Result<String, String> {
@@ -566,7 +594,8 @@ pub fn transcode_for_playback(input_path: &str, force_full_video: bool) -> Resul
         return Ok(out_path.to_string_lossy().to_string());
     }
 
-    let out_str = out_path.to_string_lossy().to_string();
+    let part = partial_path(&out_path);
+    let out_str = part.to_string_lossy().to_string();
     let mut cmd = Command::new(&ffmpeg);
     #[cfg(target_os = "windows")]
     {
@@ -595,6 +624,9 @@ pub fn transcode_for_playback(input_path: &str, force_full_video: bool) -> Resul
     }
 
     let res = cmd.output().map_err(|e| format!("Erreur conversion : {}", e))?;
+    if !res.status.success() {
+        let _ = fs::remove_file(&part);
+    }
     if !res.status.success() && !force_full_video {
         // Fallback to full video+audio transcode if stream copy wasn't MP4-compatible
         return transcode_for_playback(input_path, true);
@@ -602,7 +634,8 @@ pub fn transcode_for_playback(input_path: &str, force_full_video: bool) -> Resul
     if !res.status.success() {
         return Err(format!("Conversion impossible : {}", String::from_utf8_lossy(&res.stderr).lines().last().unwrap_or("erreur")));
     }
-    Ok(out_str)
+    fs::rename(&part, &out_path).map_err(|e| e.to_string())?;
+    Ok(out_path.to_string_lossy().to_string())
 }
 
 #[derive(Serialize, Clone, Default)]
@@ -670,9 +703,21 @@ pub fn save_temp_video_blob(bytes: Vec<u8>, ext: &str) -> Result<String, String>
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let path = dir.join(format!("render_{}.{}", stamp, ext.trim_start_matches('.')));
+    let path = dir.join(format!("render_{}_{:08x}.{}", stamp, rand::random::<u32>(), ext.trim_start_matches('.')));
     fs::write(&path, &bytes).map_err(|e| format!("Écriture temporaire impossible : {}", e))?;
     Ok(path.to_string_lossy().to_string())
+}
+
+/// Deletes render parts, and nothing outside the temporary render folder.
+pub fn delete_temp_video_blobs(paths: &[String]) {
+    let Ok(dir) = fs::canonicalize(store::get_appdata_root().join("media-cache").join("tmp")) else { return };
+    for p in paths {
+        if let Ok(real) = fs::canonicalize(p) {
+            if real.parent() == Some(dir.as_path()) {
+                let _ = fs::remove_file(real);
+            }
+        }
+    }
 }
 
 pub fn run_video_export_ffmpeg(
@@ -712,7 +757,8 @@ pub fn run_video_export_ffmpeg(
     let crf_str = crf.clamp(12, 36).to_string();
     let fps_str = fps.clamp(15, 60).to_string();
 
-    let mut args: Vec<String> = vec!["-y".into(), "-i".into(), input_path.clone()];
+    let part = partial_path(Path::new(&output_path));
+    let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-y", "-i", &input_path].map(String::from).to_vec();
     match format.as_str() {
         "mp4_hevc" => {
             args.extend(["-vf".into(), scale_vf, "-r".into(), fps_str, "-c:v".into(), "libx265".into(), "-preset".into(), "fast".into(), "-crf".into(), crf_str, "-pix_fmt".into(), "yuv420p".into(), "-c:a".into(), "aac".into(), "-b:a".into(), "192k".into(), "-movflags".into(), "+faststart".into()]);
@@ -733,10 +779,27 @@ pub fn run_video_export_ffmpeg(
             args.extend(["-vf".into(), scale_vf, "-r".into(), fps_str, "-c:v".into(), "libx264".into(), "-preset".into(), "veryfast".into(), "-crf".into(), crf_str, "-pix_fmt".into(), "yuv420p".into(), "-c:a".into(), "aac".into(), "-b:a".into(), "192k".into(), "-movflags".into(), "+faststart".into()]);
         }
     }
-    args.extend(["-progress".into(), "pipe:1".into(), "-nostats".into(), output_path.clone()]);
+    args.extend(["-progress".into(), "pipe:1".into(), "-nostats".into(), part.to_string_lossy().to_string()]);
 
     cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| format!("Démarrage FFmpeg impossible : {}", e))?;
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            if let Ok(mut st) = export_state().lock() { *st = VideoExportStatus::default(); }
+            return Err(format!("Démarrage FFmpeg impossible : {}", e));
+        }
+    };
+    // Read apart: a full error pipe would block ffmpeg for ever.
+    let errors = child.stderr.take().map(|e| {
+        std::thread::spawn(move || {
+            let mut last = String::new();
+            for line in BufReader::new(e).split(b'\n').map_while(Result::ok) {
+                let line = String::from_utf8_lossy(&line).trim().to_string();
+                if !line.is_empty() { last = line; }
+            }
+            last
+        })
+    });
     if let Ok(mut pid_guard) = export_pid().lock() {
         *pid_guard = Some(child.id());
     }
@@ -759,6 +822,7 @@ pub fn run_video_export_ffmpeg(
     }
 
     let status = child.wait().map_err(|e| e.to_string())?;
+    let last_error = errors.and_then(|t| t.join().ok()).unwrap_or_default();
     if let Ok(mut pid_guard) = export_pid().lock() {
         *pid_guard = None;
     }
@@ -768,7 +832,7 @@ pub fn run_video_export_ffmpeg(
 
     let was_cancelled = export_state().lock().map(|g| g.cancelled).unwrap_or(false);
     if was_cancelled {
-        let _ = fs::remove_file(&output_path);
+        let _ = fs::remove_file(&part);
         let res = VideoExportStatus {
             running: false,
             cancelled: true,
@@ -783,7 +847,15 @@ pub fn run_video_export_ffmpeg(
         return Ok(res);
     }
 
-    let valid_file = status.success() && fs::metadata(&output_path).map(|m| m.len() > 1000).unwrap_or(false);
+    let written = if status.success() && fs::metadata(&part).map(|m| m.len() > 1000).unwrap_or(false) {
+        fs::rename(&part, &output_path).map_err(|e| e.to_string())
+    } else {
+        Err(last_error)
+    };
+    let valid_file = written.is_ok();
+    if !valid_file {
+        let _ = fs::remove_file(&part);
+    }
     let final_state = if valid_file {
         VideoExportStatus {
             running: false,
@@ -804,7 +876,7 @@ pub fn run_video_export_ffmpeg(
             finished: true,
             ok: false,
             output_path,
-            message: "Échec lors de l’encodage FFmpeg.".into(),
+            message: format!("Échec lors de l’encodage FFmpeg. {}", written.unwrap_err()).trim().to_string(),
         }
     };
     if let Ok(mut st) = export_state().lock() { *st = final_state.clone(); }
@@ -823,7 +895,8 @@ pub fn generate_video_proxy(input_path: &str) -> Result<String, String> {
     if out_path.exists() && fs::metadata(&out_path).map(|m| m.len() > 10_000).unwrap_or(false) {
         return Ok(out_path.to_string_lossy().to_string());
     }
-    let out_str = out_path.to_string_lossy().to_string();
+    let part = partial_path(&out_path);
+    let out_str = part.to_string_lossy().to_string();
     let mut cmd = Command::new(&ffmpeg);
     #[cfg(target_os = "windows")]
     {
@@ -839,9 +912,11 @@ pub fn generate_video_proxy(input_path: &str) -> Result<String, String> {
     ]);
     let res = cmd.output().map_err(|e| e.to_string())?;
     if !res.status.success() {
+        let _ = fs::remove_file(&part);
         return Err("Création du proxy impossible.".into());
     }
-    Ok(out_str)
+    fs::rename(&part, &out_path).map_err(|e| e.to_string())?;
+    Ok(out_path.to_string_lossy().to_string())
 }
 
 fn extract_pcm_8k_mono(input_path: &str) -> Result<Vec<i16>, String> {
@@ -922,6 +997,51 @@ pub fn detect_speech_segments(input_path: &str) -> Result<Vec<SpeechSegment>, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Needs ffmpeg on the PATH: cargo test -- --ignored video_export
+    #[test]
+    #[ignore]
+    fn video_export_keeps_the_old_file_when_it_fails() {
+        let d = std::env::temp_dir().join(format!("toolityy_vx_{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let (src, out) = (d.join("s.mp4"), d.join("l'été 100%.mp4"));
+        let made = Command::new(find_ffmpeg().unwrap())
+            .args(["-y", "-f", "lavfi", "-i", "testsrc=d=1:s=320x240", "-f", "lavfi", "-i", "sine=d=1", "-pix_fmt", "yuv420p"])
+            .arg(&src).output().unwrap();
+        assert!(made.status.success());
+        let st = |p: &Path| p.to_string_lossy().to_string();
+        let run = |input: &Path| run_video_export_ffmpeg(st(input), st(&out), "mp4".into(), 640, 360, 30, 23, 1.0, false).unwrap();
+        assert!(run(&src).ok);
+        let good = fs::read(&out).unwrap();
+        fs::write(d.join("bad.webm"), b"not a video").unwrap();
+        let res = run(&d.join("bad.webm"));
+        assert!(!res.ok && res.message.len() > 40, "{}", res.message);
+        assert_eq!(fs::read(&out).unwrap(), good);
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 3, "no partial file left");
+        let _ = fs::remove_dir_all(&d);
+    }
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn ffmpeg_archive_is_unpacked_only_with_the_right_hash() {
+        use sha2::{Digest, Sha256};
+        let d = std::env::temp_dir().join(format!("toolityy_ff_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let src = d.join("src.zip");
+        let mut w = zip::ZipWriter::new(File::create(&src).unwrap());
+        w.start_file("ffmpeg.exe", zip::write::SimpleFileOptions::default()).unwrap();
+        w.write_all(b"demo").unwrap();
+        w.finish().unwrap();
+        let url = format!("file:///{}", src.to_string_lossy().replace('\\', "/"));
+        let bin = d.join("l'été");
+        let err = fetch_ffmpeg(&url, &"0".repeat(64), &bin).unwrap_err();
+        assert!(err.contains("attendu"), "{err}");
+        assert_eq!(fs::read_dir(&bin).unwrap().count(), 0);
+        fetch_ffmpeg(&url, &hex::encode(Sha256::digest(fs::read(&src).unwrap())), &bin).unwrap();
+        assert_eq!(fs::read(bin.join("ffmpeg.exe")).unwrap(), b"demo");
+        assert_eq!(fs::read_dir(&bin).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn media_stream_security_checks() {

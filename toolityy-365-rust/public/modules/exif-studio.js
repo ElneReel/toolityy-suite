@@ -41,6 +41,18 @@
   function readFourCC(u8, off) {
     return String.fromCharCode(u8[off], u8[off + 1], u8[off + 2], u8[off + 3]);
   }
+  // Many old tags are Latin-1 although they should be UTF-8.
+  const tdStrict = new TextDecoder('utf-8', { fatal: true });
+  function decodeText(bytes) {
+    try { return tdStrict.decode(bytes); } catch { return tdLatin1.decode(bytes); }
+  }
+  // "2026-11-28", "2026:11:28 14:30", ISO... -> EXIF form, '' when it is not a date.
+  function normalizeDate(s) {
+    const m = String(s || '').trim().match(/^(\d{4})[:\/-](\d{1,2})[:\/-](\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
+    if (!m || +m[2] < 1 || +m[2] > 12 || +m[3] < 1 || +m[3] > 31 || +(m[4] || 0) > 23 || +(m[5] || 0) > 59) return '';
+    const p = (v) => String(v || 0).padStart(2, '0');
+    return `${m[1]}:${p(m[2])}:${p(m[3])} ${p(m[4])}:${p(m[5])}:${p(m[6])}`;
+  }
   function formatBytes(b) {
     if (b < 1024) return `${b} o`;
     if (b < 1048576) return `${(b / 1024).toFixed(1)} Ko`;
@@ -76,7 +88,7 @@
       if (count <= 0) return '';
       const abs = count <= 4 ? valOff : (tiffStart + readU32(u8, valOff, le));
       if (abs < 0 || abs + count > u8.length) return '';
-      return tdUtf8.decode(u8.subarray(abs, abs + count)).replace(/\0+$/, '').trim();
+      return decodeText(u8.subarray(abs, abs + count)).replace(/\0[^]*$/, '').trim();
     };
     const readRational = (abs) => {
       if (abs < 0 || abs + 8 > u8.length) return 0;
@@ -100,8 +112,12 @@
       }
       return map;
     };
+    // Lens, serial number, exposure, thumbnail...: present but not shown field by field.
+    const hasOther = (map, known) => Object.keys(map).some((t) => !known.includes(Number(t)));
 
     const ifd0 = parseIfd(ifd0Rel);
+    if (ifd0[0x0112] && ifd0[0x0112].valU16 >= 2 && ifd0[0x0112].valU16 <= 8) out.orientation = ifd0[0x0112].valU16;
+    if (hasOther(ifd0, [0x010E, 0x010F, 0x0110, 0x0112, 0x011A, 0x011B, 0x0128, 0x0131, 0x0132, 0x013B, 0x0213, 0x8298, 0x8769, 0x8825])) out.hidden = true;
     if (ifd0[0x010E]) out.title = readAscii(ifd0[0x010E].valOff, ifd0[0x010E].cnt);
     if (ifd0[0x010F]) out.make = readAscii(ifd0[0x010F].valOff, ifd0[0x010F].cnt);
     if (ifd0[0x0110]) out.model = readAscii(ifd0[0x0110].valOff, ifd0[0x0110].cnt);
@@ -112,13 +128,16 @@
 
     if (ifd0[0x8769]) {
       const exifIfd = parseIfd(ifd0[0x8769].valU32);
+      if (hasOther(exifIfd, [0x9000, 0x9003, 0x9004, 0x9286])) out.hidden = true;
       if (exifIfd[0x9003]) out.date = readAscii(exifIfd[0x9003].valOff, exifIfd[0x9003].cnt) || out.date;
       if (exifIfd[0x9286]) {
         const uc = exifIfd[0x9286];
         const abs = uc.cnt <= 4 ? uc.valOff : (tiffStart + uc.valU32);
         if (abs + uc.cnt <= u8.length && uc.cnt > 8) {
           const slice = u8.subarray(abs + 8, abs + uc.cnt);
-          out.comment = tdUtf8.decode(slice).replace(/\0+$/, '').trim();
+          const unicode = tdLatin1.decode(u8.subarray(abs, abs + 7)) === 'UNICODE';
+          const text = unicode ? new TextDecoder(le ? 'utf-16le' : 'utf-16be').decode(slice) : decodeText(slice);
+          out.comment = text.replace(/\0+$/, '').trim();
         }
       }
     }
@@ -157,6 +176,7 @@
     };
 
     const ifd0Entries = [];
+    if (meta.orientation) ifd0Entries.push({ tag: 0x0112, type: 3, count: 1, data: writeU16le(meta.orientation) });
     if (meta.title) ifd0Entries.push(asciiEntry(0x010E, meta.title));
     if (meta.make) ifd0Entries.push(asciiEntry(0x010F, meta.make));
     if (meta.model) ifd0Entries.push(asciiEntry(0x0110, meta.model));
@@ -174,7 +194,10 @@
       exifEntries.push(asciiEntry(0x9004, meta.date));
     }
     if (meta.comment) {
-      const uc = concatU8([te.encode('ASCII\0\0\0'), te.encode(meta.comment)]);
+      const plain = /^[\x00-\x7F]*$/.test(meta.comment);
+      const uc = plain
+        ? concatU8([te.encode('ASCII\0\0\0'), te.encode(meta.comment)])
+        : concatU8([te.encode('UNICODE\0'), encodeUtf16LeWithBom(meta.comment).subarray(2)]);
       exifEntries.push({ tag: 0x9286, type: 7, count: uc.length, data: uc });
     }
 
@@ -245,90 +268,105 @@
   // =========================================================================
   // 2. JPEG ENGINE (Lossless Strip & EXIF/GPS Edit)
   // =========================================================================
+  // Every segment up to the end of the image. Progressive files have several
+  // scans, and phones append other pictures or a video after the EOI marker.
+  function jpegSegments(u8) {
+    const segs = [];
+    const size = u8.length;
+    let off = 2;
+    let closed = false;
+    while (off < size) {
+      const start = off;
+      while (off < size && u8[off] === 0xFF) off++;
+      const marker = off === start || off >= size ? -1 : u8[off++];
+      if (marker === 0xD9) {
+        segs.push({ marker, start, dataStart: off, end: off });
+        closed = true;
+        break;
+      }
+      if (marker === 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {
+        segs.push({ marker, start, dataStart: off, end: off });
+        continue;
+      }
+      const len = off + 2 <= size ? readU16(u8, off, false) : 0;
+      if (marker < 0 || len < 2 || off + len > size) {
+        // Damaged or cut file: keep the rest untouched rather than lose it.
+        segs.push({ marker: -1, start, dataStart: start, end: size });
+        off = size;
+        break;
+      }
+      let end = off + len;
+      if (marker === 0xDA) {
+        for (;;) {
+          end = u8.indexOf(0xFF, end);
+          if (end < 0 || end + 1 >= size) { end = size; break; }
+          const n = u8[end + 1];
+          if (n !== 0 && n !== 0xFF && !(n >= 0xD0 && n <= 0xD7)) break;
+          end++;
+        }
+      }
+      segs.push({ marker, start, dataStart: off + 2, end });
+      off = end;
+    }
+    return { segs, trailing: closed ? size - off : 0 };
+  }
+
+  const startsWithText = (u8, off, text) => tdLatin1.decode(u8.subarray(off, off + text.length)) === text;
+
   function parseJpegMeta(u8) {
     const meta = {};
     const extras = [];
     if (u8.length < 4 || u8[0] !== 0xFF || u8[1] !== 0xD8) return { meta, extras };
-    let off = 2;
-    while (off + 4 <= u8.length) {
-      if (u8[off] !== 0xFF) break;
-      while (off < u8.length && u8[off] === 0xFF) off++;
-      if (off >= u8.length) break;
-      const marker = u8[off++];
-      if (marker === 0xD9 || marker === 0xDA) break; // EOI or SOS
-      if (marker === 0x01 || (marker >= 0xD0 && marker <= 0xD7)) continue;
-      if (off + 2 > u8.length) break;
-      const len = (u8[off] << 8) | u8[off + 1];
-      const segStart = off + 2;
-      const segEnd = off + len;
-      if (segEnd > u8.length) break;
-      if (marker === 0xE1 && len > 8) {
-        const hdr = tdLatin1.decode(u8.subarray(segStart, Math.min(segEnd, segStart + 29)));
-        if (hdr.startsWith('Exif\0\0')) {
-          Object.assign(meta, parseTiffExif(u8, segStart + 6));
-        } else if (hdr.includes('ns.adobe.com/xap')) {
+    const { segs, trailing } = jpegSegments(u8);
+    for (const s of segs) {
+      if (s.marker === 0xE1) {
+        if (startsWithText(u8, s.dataStart, 'Exif\0\0')) {
+          Object.assign(meta, parseTiffExif(u8.subarray(s.dataStart + 6, s.end), 0));
+        } else if (tdLatin1.decode(u8.subarray(s.dataStart, s.dataStart + 29)).includes('ns.adobe.com/x')) {
           extras.push('XMP Adobe');
         }
-      } else if (marker === 0xED) {
+      } else if (s.marker === 0xEB) {
+        extras.push('C2PA / JUMBF');
+      } else if (s.marker === 0xED) {
         extras.push('IPTC Photoshop');
-      } else if (marker === 0xFE) {
-        const com = tdUtf8.decode(u8.subarray(segStart, segEnd)).trim();
+      } else if (s.marker === 0xFE) {
+        const com = decodeText(u8.subarray(s.dataStart, s.end)).trim();
         if (com && !meta.comment) meta.comment = com;
       }
-      off = segEnd;
     }
-    return { meta, extras };
+    if (trailing > 32) extras.push(`Données après l’image (${formatBytes(trailing)})`);
+    return { meta, extras: [...new Set(extras)] };
   }
 
   function processJpeg(u8, mode, newMeta) {
-    if (u8.length < 4 || u8[0] !== 0xFF || u8[1] !== 0xD8) return u8;
-    const chunks = [new Uint8Array([0xFF, 0xD8])];
-    let app0 = null;
-    const bodyParts = [];
-    let off = 2;
-    while (off + 2 <= u8.length) {
-      if (u8[off] !== 0xFF) {
-        bodyParts.push(u8.subarray(off));
-        break;
-      }
-      const markerPos = off;
-      while (off < u8.length && u8[off] === 0xFF) off++;
-      if (off >= u8.length) break;
-      const marker = u8[off++];
-      if (marker === 0xDA || marker === 0xD9) {
-        bodyParts.push(u8.subarray(markerPos));
-        break;
-      }
-      if (marker === 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {
-        bodyParts.push(u8.subarray(markerPos, off));
-        continue;
-      }
-      if (off + 2 > u8.length) break;
-      const len = (u8[off] << 8) | u8[off + 1];
-      const segEnd = off + len;
-      if (segEnd > u8.length) {
-        bodyParts.push(u8.subarray(markerPos));
-        break;
-      }
-      if (marker === 0xE0 && !app0) {
-        app0 = u8.subarray(markerPos, segEnd);
-      } else if ((marker >= 0xE1 && marker <= 0xEF) || marker === 0xFE) {
-        // Strip all APP1..APP15 & COM metadata segments
-      } else {
-        bodyParts.push(u8.subarray(markerPos, segEnd));
-      }
-      off = segEnd;
-    }
-
-    if (app0) chunks.push(app0);
-    if (mode === 'edit' && newMeta) {
-      const tiff = buildTiffExif(newMeta);
-      if (tiff) {
-        const payload = concatU8([te.encode('Exif\0\0'), tiff]);
-        chunks.push(new Uint8Array([0xFF, 0xE1]), u16be(payload.length + 2), payload);
+    if (u8.length < 4 || u8[0] !== 0xFF || u8[1] !== 0xD8) throw new Error('fichier JPEG illisible');
+    const { segs } = jpegSegments(u8);
+    const head = [new Uint8Array([0xFF, 0xD8])];
+    const body = [];
+    let app0 = false;
+    for (const s of segs) {
+      const isApp = s.marker >= 0xE0 && s.marker <= 0xEF;
+      const bytes = u8.subarray(s.start, s.end);
+      if (s.marker === 0xE0 && !app0) {
+        app0 = true;
+        head.push(bytes);
+      } else if (s.marker === 0xE2 && startsWithText(u8, s.dataStart, 'ICC_PROFILE\0')) {
+        body.push(bytes); // colour profile: without it the colours change
+      } else if (s.marker === 0xEE && startsWithText(u8, s.dataStart, 'Adobe')) {
+        body.push(bytes); // tells RGB / CMYK / YCbCr apart
+      } else if (!isApp && s.marker !== 0xFE) {
+        body.push(bytes);
       }
     }
-    return concatU8([...chunks, ...bodyParts]);
+    // The orientation stays, otherwise most phone photos end up lying on their side.
+    const { orientation } = parseJpegMeta(u8).meta;
+    const tiff = buildTiffExif({ ...(mode === 'edit' && newMeta ? newMeta : {}), orientation });
+    if (tiff) {
+      const payload = concatU8([te.encode('Exif\0\0'), tiff]);
+      if (payload.length + 2 > 0xFFFF) throw new Error('texte trop long pour un fichier JPEG (64 Ko maximum)');
+      head.push(new Uint8Array([0xFF, 0xE1]), u16be(payload.length + 2), payload);
+    }
+    return concatU8([...head, ...body]);
   }
 
   // =========================================================================
@@ -360,7 +398,7 @@
           const key = tdLatin1.decode(data.subarray(0, nul)).toLowerCase();
           let val = '';
           if (type === 'tEXt') {
-            val = tdLatin1.decode(data.subarray(nul + 1)).trim();
+            val = decodeText(data.subarray(nul + 1)).trim();
           } else {
             // iTXt: key\0compFlag\0compMethod\0lang\0transKey\0text
             const compFlag = data[nul + 1];
@@ -381,7 +419,7 @@
             else extras.push(`PNG:${key}`);
           }
         }
-      } else if (type === 'zTXt' || type === 'tIME') {
+      } else if (type === 'zTXt' || type === 'tIME' || type === 'caBX') {
         extras.push(`PNG:${type}`);
       }
       off = dataEnd + 4;
@@ -390,16 +428,21 @@
     return { meta, extras };
   }
 
+  // Ancillary chunks that change how the picture looks; all others are dropped.
+  const PNG_KEEP = ['tRNS', 'gAMA', 'cHRM', 'sRGB', 'iCCP', 'cICP', 'mDCV', 'cLLI', 'sBIT', 'bKGD', 'pHYs', 'hIST', 'sPLT', 'acTL', 'fcTL', 'fdAT'];
+
   function processPng(u8, mode, newMeta) {
-    if (u8.length < 8 || u8[0] !== 0x89 || u8[1] !== 0x50) return u8;
+    if (u8.length < 8 || u8[0] !== 0x89 || u8[1] !== 0x50) throw new Error('fichier PNG illisible');
+    const { orientation } = parsePngMeta(u8).meta;
     const out = [u8.subarray(0, 8)];
     let inserted = false;
     let off = 8;
     const buildMetaChunks = () => {
       const list = [];
-      if (mode !== 'edit' || !newMeta) return list;
-      const tiff = buildTiffExif(newMeta);
+      const edit = mode === 'edit' && newMeta;
+      const tiff = buildTiffExif({ ...(edit ? newMeta : {}), orientation });
       if (tiff) list.push(makePngChunk('eXIf', tiff));
+      if (!edit) return list;
       const pairs = [
         ['Title', newMeta.title],
         ['Author', newMeta.artist],
@@ -422,8 +465,11 @@
       const len = readU32(u8, off, false);
       const type = readFourCC(u8, off + 4);
       const chunkEnd = off + 12 + len;
-      if (chunkEnd > u8.length) break;
-      if (!['eXIf', 'tEXt', 'zTXt', 'iTXt', 'tIME'].includes(type)) {
+      if (chunkEnd > u8.length) {
+        out.push(u8.subarray(off)); // cut file: keep what is left of the picture
+        break;
+      }
+      if (/^[A-Z]/.test(type) || PNG_KEEP.includes(type)) {
         out.push(u8.subarray(off, chunkEnd));
         if (type === 'IHDR' && !inserted) {
           inserted = true;
@@ -456,6 +502,8 @@
         Object.assign(meta, parseTiffExif(sub, start));
       } else if (id === 'XMP ') {
         extras.push('XMP Adobe');
+      } else if (id === 'C2PA') {
+        extras.push('C2PA / JUMBF');
       }
       off = dataEnd + (sz % 2);
     }
@@ -485,22 +533,22 @@
   }
 
   function processWebp(u8, mode, newMeta) {
-    if (u8.length < 12 || readFourCC(u8, 0) !== 'RIFF' || readFourCC(u8, 8) !== 'WEBP') return u8;
+    if (u8.length < 12 || readFourCC(u8, 0) !== 'RIFF' || readFourCC(u8, 8) !== 'WEBP') throw new Error('fichier WebP illisible');
+    const { orientation } = parseWebpMeta(u8).meta;
     const chunks = [];
     let off = 12;
     while (off + 8 <= u8.length) {
       const id = readFourCC(u8, off);
       const sz = readU32(u8, off + 4, true);
       const dataStart = off + 8;
-      const dataEnd = dataStart + sz;
-      if (dataEnd > u8.length) break;
-      if (id !== 'EXIF' && id !== 'XMP ') {
+      const dataEnd = Math.min(u8.length, dataStart + sz);
+      if (['VP8X', 'VP8 ', 'VP8L', 'ALPH', 'ANIM', 'ANMF', 'ICCP'].includes(id)) {
         chunks.push({ id, data: new Uint8Array(u8.subarray(dataStart, dataEnd)) });
       }
       off = dataEnd + (sz % 2);
     }
 
-    const tiff = (mode === 'edit' && newMeta) ? buildTiffExif(newMeta) : null;
+    const tiff = buildTiffExif({ ...(mode === 'edit' && newMeta ? newMeta : {}), orientation });
     let vp8x = chunks.find((c) => c.id === 'VP8X');
     if (vp8x && vp8x.data.length >= 10) {
       // Clear XMP (0x04) and EXIF (0x08), set EXIF only if writing tiff
@@ -509,7 +557,7 @@
       const dims = getWebpDimensions(chunks);
       if (dims) {
         const d = new Uint8Array(10);
-        const hasAlpha = chunks.some((c) => c.id === 'ALPH');
+        const hasAlpha = chunks.some((c) => c.id === 'ALPH' || (c.id === 'VP8L' && c.data.length >= 5 && (c.data[4] & 0x10)));
         d[0] = 0x08 | (hasAlpha ? 0x10 : 0);
         const wm = dims.w - 1, hm = dims.h - 1;
         d[4] = wm & 255; d[5] = (wm >>> 8) & 255; d[6] = (wm >>> 16) & 255;
@@ -569,34 +617,53 @@
     return new Uint8Array([(n >>> 21) & 0x7F, (n >>> 14) & 0x7F, (n >>> 7) & 0x7F, n & 0x7F]);
   }
 
+  const ID3_V22 = {
+    TT2: 'TIT2', TP1: 'TPE1', TAL: 'TALB', TYE: 'TYER', TCO: 'TCON', TRK: 'TRCK',
+    TSS: 'TSSE', TCR: 'TCOP', TDA: 'TDAT', COM: 'COMM', PIC: 'APIC'
+  };
+  const imageMime = (b) => (b[0] === 0x89 && b[1] === 0x50 ? 'image/png' : b[0] === 0x47 && b[1] === 0x49 ? 'image/gif' : 'image/jpeg');
+
   function parseMp3Meta(u8) {
     const meta = {};
     const extras = [];
     let cover = null;
+    let dayMonth = '';
 
     if (u8.length >= 10 && u8[0] === 0x49 && u8[1] === 0x44 && u8[2] === 0x33) {
       const ver = u8[3];
-      const tagSize = readSyncSafe32(u8, 6);
-      const end = Math.min(u8.length, 10 + tagSize);
+      const flags = u8[5];
+      // "Unsynchronised" tags have a 00 inserted after each FF.
+      const resync = (b) => b.filter((v, i) => !(v === 0 && i > 0 && b[i - 1] === 0xFF));
+      let tag = u8.subarray(0, Math.min(u8.length, 10 + readSyncSafe32(u8, 6)));
+      if ((flags & 0x80) && ver < 4) tag = resync(tag);
+      const end = tag.length;
+      const idLen = ver === 2 ? 3 : 4;
+      const headLen = ver === 2 ? 6 : 10;
       let off = 10;
-      if (u8[5] & 0x40) {
+      if ((flags & 0x40) && ver > 2) {
         // Extended header
-        const extSz = ver === 4 ? readSyncSafe32(u8, off) : readU32(u8, off, false);
+        const extSz = ver === 4 ? readSyncSafe32(tag, off) : readU32(tag, off, false);
         off += ver === 4 ? extSz : (extSz + 4);
       }
-      while (off + 10 <= end && u8[off] !== 0) {
-        const id = readFourCC(u8, off);
-        if (!/^[A-Z0-9]{4}$/.test(id)) break;
-        const fsz = ver === 4 ? readSyncSafe32(u8, off + 4) : readU32(u8, off + 4, false);
-        const fStart = off + 10;
+      while (off + headLen <= end && tag[off] !== 0) {
+        let id = tdLatin1.decode(tag.subarray(off, off + idLen));
+        if (!/^[A-Z0-9]+$/.test(id)) break;
+        const fsz = ver === 4 ? readSyncSafe32(tag, off + 4)
+          : ver === 2 ? ((tag[off + 3] << 16) | (tag[off + 4] << 8) | tag[off + 5])
+            : readU32(tag, off + 4, false);
+        const fStart = off + headLen;
         const fEnd = fStart + fsz;
-        if (fsz <= 0 || fEnd > end) break;
-        const body = u8.subarray(fStart, fEnd);
+        if (fEnd > end) break;
+        let body = tag.subarray(fStart, fEnd);
+        if (ver === 2) id = ID3_V22[id] || id;
+        if (ver === 4 && (tag[off + 9] & 0x01)) body = body.subarray(4);
+        if (ver === 4 && (tag[off + 9] & 0x02)) body = resync(body);
         if (id.startsWith('T') && body.length > 1) {
           const val = decodeId3Text(body.subarray(1), body[0]);
           if (id === 'TIT2') meta.title = val;
           else if (id === 'TPE1') meta.artist = val;
           else if (id === 'TALB') meta.album = val;
+          else if (id === 'TDAT') { if (/^\d{4}$/.test(val)) dayMonth = `-${val.slice(2)}-${val.slice(0, 2)}`; }
           else if (id === 'TYER' || id === 'TDRC') meta.year = val.slice(0, 10);
           else if (id === 'TCON') meta.genre = val;
           else if (id === 'TRCK') meta.track = val;
@@ -617,9 +684,9 @@
           if (p < body.length) meta.comment = decodeId3Text(body.subarray(p), enc);
         } else if (id === 'APIC' && body.length > 10 && !cover) {
           const enc = body[0];
-          const mimeEnd = body.indexOf(0, 1);
-          if (mimeEnd > 1) {
-            const mime = tdLatin1.decode(body.subarray(1, mimeEnd)) || 'image/jpeg';
+          // v2.2 has a fixed 3-letter format instead of a terminated MIME type.
+          const mimeEnd = ver === 2 ? 3 : body.indexOf(0, 1);
+          if (mimeEnd >= 1) {
             let p = mimeEnd + 2; // skip pic type
             if (enc === 1 || enc === 2) {
               while (p + 1 < body.length && !(body[p] === 0 && body[p + 1] === 0)) p += 2;
@@ -628,17 +695,22 @@
               const nul = body.indexOf(0, p);
               p = nul >= 0 ? nul + 1 : p;
             }
-            if (p < body.length) cover = { mime, bytes: new Uint8Array(body.subarray(p)) };
+            if (p < body.length) {
+              const bytes = new Uint8Array(body.subarray(p));
+              cover = { mime: imageMime(bytes), bytes };
+            }
           }
         }
         off = fEnd;
       }
+      if (dayMonth && /^\d{4}$/.test(meta.year || '')) meta.year += dayMonth;
     }
+    if (stripMp3AudioPayload(u8, true)) extras.push('APE');
 
     // ID3v1 fallback at EOF
     if (u8.length >= 128 && readFourCC(u8, u8.length - 128).startsWith('TAG')) {
       const base = u8.length - 128;
-      const v1 = (s, l) => tdLatin1.decode(u8.subarray(base + s, base + s + l)).replace(/\0+$/, '').trim();
+      const v1 = (s, l) => decodeText(u8.subarray(base + s, base + s + l)).replace(/\0[^]*$/, '').trim();
       meta.title = meta.title || v1(3, 30);
       meta.artist = meta.artist || v1(33, 30);
       meta.album = meta.album || v1(63, 30);
@@ -649,7 +721,7 @@
     return { meta, extras, cover };
   }
 
-  function stripMp3AudioPayload(u8) {
+  function stripMp3AudioPayload(u8, onlyFindApe) {
     let start = 0;
     while (start + 10 <= u8.length && u8[start] === 0x49 && u8[start + 1] === 0x44 && u8[start + 2] === 0x33) {
       const sz = readSyncSafe32(u8, start + 6);
@@ -660,6 +732,15 @@
     if (end - start >= 128 && u8[end - 128] === 0x54 && u8[end - 127] === 0x41 && u8[end - 126] === 0x47) {
       end -= 128;
     }
+    // APE tag (footer just before the ID3v1 one)
+    if (end - start >= 32 && startsWithText(u8, end - 32, 'APETAGEX')) {
+      const size = readU32(u8, end - 20, true) + ((u8[end - 9] & 0x80) ? 32 : 0);
+      if (size >= 32 && size <= end - start) {
+        if (onlyFindApe) return true;
+        end -= size;
+      }
+    }
+    if (onlyFindApe) return false;
     return u8.subarray(start, Math.max(start, end));
   }
 
@@ -676,7 +757,9 @@
     addTextFrame('TIT2', newMeta.title);
     addTextFrame('TPE1', newMeta.artist);
     addTextFrame('TALB', newMeta.album);
-    addTextFrame('TYER', newMeta.year);
+    const ymd = /^(\d{4})-(\d{2})-(\d{2})/.exec(newMeta.year || '');
+    addTextFrame('TYER', ymd ? ymd[1] : newMeta.year);
+    if (ymd) addTextFrame('TDAT', ymd[3] + ymd[2]);
     addTextFrame('TCON', newMeta.genre);
     addTextFrame('TRCK', newMeta.track);
     addTextFrame('TSSE', newMeta.software);
@@ -710,6 +793,9 @@
     IGNR: 'genre', ICMT: 'comment', ICOP: 'copyright', ISFT: 'software', ITRK: 'track'
   };
 
+  // bext / iXML / cart: author, place, date and time of the recording
+  const WAV_META_CHUNKS = ['id3 ', 'ID3 ', '_PMX', 'bext', 'iXML', 'axml', 'cart'];
+
   function parseWavMeta(u8) {
     const meta = {};
     const extras = [];
@@ -728,12 +814,12 @@
           const ssz = readU32(u8, p + 4, true);
           const sEnd = p + 8 + ssz;
           if (sEnd > end) break;
-          const val = tdUtf8.decode(u8.subarray(p + 8, sEnd)).replace(/\0+$/, '').trim();
+          const val = decodeText(u8.subarray(p + 8, sEnd)).replace(/\0+$/, '').trim();
           if (WAV_MAP[sid]) meta[WAV_MAP[sid]] = val;
           else if (val) extras.push(`WAV:${sid}`);
           p = sEnd + (ssz % 2);
         }
-      } else if (id === 'id3 ' || id === 'ID3 ' || id === '_PMX') {
+      } else if (WAV_META_CHUNKS.includes(id)) {
         extras.push(`WAV:${id.trim()}`);
       }
       off = end + (sz % 2);
@@ -742,7 +828,7 @@
   }
 
   function processWav(u8, mode, newMeta) {
-    if (u8.length < 12 || readFourCC(u8, 0) !== 'RIFF' || readFourCC(u8, 8) !== 'WAVE') return u8;
+    if (u8.length < 12 || readFourCC(u8, 0) !== 'RIFF' || readFourCC(u8, 8) !== 'WAVE') throw new Error('fichier WAV illisible');
     const parts = [];
     let off = 12;
     while (off + 8 <= u8.length) {
@@ -750,9 +836,14 @@
       const sz = readU32(u8, off + 4, true);
       const start = off + 8;
       const end = start + sz;
-      if (end > u8.length) break;
+      if (end > u8.length) {
+        // Cut file, or a recorder that never wrote the final size: the sound is still there.
+        parts.push(u8.subarray(off, off + 4), u32le(u8.length - start), u8.subarray(start));
+        if ((u8.length - start) % 2 === 1) parts.push(new Uint8Array([0]));
+        break;
+      }
       const isInfoList = id === 'LIST' && sz >= 4 && readFourCC(u8, start) === 'INFO';
-      if (!isInfoList && id !== 'id3 ' && id !== 'ID3 ' && id !== '_PMX') {
+      if (!isInfoList && !WAV_META_CHUNKS.includes(id)) {
         parts.push(u8.subarray(off, end));
         if (sz % 2 === 1) parts.push(new Uint8Array([0]));
       }
@@ -793,8 +884,8 @@
     const lat = parseFloat(String(latStr).replace(',', '.'));
     const lon = parseFloat(String(lonStr).replace(',', '.'));
     if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) return '';
-    const fLat = (lat >= 0 ? '+' : '-') + Math.abs(lat).toFixed(4).padStart(7, '0');
-    const fLon = (lon >= 0 ? '+' : '-') + Math.abs(lon).toFixed(4).padStart(8, '0');
+    const fLat = (lat >= 0 ? '+' : '-') + Math.abs(lat).toFixed(6).padStart(9, '0');
+    const fLon = (lon >= 0 ? '+' : '-') + Math.abs(lon).toFixed(6).padStart(10, '0');
     return `${fLat}${fLon}/`;
   }
 
@@ -826,9 +917,42 @@
     '\xA9mak': 'make', '\xA9mod': 'model', '\xA9swr': 'software'
   };
 
+  // GoPro, DJI and phones store GPS or sensor data in a track of their own.
+  function findBox(u8, box, path) {
+    for (const type of path) {
+      box = box && iterBoxes(u8, box.dataStart, box.end).find((b) => b.type === type);
+    }
+    return box || null;
+  }
+  function isMetaTrack(u8, trak) {
+    const hdlr = findBox(u8, trak, ['mdia', 'hdlr']);
+    return !!hdlr && hdlr.end - hdlr.dataStart >= 12 && readFourCC(u8, hdlr.dataStart + 8) === 'meta';
+  }
+  /** [start, end] of each chunk of a track in the file. */
+  function chunkRanges(u8, trak) {
+    const stbl = findBox(u8, trak, ['mdia', 'minf', 'stbl']);
+    const stsz = findBox(u8, stbl, ['stsz']), stsc = findBox(u8, stbl, ['stsc']);
+    const co = findBox(u8, stbl, ['stco']) || findBox(u8, stbl, ['co64']);
+    if (!stsz || !stsc || !co) return [];
+    const u = (box, at) => (box.dataStart + at + 4 <= box.end ? readU32(u8, box.dataStart + at, false) : 0);
+    const wide = co.type === 'co64';
+    const fixed = u(stsz, 4), samples = u(stsz, 8), runs = u(stsc, 4);
+    const chunks = Math.min(u(co, 4), Math.floor((co.end - co.dataStart) / 4));
+    const out = [];
+    for (let c = 0, run = 0, s = 0; c < chunks && s < samples; c++) {
+      while (run + 1 < runs && u(stsc, 8 + (run + 1) * 12) <= c + 1) run++;
+      const start = wide ? u(co, 8 + c * 8) * 4294967296 + u(co, 12 + c * 8) : u(co, 8 + c * 4);
+      let size = 0;
+      for (let k = u(stsc, 12 + run * 12); k > 0 && s < samples; k--, s++) size += fixed || u(stsz, 12 + s * 4);
+      out.push([start, start + size]);
+    }
+    return out;
+  }
+
   function parseMp4Meta(u8) {
     const meta = {};
     const extras = [];
+    let cover = null;
     const top = iterBoxes(u8, 0, u8.length);
     const moov = top.find((b) => b.type === 'moov');
     if (!moov) return { meta, extras };
@@ -837,7 +961,13 @@
       for (const item of iterBoxes(u8, start, end)) {
         const sub = iterBoxes(u8, item.dataStart, item.end);
         const dataBox = sub.find((s) => s.type === 'data');
-        if (dataBox && dataBox.end - dataBox.dataStart > 8) {
+        if (dataBox && item.type === 'covr') {
+          const bytes = u8.slice(dataBox.dataStart + 8, dataBox.end);
+          if (!cover && bytes.length) cover = { mime: imageMime(bytes), bytes };
+        } else if (dataBox && item.type === 'trkn') {
+          const n = readU16(u8, dataBox.dataStart + 10, false), total = readU16(u8, dataBox.dataStart + 12, false);
+          if (n) meta.track = total ? `${n}/${total}` : String(n);
+        } else if (dataBox && dataBox.end - dataBox.dataStart > 8) {
           const val = tdUtf8.decode(u8.subarray(dataBox.dataStart + 8, dataBox.end)).replace(/\0+$/, '').trim();
           if (item.type === '\xA9xyz') {
             const g = parseIso6709(val);
@@ -926,18 +1056,23 @@
             const slen = readU16(u8, u.dataStart, false);
             const val = tdUtf8.decode(u8.subarray(u.dataStart + 4, Math.min(u.end, u.dataStart + 4 + slen))).trim();
             if (val && !meta[MP4_ILST_MAP[u.type]]) meta[MP4_ILST_MAP[u.type]] = val;
+          } else if (u.type === 'loci') {
+            extras.push('MP4:loci (position)');
           }
         }
+      } else if (c.type === 'trak' && isMetaTrack(u8, c)) {
+        extras.push('Piste de données (capteurs / GPS)');
       }
     }
-    return { meta, extras };
+    if (top.some((b) => b.type === 'uuid')) extras.push('XMP / C2PA');
+    return { meta, extras: [...new Set(extras)], cover };
   }
 
   function makeBox(typeStr, payload) {
     return concatU8([u32be(8 + payload.length), fourCC(typeStr), payload]);
   }
 
-  function buildMp4Udta(newMeta) {
+  function buildMp4Udta(newMeta, cover) {
     const ilstItems = [];
     const addIlst = (four, val) => {
       if (!val) return;
@@ -955,6 +1090,15 @@
     addIlst('cprt', newMeta.copyright);
     addIlst('\xA9mak', newMeta.make);
     addIlst('\xA9mod', newMeta.model);
+
+    const trk = /^(\d+)(?:\s*\/\s*(\d+))?/.exec(newMeta.track || '');
+    if (trk) {
+      ilstItems.push(makeBox('trkn', makeBox('data', concatU8([new Uint8Array(10), u16be(+trk[1]), u16be(+(trk[2] || 0)), new Uint8Array(2)]))));
+    }
+    if (cover && cover.bytes && cover.bytes.length) {
+      const type = cover.mime === 'image/png' ? 14 : 13;
+      ilstItems.push(makeBox('covr', makeBox('data', concatU8([u32be(type), new Uint8Array(4), cover.bytes]))));
+    }
 
     const isoGps = (newMeta.gpsLat !== '' && newMeta.gpsLon !== '') ? formatIso6709(newMeta.gpsLat, newMeta.gpsLon) : '';
     if (isoGps) addIlst('\xA9xyz', isoGps);
@@ -978,10 +1122,10 @@
     return makeBox('udta', concatU8(udtaParts));
   }
 
-  function patchMp4MoovTimestampsAndOffsets(moovBytes, delta, targetMacSec) {
+  function patchMp4MoovTimestampsAndOffsets(moovBytes, delta, targetMacSec, movedFrom) {
     // Recursively walk moov container boxes to:
     // 1) update/zero creation & modification timestamps in mvhd/tkhd/mdhd
-    // 2) adjust stco / co64 chunk offsets by delta (when moov precedes mdat)
+    // 2) shift by delta the stco / co64 chunk offsets that lie after movedFrom
     const CONTAINERS = new Set(['moov', 'trak', 'mdia', 'minf', 'stbl', 'edts']);
     const walk = (start, end) => {
       for (const b of iterBoxes(moovBytes, start, end)) {
@@ -1004,8 +1148,10 @@
           for (let i = 0; i < cnt; i++) {
             const pos = b.dataStart + 8 + i * 4;
             if (pos + 4 > b.end) break;
-            const v = readU32(moovBytes, pos, false) + delta;
-            moovBytes.set(u32be(Math.max(0, v)), pos);
+            const v = readU32(moovBytes, pos, false);
+            if (v < movedFrom) continue;
+            if (v + delta > 0xFFFFFFFF) throw new Error('vidéo trop volumineuse pour y ajouter des informations');
+            moovBytes.set(u32be(v + delta), pos);
           }
         } else if (delta !== 0 && b.type === 'co64' && b.end - b.dataStart >= 8) {
           const cnt = readU32(moovBytes, b.dataStart + 4, false);
@@ -1014,7 +1160,9 @@
             if (pos + 8 > b.end) break;
             const hi = readU32(moovBytes, pos, false);
             const lo = readU32(moovBytes, pos + 4, false);
-            const nv = Math.max(0, hi * 4294967296 + lo + delta);
+            const v = hi * 4294967296 + lo;
+            if (v < movedFrom) continue;
+            const nv = v + delta;
             moovBytes.set(u32be(Math.floor(nv / 4294967296)), pos);
             moovBytes.set(u32be(nv >>> 0), pos + 4);
           }
@@ -1024,50 +1172,69 @@
     walk(0, moovBytes.length);
   }
 
-  function processMp4(u8, mode, newMeta) {
+  function processMp4(u8, mode, newMeta, coverOpt) {
     const top = iterBoxes(u8, 0, u8.length);
     const moovIdx = top.findIndex((b) => b.type === 'moov');
-    if (moovIdx < 0) return u8;
-    const mdatIdx = top.findIndex((b) => b.type === 'mdat');
+    if (moovIdx < 0) throw new Error('structure vidéo introuvable, fichier incomplet ou non pris en charge');
+    const fragmented = top.some((b) => b.type === 'moof');
 
     const moov = top[moovIdx];
+    const isMeta = (b) => b.type === 'udta' || b.type === 'meta' || b.type === 'uuid';
     const keptChildren = [];
     for (const c of iterBoxes(u8, moov.dataStart, moov.end)) {
-      if (c.type === 'udta' || c.type === 'meta') continue;
-      keptChildren.push(new Uint8Array(u8.subarray(c.start, c.end)));
-    }
-    if (mode === 'edit' && newMeta) {
-      const udta = buildMp4Udta(newMeta);
-      if (udta) keptChildren.push(udta);
-    }
-
-    const newMoov = makeBox('moov', concatU8(keptChildren));
-
-    // Calculate total size delta occurring BEFORE mdat
-    let deltaBeforeMdat = 0;
-    const outTop = [];
-    for (let i = 0; i < top.length; i++) {
-      const b = top[i];
-      if (b.type === 'meta' || b.type === 'udta') {
-        if (mdatIdx >= 0 && i < mdatIdx) deltaBeforeMdat -= b.size;
+      if (isMeta(c)) continue;
+      if (c.type === 'trak') {
+        if (!fragmented && isMetaTrack(u8, c)) {
+          // Blank the samples too: they would stay readable in the file.
+          const ranges = chunkRanges(u8, c);
+          u8 = u8.slice();
+          for (const [a, b] of ranges) u8.fill(0, a, Math.min(b, u8.length));
+          continue;
+        }
+        const inner = iterBoxes(u8, c.dataStart, c.end).filter((b) => !isMeta(b));
+        keptChildren.push(makeBox('trak', concatU8(inner.map((b) => u8.subarray(b.start, b.end)))));
         continue;
       }
+      keptChildren.push(u8.subarray(c.start, c.end));
+    }
+    if (mode === 'edit' && newMeta) {
+      const udta = buildMp4Udta(newMeta, coverOpt);
+      if (udta) keptChildren.push(udta);
+    }
+    const newMoov = makeBox('moov', concatU8(keptChildren));
+
+    // Freed space becomes a blank "free" box, so that nothing moves in the file:
+    // positions are stored in many places (stco, moof, sidx, mfra).
+    const blank = (size) => makeBox('free', new Uint8Array(size - 8));
+    const delta = newMoov.length - moov.size;
+    const hasMediaAfter = top.slice(moovIdx + 1).some((b) => b.type === 'mdat');
+    if (delta > 0 && fragmented) throw new Error('vidéo fragmentée : l’ajout d’informations n’est pas pris en charge');
+    const outTop = [];
+    top.forEach((b, i) => {
       if (i === moovIdx) {
-        if (mdatIdx >= 0 && i < mdatIdx) deltaBeforeMdat += (newMoov.length - moov.size);
         outTop.push(newMoov);
+        if (hasMediaAfter && delta <= -8) outTop.push(blank(-delta));
+      } else if (isMeta(b) || ((b.type === 'free' || b.type === 'skip') && b.size < 1e8)) {
+        outTop.push(blank(b.size));
       } else {
         outTop.push(u8.subarray(b.start, b.end));
       }
-    }
+    });
+    // A cut file ends with an incomplete box: keep it.
+    const last = top[top.length - 1];
+    if (last.end < u8.length) outTop.push(u8.subarray(last.end));
 
     // Optional date -> Mac epoch 1904
     let targetMacSec = 0;
-    if (mode === 'edit' && newMeta && newMeta.date) {
-      const iso = String(newMeta.date).trim().replace(/^(\d{4}):(\d{2}):(\d{2})/, '$1-$2-$3').replace(' ', 'T') + 'Z';
+    const date = mode === 'edit' && newMeta ? normalizeDate(newMeta.date) : '';
+    if (date) {
+      const zone = /\d:\d{2}(?::\d{2})?(?:\.\d+)?([+-]\d{2}):?(\d{2})$/.exec(String(newMeta.date).trim());
+      const iso = date.replace(/^(\d{4}):(\d{2}):(\d{2}) /, '$1-$2-$3T') + (zone ? `${zone[1]}:${zone[2]}` : 'Z');
       const ts = Date.parse(iso);
       if (Number.isFinite(ts)) targetMacSec = Math.max(0, Math.floor(ts / 1000) + 2082844800);
     }
-    patchMp4MoovTimestampsAndOffsets(newMoov, deltaBeforeMdat, targetMacSec);
+    const shift = hasMediaAfter && delta <= -8 ? 0 : delta;
+    patchMp4MoovTimestampsAndOffsets(newMoov, shift, targetMacSec, moov.start);
     return concatU8(outTop);
   }
 
@@ -1081,11 +1248,16 @@
     if (u8.length >= 8 && u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4E && u8[3] === 0x47) return { kind: 'png', group: 'photo', ext: 'png', mime: 'image/png' };
     if (u8.length >= 12 && readFourCC(u8, 0) === 'RIFF' && readFourCC(u8, 8) === 'WEBP') return { kind: 'webp', group: 'photo', ext: 'webp', mime: 'image/webp' };
     if (u8.length >= 12 && readFourCC(u8, 0) === 'RIFF' && readFourCC(u8, 8) === 'WAVE') return { kind: 'wav', group: 'audio', ext: 'wav', mime: 'audio/wav' };
+    // HEIC, AVIF and CR3 share the MP4 container but are pictures this engine cannot clean.
+    if (u8.length >= 12 && readFourCC(u8, 4) === 'ftyp' && /^(hei|hev|mif1|msf1|avi|crx)/.test(readFourCC(u8, 8))) {
+      return { kind: 'unsupported', group: 'other', ext, mime };
+    }
+    if (['OggS', 'fLaC'].includes(readFourCC(u8, 0))) return { kind: 'unsupported', group: 'other', ext, mime };
     if (u8.length >= 12 && (readFourCC(u8, 4) === 'ftyp' || readFourCC(u8, 4) === 'moov' || readFourCC(u8, 4) === 'wide')) {
       const isAudio = ext === 'm4a' || mime.startsWith('audio/');
       return { kind: 'mp4', group: isAudio ? 'audio' : 'video', ext: ext || (isAudio ? 'm4a' : 'mp4'), mime: mime || (isAudio ? 'audio/mp4' : 'video/mp4') };
     }
-    if (ext === 'mp3' || mime.includes('mpeg') || (u8.length >= 3 && u8[0] === 0x49 && u8[1] === 0x44 && u8[2] === 0x33) || (u8.length >= 2 && u8[0] === 0xFF && (u8[1] & 0xE0) === 0xE0)) {
+    if (ext === 'mp3' || mime === 'audio/mpeg' || mime === 'audio/mp3' || (u8.length >= 3 && u8[0] === 0x49 && u8[1] === 0x44 && u8[2] === 0x33) || (u8.length >= 2 && u8[0] === 0xFF && (u8[1] & 0xE0) === 0xE0)) {
       return { kind: 'mp3', group: 'audio', ext: 'mp3', mime: 'audio/mpeg' };
     }
     return { kind: 'unsupported', group: 'other', ext, mime };
@@ -1100,17 +1272,21 @@
     else if (info.kind === 'mp3') parsed = parseMp3Meta(u8);
     else if (info.kind === 'wav') parsed = parseWavMeta(u8);
     else if (info.kind === 'mp4') parsed = parseMp4Meta(u8);
-    return { ...info, ...parsed };
+    // Not editable fields: kept apart so that they are not counted or shown as such.
+    const { orientation, hidden, ...meta } = parsed.meta;
+    if (hidden) parsed.extras.unshift('EXIF technique (objectif, réglages, miniature…)');
+    return { ...info, ...parsed, meta };
   }
 
   function transformFileBytes(u8, info, mode, newMeta, coverOpt) {
+    if (newMeta && newMeta.date && info.kind !== 'mp4') newMeta = { ...newMeta, date: normalizeDate(newMeta.date) || newMeta.date };
     if (info.kind === 'jpeg') return processJpeg(u8, mode, newMeta);
     if (info.kind === 'png') return processPng(u8, mode, newMeta);
     if (info.kind === 'webp') return processWebp(u8, mode, newMeta);
     if (info.kind === 'mp3') return processMp3(u8, mode, newMeta, coverOpt);
     if (info.kind === 'wav') return processWav(u8, mode, newMeta);
-    if (info.kind === 'mp4') return processMp4(u8, mode, newMeta);
-    return u8;
+    if (info.kind === 'mp4') return processMp4(u8, mode, newMeta, coverOpt);
+    throw new Error('format non pris en charge');
   }
 
   const ENGINE = { inspectFileBytes, transformFileBytes, parseTiffExif, buildTiffExif };
@@ -1191,7 +1367,7 @@
                 </div>
               </div>
               <div style="font-size:0.78rem;color:var(--text-muted);background:var(--bg-soft);border:1px solid var(--border);border-radius:8px;padding:7px 10px;margin-bottom:12px;">
-                🛡️ Toutes les autres données cachées (XMP, IPTC, MakerNote, miniature, tags privés) sont automatiquement effacées : seuls les champs remplis ci-dessous sont enregistrés.
+                🛡️ Toutes les autres données cachées (XMP, IPTC, MakerNote, miniature, tags privés) sont automatiquement effacées, ainsi que les tags musicaux absents de ce formulaire (paroles, artiste de l’album, disque…) : seuls les champs remplis ci-dessous sont enregistrés.
               </div>
 
               <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
@@ -1226,7 +1402,7 @@
                 <div id="exCoverBox" style="margin-top:10px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
                   <img id="exCoverThumb" alt="" style="width:48px;height:48px;object-fit:cover;border-radius:8px;border:1px solid var(--border);display:none;" />
                   <label class="btn btn-sm" style="cursor:pointer;">
-                    🖼 Changer la pochette (MP3)
+                    🖼 Changer la pochette (MP3, M4A)
                     <input type="file" id="exCoverInput" accept="image/jpeg,image/png" style="display:none;" />
                   </label>
                   <label style="display:flex;align-items:center;gap:6px;font-size:0.82rem;color:var(--text-muted);cursor:pointer;">
@@ -1311,7 +1487,7 @@
 
       $('#exSecPhotoVideo', root).style.display = (it.info.group === 'photo' || it.info.group === 'video') ? 'block' : 'none';
       $('#exSecMusic', root).style.display = (it.info.group === 'audio' || it.info.group === 'video') ? 'block' : 'none';
-      $('#exCoverBox', root).style.display = it.info.kind === 'mp3' ? 'flex' : 'none';
+      $('#exCoverBox', root).style.display = it.info.kind === 'mp3' || (it.info.kind === 'mp4' && it.info.group === 'audio') ? 'flex' : 'none';
       $('#exRemoveCover', root).checked = !!it.removeCover;
 
       const thumb = $('#exCoverThumb', root);
@@ -1360,7 +1536,9 @@
       const f = e.target.files && e.target.files[0];
       const cur = getActive();
       if (!f || !cur) return;
-      cur.customCover = { mime: f.type || 'image/jpeg', bytes: new Uint8Array(await f.arrayBuffer()) };
+      const bytes = new Uint8Array(await f.arrayBuffer());
+      e.target.value = '';
+      cur.customCover = { mime: imageMime(bytes), bytes };
       cur.removeCover = false;
       loadFormFromItem(cur);
       showToast('Nouvelle pochette chargée !');
@@ -1473,8 +1651,8 @@
                 ? `<span style="color:#f59e0b;">${escHtml(tr('Format non pris en charge'))}</span>`
                 : hasGps
                   ? `<span style="color:#ef4444;font-weight:700;">📍 GPS + ${fieldCount}</span>`
-                  : fieldCount > 0
-                    ? `🏷️ ${fieldCount} ${escHtml(tr('métadonnées'))}`
+                  : fieldCount > 0 || it.info.extras.length
+                    ? `🏷️ ${fieldCount + it.info.extras.length} ${escHtml(tr('métadonnées'))}`
                     : `<span style="color:#10b981;">✅ ${escHtml(tr('Vierge'))}</span>`}
             </span>
           </div>
@@ -1503,43 +1681,12 @@
       });
     }
 
-    async function rebuildCleanPhotoBytes(file, mime) {
-      const url = URL.createObjectURL(file);
-      try {
-        const img = new Image();
-        await new Promise((res, rej) => {
-          img.onload = () => res();
-          img.onerror = () => rej(new Error('Image decode failed'));
-          img.src = url;
-        });
-        const c = document.createElement('canvas');
-        c.width = img.naturalWidth;
-        c.height = img.naturalHeight;
-        const ctx = c.getContext('2d');
-        ctx.drawImage(img, 0, 0);
-        const outMime = (mime === 'image/png' || mime === 'image/webp') ? mime : 'image/jpeg';
-        const blob = await new Promise((res) => c.toBlob(res, outMime, 0.94));
-        if (!blob) throw new Error('Canvas export failed');
-        return new Uint8Array(await blob.arrayBuffer());
-      } finally {
-        URL.revokeObjectURL(url);
-      }
-    }
 
     async function buildOutputForItem(it, useMode, overrideMeta) {
       const m = overrideMeta || it.editedMeta;
       const coverOpt = it.removeCover ? null : (it.customCover || it.info.cover);
       const mime = it.info.mime || it.file.type || 'application/octet-stream';
-      let outBytes;
-      if (useMode === 'clean' && it.info.group === 'photo') {
-        try {
-          outBytes = await rebuildCleanPhotoBytes(it.file, mime);
-        } catch {
-          outBytes = transformFileBytes(it.bytes, it.info, useMode, m, coverOpt);
-        }
-      } else {
-        outBytes = transformFileBytes(it.bytes, it.info, useMode, m, coverOpt);
-      }
+      const outBytes = transformFileBytes(it.bytes, it.info, useMode, m, coverOpt);
       const suffix = useMode === 'clean' ? 'clean' : 'edited';
       const dot = it.file.name.lastIndexOf('.');
       const base = dot > 0 ? it.file.name.slice(0, dot) : it.file.name;
@@ -1551,48 +1698,87 @@
       };
     }
 
+    // The writers drop an invalid date or position: say so instead.
+    function metaProblem(m) {
+      if (m.date && !normalizeDate(m.date)) return 'Date invalide : utilisez AAAA:MM:JJ HH:MM:SS.';
+      if (!m.gpsLat && !m.gpsLon) return '';
+      const num = (s) => (/^\s*[+-]?\d+([.,]\d+)?\s*$/.test(s || '') ? parseFloat(String(s).replace(',', '.')) : NaN);
+      return Math.abs(num(m.gpsLat)) <= 90 && Math.abs(num(m.gpsLon)) <= 180 ? ''
+        : 'Position GPS invalide : latitude (-90 à 90) et longitude (-180 à 180), en degrés décimaux.';
+    }
+
     async function exportSingleItem(it, useMode) {
       if (!it || it.info.kind === 'unsupported') return showToast('Format non pris en charge (utilisez JPG, PNG, WebP, MP4, MOV, MP3, WAV, M4A).');
-      const res = await buildOutputForItem(it, useMode);
-      downloadBlob(new Blob([res.bytes], { type: res.mime }), res.fileName);
+      const problem = useMode === 'edit' && metaProblem(it.editedMeta);
+      if (problem) return showToast(problem);
+      try {
+        const res = await buildOutputForItem(it, useMode);
+        if (await downloadBlob(new Blob([res.bytes], { type: res.mime }), res.fileName) === false) return;
+      } catch (err) {
+        console.error(err);
+        return showToast(`${it.file.name} : ${err.message || 'traitement impossible'}.`);
+      }
       incrementProcessed(1);
-      showToast(useMode === 'clean' ? 'Nouveau fichier 100 % vierge créé (EXIF, GPS & marqueurs IA supprimés) !' : 'Métadonnées modifiées et enregistrées !');
+      showToast(useMode === 'clean' ? 'Fichier nettoyé sans perte : EXIF, GPS, XMP et marqueurs C2PA supprimés.' : 'Métadonnées modifiées et enregistrées !');
     }
 
-    async function exportBatchSeparate(useMode, sharedMeta) {
+    let batchRunning = false;
+    async function exportBatch(useMode, sharedMeta, asZip) {
+      if (batchRunning) return;
       const valid = items.filter((x) => x.info.kind !== 'unsupported');
       if (!valid.length) return showToast('Aucun fichier pris en charge.');
+      const problem = sharedMeta && metaProblem(sharedMeta);
+      if (problem) return showToast(problem);
       if (valid.length === 1) {
         if (sharedMeta) valid[0].editedMeta = { ...sharedMeta };
         return exportSingleItem(valid[0], useMode);
       }
-      for (let i = 0; i < valid.length; i++) {
-        const res = await buildOutputForItem(valid[i], useMode, sharedMeta);
-        downloadBlob(new Blob([res.bytes], { type: res.mime }), res.fileName);
-        if (i < valid.length - 1) await new Promise((r) => setTimeout(r, 280));
+      if (asZip && !window.JSZip) return showToast('Module ZIP en cours de chargement…');
+      batchRunning = true;
+      try {
+        // The desktop app makes this box asynchronous.
+        if (sharedMeta && !(await window.confirm(`Les champs du formulaire (titre, date, piste… vides compris) remplaceront ceux des ${valid.length} fichiers. Continuer ?`))) return;
+        const failed = [];
+        const used = new Set();
+        const zip = asZip ? new window.JSZip() : null;
+        let done = 0;
+        for (const it of valid) {
+          let res;
+          try {
+            res = await buildOutputForItem(it, useMode, sharedMeta);
+          } catch (err) {
+            console.error(err);
+            failed.push(it.file.name);
+            continue;
+          }
+          if (zip) {
+            // Two folders often hold the same IMG_0001.jpg
+            let name = res.fileName;
+            for (let k = 2; used.has(name.toLowerCase()); k++) name = res.fileName.replace(/(\.[^.]*)$/, ` (${k})$1`);
+            used.add(name.toLowerCase());
+            zip.file(name, res.bytes);
+          } else if (await downloadBlob(new Blob([res.bytes], { type: res.mime }), res.fileName) === false) {
+            break; // cancelled: do not open the dialog again for each remaining file
+          }
+          done++;
+        }
+        if (zip && done) {
+          const zipBlob = await zip.generateAsync({ type: 'blob' });
+          const name = useMode === 'clean' ? `toolityy-sans-exif-${done}.zip` : `toolityy-metadonnees-${done}.zip`;
+          if (await downloadBlob(zipBlob, name) === false) return;
+        }
+        if (done) incrementProcessed(done);
+        const rest = failed.length ? ` Échec : ${failed.slice(0, 3).join(', ')}${failed.length > 3 ? '…' : ''}.` : '';
+        showToast(`${done} fichier(s) sur ${valid.length} ${useMode === 'clean' ? 'nettoyé(s)' : 'modifié(s)'} et enregistré(s).${rest}`);
+      } catch (err) {
+        console.error(err);
+        showToast('Traitement du lot impossible (fichiers trop volumineux ?).');
+      } finally {
+        batchRunning = false;
       }
-      incrementProcessed(valid.length);
-      showToast(useMode === 'clean' ? 'Tous les nouveaux fichiers nettoyés ont été téléchargés !' : 'Tous les fichiers modifiés ont été téléchargés !');
     }
-
-    async function exportBatchZip(useMode, sharedMeta) {
-      const valid = items.filter((x) => x.info.kind !== 'unsupported');
-      if (!valid.length) return showToast('Aucun fichier pris en charge.');
-      if (valid.length === 1) {
-        if (sharedMeta) valid[0].editedMeta = { ...sharedMeta };
-        return exportSingleItem(valid[0], useMode);
-      }
-      if (!window.JSZip) return showToast('Module ZIP en cours de chargement…');
-      const zip = new window.JSZip();
-      for (const it of valid) {
-        const res = await buildOutputForItem(it, useMode, sharedMeta);
-        zip.file(res.fileName, res.bytes);
-      }
-      const zipBlob = await zip.generateAsync({ type: 'blob' });
-      downloadBlob(zipBlob, useMode === 'clean' ? `toolityy-sans-exif-${valid.length}.zip` : `toolityy-metadonnees-${valid.length}.zip`);
-      incrementProcessed(valid.length);
-      showToast(useMode === 'clean' ? 'Archive ZIP nettoyée téléchargée !' : 'Archive ZIP modifiée téléchargée !');
-    }
+    const exportBatchSeparate = (useMode, sharedMeta) => exportBatch(useMode, sharedMeta, false);
+    const exportBatchZip = (useMode, sharedMeta) => exportBatch(useMode, sharedMeta, true);
 
     $('#exCleanEachBtn', root).addEventListener('click', () => exportBatchSeparate('clean', null));
     $('#exCleanZipBtn', root).addEventListener('click', () => exportBatchZip('clean', null));
@@ -1620,8 +1806,15 @@
     async function addFiles(files) {
       const arr = Array.from(files || []);
       if (!arr.length) return;
+      const unreadable = [];
       for (const file of arr) {
-        const buf = new Uint8Array(await file.arrayBuffer());
+        let buf;
+        try {
+          buf = new Uint8Array(await file.arrayBuffer());
+        } catch {
+          unreadable.push(file.name);
+          continue;
+        }
         const info = inspectFileBytes(buf, file.name, file.type);
         const id = 'ex_' + Math.random().toString(36).slice(2, 9);
         const previewUrl = info.group === 'photo' ? URL.createObjectURL(file) : null;
@@ -1637,9 +1830,10 @@
         });
         if (!activeId) activeId = id;
       }
+      $('#exifInput', root).value = ''; // so that the same file can be added again
       renderList();
       renderInspector();
-      showToast('Fichiers analysés localement !');
+      showToast(unreadable.length ? `Lecture impossible : ${unreadable.slice(0, 3).join(', ')}.` : 'Fichiers analysés localement !');
     }
 
     bindDropzone($('#exifDrop', root), $('#exifInput', root), addFiles);

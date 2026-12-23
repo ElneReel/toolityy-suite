@@ -9,6 +9,7 @@ import {
   applyDesaturate,
   applyEdgeDetect,
   applyEmboss,
+  applyFloodFill,
   applyGaussianBlur,
   applyHalftone,
   applyHighPass,
@@ -36,9 +37,11 @@ import {
   createLassoSelection,
   createRectSelection,
   featherSelection,
+  getAlphaBounds,
   getSelectionBounds,
   growSelection,
   invertSelection,
+  shiftSelection,
   type HueRangeKey,
   type SelectionMask
 } from './gimpEngine';
@@ -46,6 +49,7 @@ import {
   mountLightroomWorkspace,
   type LightroomWorkspaceController,
 } from './lightroomWorkspace';
+import { base64ToBytes, bytesToBase64 } from './lightroomEngine';
 import {
   type LayerStyleFx,
   parseImgProject,
@@ -55,6 +59,8 @@ import {
 
 export interface PhotoViewerController {
   openFile(payload: FileReadDto, refreshSibs?: boolean): Promise<void>;
+  /** True while closing would lose edits (a montage of several layers counts until its project is saved). */
+  hasUnsavedChanges(): boolean;
 }
 
 type ViewMode = 'library' | 'develop' | 'batch' | 'viewer' | 'studio';
@@ -113,15 +119,25 @@ interface Layer {
   blend: GlobalCompositeOperation;
 }
 
+/** Pixels kept by the history: a canvas that is never drawn on again, or its PNG once it gets old. */
+interface CanvasRef {
+  canvas: HTMLCanvasElement | null;
+  blob: Blob | null;
+  packFailed?: boolean;
+}
+
+interface GlobalAdj {
+  brightness: number; contrast: number; saturate: number; sepia: number; grayscale: number;
+  hue: number; invert: number; vignette: number; blurPx: number;
+}
+
 interface HistorySnap {
   docW: number;
   docH: number;
   activeLayerId: string;
-  layers: {
-    id: string; name: string; dataUrl: string; maskDataUrl?: string;
-    maskEnabled: boolean; editingMask: boolean; lockAlpha: boolean; locked: boolean;
-    styles: LayerStyleFx; x: number; y: number; visible: boolean; opacity: number; blend: GlobalCompositeOperation;
-  }[];
+  adj: GlobalAdj;
+  baseOriginal: HTMLCanvasElement | null;
+  layers: { layer: Layer; pixels: CanvasRef; mask?: CanvasRef }[];
 }
 
 const AUTOSAVE_PHOTO_KEY = 'autosave_photo_v1';
@@ -193,9 +209,34 @@ function makeLayerCanvas(w: number, h: number): HTMLCanvasElement {
   return c;
 }
 
+function cloneCanvas(src: HTMLCanvasElement): HTMLCanvasElement {
+  const c = makeLayerCanvas(src.width, src.height);
+  c.getContext('2d')!.drawImage(src, 0, 0);
+  return c;
+}
+
+/** Layer masks only use luminance: paint them in grey whatever the current colour. */
+function toMaskGray(hex: string): string {
+  const [r, g, b] = hexToRgba(hex);
+  const v = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
+  return rgbToHex(v, v, v);
+}
+
+function canvasToDataUrl(c: HTMLCanvasElement): Promise<string> {
+  return new Promise((res, rej) => {
+    c.toBlob((blob) => {
+      if (!blob) return rej(new Error('Calque trop grand pour être encodé.'));
+      const fr = new FileReader();
+      fr.onload = () => res(String(fr.result));
+      fr.onerror = () => rej(new Error('Lecture du calque impossible.'));
+      fr.readAsDataURL(blob);
+    }, 'image/png');
+  });
+}
+
 export function mountPhotoViewer(
   root: HTMLElement,
-  opts: { showToast: (m: string) => void; downloadBlob: (b: Blob, n: string) => Promise<void>; openInToolbox: (tab: string) => void }
+  opts: { showToast: (m: string) => void; downloadBlob: (b: Blob, n: string) => Promise<boolean | void>; openInToolbox: (tab: string) => void }
 ): PhotoViewerController {
   const { showToast, downloadBlob, openInToolbox } = opts;
 
@@ -234,6 +275,22 @@ export function mountPhotoViewer(
   // Zero "Appliquer" click needed — every drag updates the canvas IMMEDIATELY!
   let liveSession: { layerId: string; baseData: ImageData; baseCanvas: HTMLCanvasElement } | null = null;
   let liveRaf = 0;
+  let renderRaf = 0;
+  const compositeBuf = document.createElement('canvas');
+  const histogramBuf = document.createElement('canvas');
+  const selectionBounds = new WeakMap<SelectionMask, ReturnType<typeof getSelectionBounds>>();
+
+  // Unsaved work
+  let dirty = false;
+  let docRev = 0;
+  let openSeq = 0;
+  let loadFailed = false;
+  let navIndex = -1;
+  let exporting = false;
+
+  // Canvas untouched since the current tool stroke started, and the stroke itself
+  let paintBase: HTMLCanvasElement | null = null;
+  let strokeBuf: HTMLCanvasElement | null = null;
 
   // Studio tools state
   let activeTool: ToolId = 'brush';
@@ -272,6 +329,7 @@ export function mountPhotoViewer(
       <div class="lr-topbar">
         <div class="lr-topbar-left">
           <button class="t-btn t-btn-sm" id="lrTopOpenFileBtn">Ouvrir un fichier…</button>
+          <button class="t-btn t-btn-sm" id="lrTopRecoverBtn" style="display:none" title="Rouvrir le dernier montage enregistré automatiquement">Récupérer le montage</button>
         </div>
         <div class="lr-mode-tabs" role="tablist">
           <button type="button" class="lr-mode-tab active" data-vmode="library">Bibliothèque &amp; Explorateur</button>
@@ -388,10 +446,10 @@ export function mountPhotoViewer(
         </aside>
 
         <!-- CENTER CANVAS STAGE -->
-        <div class="pv-canvas-area ps-checker" id="pvCanvasArea">
+        <div class="pv-canvas-area ps-checker" id="pvCanvasArea" style="align-items:flex-start;justify-content:flex-start">
           <button class="pv-nav-arrow pv-nav-prev" id="pvArrowPrev" style="display:none">‹</button>
-          <canvas id="pvCanvas" style="display:none;box-shadow:0 16px 48px rgba(0,0,0,0.45);border-radius:3px"></canvas>
-          <div id="pvEmpty" class="t-card" style="text-align:center;max-width:480px">
+          <canvas id="pvCanvas" style="display:none;margin:auto;flex-shrink:0;box-shadow:0 16px 48px rgba(0,0,0,0.45);border-radius:3px"></canvas>
+          <div id="pvEmpty" class="t-card" style="text-align:center;max-width:480px;margin:auto">
             <div style="font-size:2.6rem;margin-bottom:8px">🖼️</div>
             <h3>Visionneuse & Studio Photo Pro</h3>
             <p class="t-muted" style="margin:6px 0 14px">
@@ -488,7 +546,7 @@ export function mountPhotoViewer(
             <canvas id="gimpHistCanvas" class="gimp-hist-canvas" width="290" height="70"></canvas>
 
             <details open class="t-card" style="padding:7px">
-              <summary style="cursor:pointer;font-weight:700;font-size:0.79rem">☀️ Développement RAW (En direct)</summary>
+              <summary style="cursor:pointer;font-weight:700;font-size:0.79rem">☀️ Lumière &amp; couleur (En direct)</summary>
               <div style="display:flex;flex-direction:column;gap:4px;margin-top:6px;font-size:0.74rem">
                 <label>Température <span class="t-mono" id="grTempVal">0</span><input type="range" id="grTemp" min="-60" max="60" value="0" style="width:100%" /></label>
                 <label>Vibrance <span class="t-mono" id="grVibVal">0</span><input type="range" id="grVib" min="-60" max="80" value="0" style="width:100%" /></label>
@@ -691,6 +749,7 @@ export function mountPhotoViewer(
               <label style="font-size:0.74rem">Largeur<input class="t-input" id="pvOutW" type="number" min="16" max="8000" /></label>
               <label style="font-size:0.74rem">Hauteur<input class="t-input" id="pvOutH" type="number" min="16" max="8000" /></label>
             </div>
+            <label style="font-size:0.74rem;display:flex;gap:5px;align-items:center"><input type="checkbox" id="pvOutLock" checked /> Garder les proportions</label>
             <div id="pvOutEstSize" class="t-muted" style="font-size:0.73rem"></div>
             <button class="t-btn t-btn-primary" id="pvSaveAsBtn">💾 Enregistrer sous…</button>
             <button class="t-btn" id="pvSaveProjBtn2">💼 Sauvegarder projet (.toolityy-img)</button>
@@ -713,13 +772,52 @@ export function mountPhotoViewer(
   (async () => {
     try {
       const saved = await rustApi.storeGet<string>(AUTOSAVE_PHOTO_KEY, '');
-      if (saved && saved.includes('"toolityy-img"')) $('#pvRecoverAutoBtn').style.display = 'inline-flex';
+      if (saved && saved.includes('"toolityy-img"')) showRecoverButtons(true);
     } catch { /* ignore */ }
   })();
+
+  function showRecoverButtons(on: boolean) {
+    $('#pvRecoverAutoBtn').style.display = on ? 'inline-flex' : 'none';
+    $('#lrTopRecoverBtn').style.display = on ? 'inline-flex' : 'none';
+  }
+
+  /** Asks before dropping unsaved edits. */
+  async function confirmDiscard(): Promise<boolean> {
+    if (liveRaf) commitLiveSession();
+    if (!dirty) return true;
+    const seq = openSeq, rev = docRev;
+    // In the desktop app this dialog is asynchronous.
+    const ok = await confirm(`Les modifications de « ${currentName} » ne sont pas enregistrées. Les abandonner ?`);
+    // The answer is only valid for the document it was asked about.
+    return ok && seq === openSeq && rev === docRev;
+  }
+
+  /** Common reset when another document takes the place of the current one. */
+  function resetDocState() {
+    undoStack = []; redoStack = [];
+    updateHistoryUi();
+    selectionMask = null; cropRect = null; lassoPoints = []; polyPoints = [];
+    previewSelRect = null; previewShape = null; previewGrad = null; cloneSrc = null;
+    isDown = false; paintBase = null; strokeBuf = null; gestureOpen = false; dirty = false;
+    updateSelectionUi();
+  }
+
+  function syncOutputSize() {
+    $<HTMLInputElement>('#pvOutW').value = String(docW);
+    $<HTMLInputElement>('#pvOutH').value = String(docH);
+    updateExportEstimate();
+  }
+
+  function setDefaultOutputFormat() {
+    const mime = /\.(jpe?g)$/i.test(currentName) ? 'image/jpeg' : /\.webp$/i.test(currentName) ? 'image/webp' : 'image/png';
+    $<HTMLSelectElement>('#pvOutFmt').value = mime;
+    $<HTMLSelectElement>('#pvViewerOutFmt').value = mime;
+  }
 
   let lrCtrl: LightroomWorkspaceController | null = null;
 
   function setViewMode(mode: ViewMode) {
+    if (mode !== 'studio') commitLiveSession();
     viewMode = mode;
     shell.classList.toggle('is-library', mode === 'library');
     shell.classList.toggle('is-develop', mode === 'develop');
@@ -735,7 +833,7 @@ export function mountPhotoViewer(
       return;
     }
     if (mode === 'viewer') {
-      selectionMask = null; cropRect = null; $('#pvCropBar').style.display = 'none';
+      selectionMask = null; cropRect = null; $('#pvCropBar').style.display = 'none'; updateSelectionUi();
     } else {
       updateHistogramUI(); drawCurvePreview();
     }
@@ -748,14 +846,18 @@ export function mountPhotoViewer(
     onTitleChange: (title) => {
       $('#lrHeaderStatusTitle').textContent = title;
     },
-    onSendToStudio: (bakedCanvas, name, origPath) => {
+    onSendToStudio: async (bakedCanvas, name, origPath) => {
+      if (!(await confirmDiscard())) return;
+      openSeq++;
       commitLiveSession();
+      resetDocState();
       currentPath = origPath;
       currentName = name;
+      siblings = [];
+      sibIndex = -1;
+      renderStrip();
       docW = bakedCanvas.width;
       docH = bakedCanvas.height;
-      selectionMask = null;
-      updateSelectionUi();
       const bg = makeLayerCanvas(docW, docH);
       bg.getContext('2d')!.drawImage(bakedCanvas, 0, 0);
       baseOriginalCanvas = makeLayerCanvas(docW, docH);
@@ -779,16 +881,12 @@ export function mountPhotoViewer(
         },
       ];
       activeLayerId = 'l_bg';
-      undoStack = [];
-      redoStack = [];
-      $<HTMLButtonElement>('#pvUndoBtn').disabled = true;
-      $<HTMLButtonElement>('#pvRedoBtn').disabled = true;
       $('#pvEmpty').style.display = 'none';
       canvas.style.display = 'block';
       $('#pvTitleLabel').textContent = name;
       $('#lrHeaderStatusTitle').textContent = name;
-      $<HTMLInputElement>('#pvOutW').value = String(docW);
-      $<HTMLInputElement>('#pvOutH').value = String(docH);
+      setDefaultOutputFormat();
+      syncOutputSize();
       fitMode = true;
       resetGlobalAdj();
       renderLayersPanel();
@@ -797,11 +895,11 @@ export function mountPhotoViewer(
     onSendToViewer: async (path, name, dataUrl) => {
       if ((path.startsWith('demo://') || path.startsWith('mem://')) && dataUrl) {
         const b64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
-        await openFile({ path, name, size: Math.round((b64.length * 3) / 4), base64: b64 }, false);
-        setViewMode('viewer');
+        try {
+          if (await openDocument({ path, name, size: Math.round((b64.length * 3) / 4), base64: b64 }, false)) setViewMode('viewer');
+        } catch (e: any) { showToast('Erreur photo : ' + (e?.message || e)); }
       } else {
-        await loadPath(path, true);
-        setViewMode('viewer');
+        await hostLoadIntoViewer(path, name);
       }
     },
   });
@@ -827,13 +925,12 @@ export function mountPhotoViewer(
 
   async function hostLoadIntoViewer(path: string, name: string) {
     if (path.startsWith('demo://') || path.startsWith('mem://')) {
-      setViewMode('viewer');
       const btn = root.querySelector<HTMLButtonElement>('#lrDevToViewerBtn');
       if (btn) btn.click();
       return;
     }
-    await loadPath(path, true);
-    setViewMode('viewer');
+    // A layered project opens in the studio by itself.
+    if ((await loadPath(path, true)) && !/\.toolityy-img$/i.test(name)) setViewMode('viewer');
   }
 
   async function hostSendFocusedToStudioOrLoad(_path: string, _name: string) {
@@ -848,26 +945,114 @@ export function mountPhotoViewer(
     return layers.find((l) => l.id === activeLayerId) || layers[layers.length - 1] || null;
   }
 
+  const canvasRefs = new WeakMap<HTMLCanvasElement, CanvasRef>();
+  function refOf(c: HTMLCanvasElement): CanvasRef {
+    let ref = canvasRefs.get(c);
+    if (!ref) { ref = { canvas: c, blob: null }; canvasRefs.set(c, ref); }
+    return ref;
+  }
+
+  function currentAdj(): GlobalAdj {
+    return { brightness, contrast, saturate, sepia, grayscale, hue, invert, vignette, blurPx };
+  }
+
+  function setAdj(a: GlobalAdj) {
+    brightness = a.brightness; contrast = a.contrast; saturate = a.saturate; sepia = a.sepia; grayscale = a.grayscale;
+    hue = a.hue; invert = a.invert; vignette = a.vignette; blurPx = a.blurPx;
+  }
+
   function snapshotLayers(): HistorySnap {
     return {
-      docW, docH, activeLayerId,
+      docW, docH, activeLayerId, adj: currentAdj(), baseOriginal: baseOriginalCanvas,
       layers: layers.map((l) => ({
-        id: l.id, name: l.name, dataUrl: l.canvas.toDataURL('image/png'),
-        maskDataUrl: l.maskCanvas ? l.maskCanvas.toDataURL('image/png') : undefined,
-        maskEnabled: l.maskEnabled, editingMask: l.editingMask, lockAlpha: l.lockAlpha, locked: l.locked,
-        styles: { ...l.styles }, x: l.x, y: l.y, visible: l.visible, opacity: l.opacity, blend: l.blend
-      }))
+        layer: { ...l, styles: { ...l.styles } },
+        pixels: refOf(l.canvas),
+        mask: l.maskCanvas ? refOf(l.maskCanvas) : undefined
+      })).map((s) => {
+        // Only the refs hold the pixels, so that old ones can be compressed.
+        s.layer.canvas = compositeBuf; s.layer.maskCanvas = undefined;
+        return s;
+      })
     };
   }
 
-  function pushUndo() {
+  function updateHistoryUi() {
+    $<HTMLButtonElement>('#pvUndoBtn').disabled = undoStack.length === 0;
+    $<HTMLButtonElement>('#pvRedoBtn').disabled = redoStack.length === 0;
+  }
+
+  /**
+   * Records the current state. The history keeps the canvases themselves, so they must not be drawn
+   * on afterwards: `willPaint` gives the active layer a fresh copy to draw on.
+   */
+  function pushUndo(willPaint = true) {
+    // A live adjustment keeps rewriting its canvas: close it before the history takes that canvas.
+    commitLiveSession();
     if (!layers.length) return;
     undoStack.push(snapshotLayers());
     if (undoStack.length > 25) undoStack.shift();
     redoStack = [];
-    $<HTMLButtonElement>('#pvUndoBtn').disabled = false;
-    $<HTMLButtonElement>('#pvRedoBtn').disabled = true;
+    gestureOpen = false;
+    const l = willPaint ? getActiveLayer() : null;
+    if (l) {
+      l.canvas = cloneCanvas(l.canvas);
+      if (l.maskCanvas) l.maskCanvas = cloneCanvas(l.maskCanvas);
+    }
+    updateHistoryUi();
+    dirty = true; docRev++;
     scheduleAutosave();
+    void packHistory();
+  }
+
+  let gestureOpen = false;
+  /** One undo step for a whole slider drag. */
+  function beginGesture() {
+    if (gestureOpen) return;
+    pushUndo(false);
+    gestureOpen = true;
+  }
+  function endGesture() {
+    gestureOpen = false;
+    if (dirty) scheduleAutosave();
+  }
+
+  let packing = false;
+  /** Compresses the pixels of the older steps in the background to limit memory use. */
+  async function packHistory() {
+    if (packing) return;
+    packing = true;
+    const refsOf = (snaps: HistorySnap[]) => snaps.flatMap((s) => s.layers.flatMap((l) => (l.mask ? [l.pixels, l.mask] : [l.pixels])));
+    const isPinned = (c: HTMLCanvasElement) =>
+      layers.some((l) => l.canvas === c || l.maskCanvas === c) ||
+      refsOf([...undoStack.slice(-2), ...redoStack.slice(-2)]).some((r) => r.canvas === c);
+    try {
+      for (;;) {
+        const ref = refsOf([...undoStack.slice(0, -2), ...redoStack.slice(0, -2)]).find((r) => r.canvas && !r.packFailed && !isPinned(r.canvas));
+        if (!ref) break;
+        if (!ref.blob) {
+          const c = ref.canvas!;
+          ref.blob = await new Promise<Blob | null>((res) => c.toBlob(res, 'image/png'));
+          if (!ref.blob) { ref.packFailed = true; continue; }
+          if (isPinned(c)) continue;
+        }
+        ref.canvas = null;
+      }
+    } finally {
+      packing = false;
+    }
+  }
+
+  async function unpackRef(ref: CanvasRef): Promise<HTMLCanvasElement> {
+    if (ref.canvas) return ref.canvas;
+    const url = URL.createObjectURL(ref.blob!);
+    try {
+      const c = await loadImgFromUrl(url, 1, 1);
+      ref.canvas = c;
+      canvasRefs.set(c, ref);
+      return c;
+    } finally {
+      URL.revokeObjectURL(url);
+    }
   }
 
   // LIVE ADJUSTMENT ENGINE — zero "Appliquer" button needed!
@@ -898,16 +1083,28 @@ export function mountPhotoViewer(
   }
 
   function commitLiveSession() {
+    // A slider moved just before another action: apply its last value first.
+    if (liveRaf) { cancelAnimationFrame(liveRaf); liveRaf = 0; runLiveStudioPipeline(); }
     if (!liveSession) return;
     liveSession = null;
     resetStudioLiveControlsUi();
   }
 
+  function liveControlsAreNeutral(): boolean {
+    const neutral: [string, number][] = [
+      ['#glBlk', 0], ['#glGam', 1], ['#glWht', 255], ['#gcLow', 64], ['#gcMid', 128], ['#gcHigh', 192], ['#gtScl', 100],
+      ...['#grTemp', '#grVib', '#grClar', '#grShd', '#grHgl', '#ghH', '#ghS', '#ghL', '#gbCR', '#gbMG', '#gbYB', '#gtRot', '#gtSkew'].map((id): [string, number] => [id, 0])
+    ];
+    return neutral.every(([id, v]) => Number($<HTMLInputElement>(id).value) === v);
+  }
+
   function runLiveStudioPipeline() {
     const layer = getActiveLayer();
     if (!layer) return;
+    if (!liveSession && liveControlsAreNeutral()) return;
     ensureLiveSession(layer);
     if (!liveSession) return;
+    const selection = layerSelection(layer);
 
     const w = layer.canvas.width, h = layer.canvas.height;
     let buf: Uint8ClampedArray = new Uint8ClampedArray(liveSession.baseData.data);
@@ -917,36 +1114,36 @@ export function mountPhotoViewer(
     const gam = Number($<HTMLInputElement>('#glGam').value);
     const wht = Number($<HTMLInputElement>('#glWht').value);
     if (blk !== 0 || Math.abs(gam - 1) > 0.01 || wht !== 255) {
-      buf = new Uint8ClampedArray(applyLevels(buf, blk, gam, wht, 0, 255, selectionMask));
+      buf = new Uint8ClampedArray(applyLevels(buf, blk, gam, wht, 0, 255, selection));
     }
 
     // 2. Curves
     if (curveLowY !== 64 || curveMidY !== 128 || curveHighY !== 192) {
       const ch = $<HTMLSelectElement>('#gcChan').value as 'rgb' | 'r' | 'g' | 'b';
-      buf = new Uint8ClampedArray(applyCurves(buf, [{ x: 0, y: 0 }, { x: 64, y: curveLowY }, { x: 128, y: curveMidY }, { x: 192, y: curveHighY }, { x: 255, y: 255 }], ch, selectionMask));
+      buf = new Uint8ClampedArray(applyCurves(buf, [{ x: 0, y: 0 }, { x: 64, y: curveLowY }, { x: 128, y: curveMidY }, { x: 192, y: curveHighY }, { x: 255, y: 255 }], ch, selection));
     }
 
     // 3. RAW Temp / Vibrance / Clarity / Shadows / Highlights
     const temp = Number($<HTMLInputElement>('#grTemp').value), vib = Number($<HTMLInputElement>('#grVib').value), clar = Number($<HTMLInputElement>('#grClar').value);
     const shd = Number($<HTMLInputElement>('#grShd').value), hgl = Number($<HTMLInputElement>('#grHgl').value);
     if (temp !== 0 || vib !== 0 || clar !== 0) {
-      buf = new Uint8ClampedArray(applyTemperatureAndClarity(buf, w, h, temp, vib, clar, selectionMask));
+      buf = new Uint8ClampedArray(applyTemperatureAndClarity(buf, w, h, temp, vib, clar, selection));
     }
     if (shd !== 0 || hgl !== 0) {
-      buf = new Uint8ClampedArray(applyShadowsHighlights(buf, shd, hgl, selectionMask));
+      buf = new Uint8ClampedArray(applyShadowsHighlights(buf, shd, hgl, selection));
     }
 
     // 4. HSL by Hue Range
     const rg = $<HTMLSelectElement>('#ghRange').value as HueRangeKey;
     const hh = Number($<HTMLInputElement>('#ghH').value), ss = Number($<HTMLInputElement>('#ghS').value), ll = Number($<HTMLInputElement>('#ghL').value);
     if (hh !== 0 || ss !== 0 || ll !== 0) {
-      buf = new Uint8ClampedArray(applyHslByHueRange(buf, hh, ss, ll, rg, selectionMask));
+      buf = new Uint8ClampedArray(applyHslByHueRange(buf, hh, ss, ll, rg, selection));
     }
 
     // 5. Color Balance
     const cr = Number($<HTMLInputElement>('#gbCR').value), mg = Number($<HTMLInputElement>('#gbMG').value), yb = Number($<HTMLInputElement>('#gbYB').value), brg = $<HTMLSelectElement>('#gbRange').value;
     if (cr !== 0 || mg !== 0 || yb !== 0) {
-      buf = new Uint8ClampedArray(applyColorBalance(buf, brg === 'shd' ? [cr, mg, yb] : [0, 0, 0], brg === 'mid' ? [cr, mg, yb] : [0, 0, 0], brg === 'hgl' ? [cr, mg, yb] : [0, 0, 0], selectionMask));
+      buf = new Uint8ClampedArray(applyColorBalance(buf, brg === 'shd' ? [cr, mg, yb] : [0, 0, 0], brg === 'mid' ? [cr, mg, yb] : [0, 0, 0], brg === 'hgl' ? [cr, mg, yb] : [0, 0, 0], selection));
     }
 
     const lctx = layer.canvas.getContext('2d')!;
@@ -971,90 +1168,151 @@ export function mountPhotoViewer(
 
   function scheduleLiveUpdate() {
     cancelAnimationFrame(liveRaf);
-    liveRaf = requestAnimationFrame(runLiveStudioPipeline);
+    liveRaf = requestAnimationFrame(() => { liveRaf = 0; runLiveStudioPipeline(); });
   }
 
   let autosaveTimer: any = null;
+  let autosaveErrorShown = false;
   function scheduleAutosave() {
     clearTimeout(autosaveTimer);
     autosaveTimer = setTimeout(async () => {
-      if (!docW || !layers.length) return;
-      try { await rustApi.storeSet(AUTOSAVE_PHOTO_KEY, serializeImgProject(exportProjectObject())); } catch { /* ignore */ }
+      if (!docW || !layers.length || !dirty) return;
+      try {
+        await rustApi.storeSet(AUTOSAVE_PHOTO_KEY, serializeImgProject(await exportProjectObject()));
+      } catch (e: any) {
+        if (!isTauriRuntime() || autosaveErrorShown) return;
+        autosaveErrorShown = true;
+        showToast('Sauvegarde automatique du montage impossible : enregistrez le projet. ' + (e?.message || e));
+      }
     }, 3500);
   }
 
-  function exportProjectObject(): ToolityyImgProject {
-    return {
+  async function exportProjectObject(): Promise<ToolityyImgProject> {
+    const proj: ToolityyImgProject = {
       format: 'toolityy-img', version: 1, id: 'img_' + Date.now(), name: currentName, width: docW, height: docH,
       savedAt: new Date().toISOString(), activeLayerId,
-      globalAdjustments: { brightness, contrast, saturate, sepia, grayscale, hue, invert, vignette, blurPx },
+      globalAdjustments: currentAdj(),
       layers: layers.map((l) => ({
         id: l.id, name: l.name, x: l.x, y: l.y, visible: l.visible, opacity: l.opacity, blend: l.blend,
         locked: l.locked, lockAlpha: l.lockAlpha,
-        dataUrl: l.canvas.toDataURL('image/png'),
-        maskDataUrl: l.maskCanvas ? l.maskCanvas.toDataURL('image/png') : undefined,
-        maskEnabled: l.maskEnabled, styles: { ...l.styles }
+        dataUrl: '', maskEnabled: l.maskEnabled, styles: { ...l.styles }
       }))
     };
+    // All encodings start now, on the same state; the window stays responsive meanwhile.
+    await Promise.all(layers.flatMap((l, i) => [
+      canvasToDataUrl(l.canvas).then((u) => { proj.layers[i].dataUrl = u; }),
+      ...(l.maskCanvas ? [canvasToDataUrl(l.maskCanvas).then((u) => { proj.layers[i].maskDataUrl = u; })] : [])
+    ]));
+    return proj;
   }
 
+  /** The canvas takes the size of the picture; `w` x `h` is only used for an empty layer. */
   async function loadImgFromUrl(url: string, w: number, h: number): Promise<HTMLCanvasElement> {
-    const c = makeLayerCanvas(w, h); if (!url) return c;
-    const im = new Image(); await new Promise<void>((res) => { im.onload = () => res(); im.onerror = () => res(); im.src = url; });
+    if (!url) return makeLayerCanvas(w, h);
+    const im = new Image();
+    await new Promise<void>((res, rej) => { im.onload = () => res(); im.onerror = () => rej(new Error('Un calque du projet est illisible.')); im.src = url; });
+    const c = makeLayerCanvas(im.naturalWidth, im.naturalHeight);
     c.getContext('2d')!.drawImage(im, 0, 0); return c;
   }
 
-  async function loadProjectJson(rawJson: string) {
-    commitLiveSession();
+  /** Replaces the document only once the whole project has been read. */
+  async function loadProjectJson(rawJson: string, path: string | null) {
+    const seq = ++openSeq;
     const proj = parseImgProject(rawJson);
-    docW = proj.width; docH = proj.height; currentName = proj.name; activeLayerId = proj.activeLayerId;
+    if (!proj.layers.length) throw new Error('Ce projet ne contient aucun calque.');
     const loaded: Layer[] = [];
+    const ids = new Set<string>();
     for (const l of proj.layers) {
-      const c = await loadImgFromUrl(l.dataUrl, docW, docH);
-      const maskCanvas = l.maskDataUrl ? await loadImgFromUrl(l.maskDataUrl, docW, docH) : undefined;
+      const c = await loadImgFromUrl(l.dataUrl, proj.width, proj.height);
+      const maskCanvas = l.maskDataUrl ? await loadImgFromUrl(l.maskDataUrl, proj.width, proj.height) : undefined;
+      // Older projects can hold two layers with the same id.
+      let id = l.id;
+      while (ids.has(id)) id += '_b';
+      ids.add(id);
       loaded.push({
-        id: l.id, name: l.name, canvas: c, maskCanvas, maskEnabled: l.maskEnabled !== false, editingMask: false,
+        id, name: l.name, canvas: c, maskCanvas, maskEnabled: l.maskEnabled !== false, editingMask: false,
         lockAlpha: Boolean(l.lockAlpha), locked: Boolean(l.locked), styles: l.styles ? { ...defaultLayerStyle(), ...l.styles } : defaultLayerStyle(),
         x: l.x, y: l.y, visible: l.visible, opacity: l.opacity, blend: l.blend
       });
     }
-    layers = loaded; layerSeq = layers.length + 1;
-    const g = proj.globalAdjustments;
-    brightness = g.brightness; contrast = g.contrast; saturate = g.saturate; sepia = g.sepia; grayscale = g.grayscale; hue = g.hue; invert = g.invert; vignette = g.vignette; blurPx = g.blurPx;
+    if (seq !== openSeq) return false;
+    commitLiveSession();
+    resetDocState();
+    docW = proj.width; docH = proj.height; currentName = proj.name; activeLayerId = proj.activeLayerId;
+    // Forget the previous photo: "Corbeille" and the arrows would act on it.
+    currentPath = path; siblings = []; sibIndex = -1; renderStrip();
+    layers = loaded;
+    // Next id after the highest one in use, so that a new layer never shares an id.
+    layerSeq = Math.max(layers.length, ...layers.map((l) => Number(/(\d{1,9})$/.exec(l.id)?.[1] || 0)));
+    setAdj(proj.globalAdjustments);
     baseOriginalCanvas = makeLayerCanvas(docW, docH); if (layers[0]) baseOriginalCanvas.getContext('2d')!.drawImage(layers[0].canvas, 0, 0);
     $('#pvEmpty').style.display = 'none'; canvas.style.display = 'block';
-    $('#pvTitleLabel').textContent = currentName; $<HTMLInputElement>('#pvOutW').value = String(docW); $<HTMLInputElement>('#pvOutH').value = String(docH);
+    $('#pvTitleLabel').textContent = currentName; $('#pvMetaBox').innerHTML = `<strong>${esc(currentName)}</strong><br>${docW} × ${docH} px`;
+    syncOutputSize();
     syncSliders(); renderLayersPanel(); setViewMode('studio');
+    return true;
   }
 
   async function restoreSnap(snap: HistorySnap) {
-    liveSession = null; resetStudioLiveControlsUi();
-    docW = snap.docW; docH = snap.docH; activeLayerId = snap.activeLayerId;
     const restored: Layer[] = [];
-    for (const item of snap.layers) {
-      const c = await loadImgFromUrl(item.dataUrl, docW, docH);
-      const maskCanvas = item.maskDataUrl ? await loadImgFromUrl(item.maskDataUrl, docW, docH) : undefined;
+    for (const s of snap.layers) {
       restored.push({
-        id: item.id, name: item.name, canvas: c, maskCanvas, maskEnabled: item.maskEnabled, editingMask: item.editingMask,
-        lockAlpha: item.lockAlpha, locked: item.locked, styles: { ...item.styles }, x: item.x, y: item.y, visible: item.visible, opacity: item.opacity, blend: item.blend
+        ...s.layer, styles: { ...s.layer.styles },
+        canvas: await unpackRef(s.pixels), maskCanvas: s.mask ? await unpackRef(s.mask) : undefined
       });
     }
-    layers = restored; $<HTMLInputElement>('#pvOutW').value = String(docW); $<HTMLInputElement>('#pvOutH').value = String(docH);
+    cancelAnimationFrame(liveRaf); liveRaf = 0;
+    liveSession = null; resetStudioLiveControlsUi();
+    if (snap.docW !== docW || snap.docH !== docH) { selectionMask = null; cropRect = null; cloneSrc = null; updateSelectionUi(); }
+    docW = snap.docW; docH = snap.docH; activeLayerId = snap.activeLayerId;
+    setAdj(snap.adj); baseOriginalCanvas = snap.baseOriginal;
+    gestureOpen = false; dirty = true; docRev++;
+    layers = restored; syncOutputSize(); syncSliders();
     renderLayersPanel(); renderComposite(); updateHistogramUI();
+    scheduleAutosave();
   }
 
-  async function doUndo() {
-    if (!undoStack.length) return;
-    const prev = undoStack.pop()!; redoStack.push(snapshotLayers());
-    await restoreSnap(prev);
-    $<HTMLButtonElement>('#pvUndoBtn').disabled = undoStack.length === 0; $<HTMLButtonElement>('#pvRedoBtn').disabled = false;
+  // One step at a time: a fast double Ctrl+Z must not read a half restored document.
+  let historyQueue: Promise<void> = Promise.resolve();
+  function moveInHistory(back: boolean): Promise<void> {
+    historyQueue = historyQueue.then(async () => {
+      const from = back ? undoStack : redoStack;
+      const snap = from[from.length - 1];
+      if (!snap || isDown) return;
+      const current = snapshotLayers();
+      try {
+        await restoreSnap(snap);
+      } catch (e: any) {
+        showToast('Impossible de restaurer cette étape : ' + (e?.message || e));
+        return;
+      }
+      from.pop();
+      (back ? redoStack : undoStack).push(current);
+      updateHistoryUi();
+      void packHistory();
+    });
+    return historyQueue;
+  }
+  const doUndo = () => moveInHistory(true);
+  const doRedo = () => moveInHistory(false);
+
+  /** The selection is stored in document coordinates; this is the same one in the layer's own pixels. */
+  function layerSelection(layer: Layer): SelectionMask | null {
+    return selectionMask ? shiftSelection(selectionMask, layer.x, layer.y, layer.canvas.width, layer.canvas.height) : null;
   }
 
-  async function doRedo() {
-    if (!redoStack.length) return;
-    const nxt = redoStack.pop()!; undoStack.push(snapshotLayers());
-    await restoreSnap(nxt);
-    $<HTMLButtonElement>('#pvUndoBtn').disabled = false; $<HTMLButtonElement>('#pvRedoBtn').disabled = redoStack.length === 0;
+  /** An empty selection would silently block every tool: drop it and say so. */
+  function setSelection(mask: SelectionMask | null, okMsg = '') {
+    const empty = mask !== null && !boundsOf(mask);
+    selectionMask = empty ? null : mask;
+    updateSelectionUi();
+    if (empty) showToast('Rien à sélectionner ici.');
+    else if (okMsg) showToast(okMsg);
+  }
+
+  function boundsOf(mask: SelectionMask) {
+    if (!selectionBounds.has(mask)) selectionBounds.set(mask, getSelectionBounds(mask));
+    return selectionBounds.get(mask)!;
   }
 
   function updateSelectionUi() { $('#psSelActions').style.display = selectionMask ? 'inline-flex' : 'none'; }
@@ -1062,8 +1320,13 @@ export function mountPhotoViewer(
   function updateHistogramUI() {
     if (viewMode !== 'studio' || !docW || !docH) return;
     const hc = $<HTMLCanvasElement>('#gimpHistCanvas'); if (!hc) return;
-    const buf = makeLayerCanvas(docW, docH); renderComposite(buf, false);
-    const hist = computeHistogram(buf.getContext('2d')!.getImageData(0, 0, docW, docH).data);
+    renderComposite(histogramBuf, false);
+    // A few hundred thousand pixels are enough for a 256-bar chart.
+    const k = Math.min(1, 640 / Math.max(docW, docH)), sw = Math.max(1, Math.round(docW * k)), sh = Math.max(1, Math.round(docH * k));
+    const sample = makeLayerCanvas(sw, sh), sctx = sample.getContext('2d', { willReadFrequently: true })!;
+    sctx.imageSmoothingEnabled = false;
+    sctx.drawImage(histogramBuf, 0, 0, sw, sh);
+    const hist = computeHistogram(sctx.getImageData(0, 0, sw, sh).data);
     const hctx = hc.getContext('2d')!, W = hc.width, H = hc.height;
     hctx.fillStyle = '#0f172a'; hctx.fillRect(0, 0, W, H);
     const drawChan = (arr: Uint32Array, color: string) => {
@@ -1095,28 +1358,49 @@ export function mountPhotoViewer(
     pts.slice(1, 4).forEach((p) => { cctx.beginPath(); cctx.arc((p.x / 255) * W, H - (p.y / 255) * H, 4.5, 0, Math.PI * 2); cctx.fill(); });
   }
 
+  /** Layer pixels with the mask applied, in the layer's own coordinates. */
+  function bakeMask(l: Layer): HTMLCanvasElement {
+    if (!l.maskCanvas || !l.maskEnabled) return l.canvas;
+    const masked = cloneCanvas(l.canvas), mctx = masked.getContext('2d')!;
+    const mData = l.maskCanvas.getContext('2d')!.getImageData(0, 0, masked.width, masked.height);
+    const img = mctx.getImageData(0, 0, masked.width, masked.height), id = img.data, md = mData.data;
+    for (let i = 0; i < id.length; i += 4) id[i + 3] = Math.round((id[i + 3] * md[i]) / 255);
+    mctx.putImageData(img, 0, 0);
+    return masked;
+  }
+
   function renderMaskedLayer(l: Layer): HTMLCanvasElement {
     const hasFx = l.styles.shadowEnabled || l.styles.strokeEnabled || l.styles.glowEnabled;
     if (!l.maskCanvas && !hasFx) return l.canvas;
     const tmp = makeLayerCanvas(docW, docH), tctx = tmp.getContext('2d')!;
-    let src: HTMLCanvasElement = l.canvas;
-    if (l.maskCanvas && l.maskEnabled) {
-      const masked = makeLayerCanvas(l.canvas.width, l.canvas.height), mctx = masked.getContext('2d')!;
-      mctx.drawImage(l.canvas, 0, 0);
-      const mData = l.maskCanvas.getContext('2d')!.getImageData(0, 0, masked.width, masked.height);
-      const img = mctx.getImageData(0, 0, masked.width, masked.height), id = img.data, md = mData.data;
-      for (let i = 0; i < id.length; i += 4) id[i + 3] = Math.round((id[i + 3] * md[i]) / 255);
-      mctx.putImageData(img, 0, 0); src = masked;
-    }
-    if (l.styles.glowEnabled) { tctx.save(); tctx.shadowColor = l.styles.glowColor; tctx.shadowBlur = l.styles.glowBlur; tctx.drawImage(src, l.x, l.y); tctx.restore(); }
-    if (l.styles.shadowEnabled) { tctx.save(); tctx.shadowColor = l.styles.shadowColor; tctx.shadowBlur = l.styles.shadowBlur; tctx.shadowOffsetX = 4; tctx.shadowOffsetY = 6; tctx.drawImage(src, l.x, l.y); tctx.restore(); }
+    const src = bakeMask(l);
+    // Draw the picture outside the canvas and bring back only its shadow: drawing it for real
+    // would thicken transparent pixels, and show copies of the picture instead of a coloured outline.
+    const off = docW + Math.max(0, l.x) + src.width;
+    const castShadow = (color: string, blur: number, dx: number, dy: number) => {
+      tctx.save(); tctx.shadowColor = color; tctx.shadowBlur = blur; tctx.shadowOffsetX = off + dx; tctx.shadowOffsetY = dy;
+      tctx.drawImage(src, l.x - off, l.y); tctx.restore();
+    };
+    if (l.styles.glowEnabled) castShadow(l.styles.glowColor, l.styles.glowBlur, 0, 0);
+    if (l.styles.shadowEnabled) castShadow(l.styles.shadowColor, l.styles.shadowBlur, 4, 6);
     if (l.styles.strokeEnabled) {
-      tctx.save(); const sw = Math.max(2, l.styles.strokeWidth); tctx.shadowColor = l.styles.strokeColor; tctx.shadowBlur = 1;
-      for (let a = 0; a < Math.PI * 2; a += Math.PI / 4) tctx.drawImage(src, l.x + Math.cos(a) * sw, l.y + Math.sin(a) * sw);
-      tctx.restore();
+      const sw = Math.max(2, l.styles.strokeWidth);
+      for (let k = 0; k < 16; k++) castShadow(l.styles.strokeColor, 0, Math.cos((k * Math.PI) / 8) * sw, Math.sin((k * Math.PI) / 8) * sw);
     }
     tctx.drawImage(src, l.x, l.y);
     return tmp;
+  }
+
+  function drawLayer(c: CanvasRenderingContext2D, l: Layer, blend: GlobalCompositeOperation = l.blend) {
+    c.save(); c.globalAlpha = l.opacity / 100; c.globalCompositeOperation = blend;
+    const rendered = renderMaskedLayer(l);
+    if (rendered === l.canvas) c.drawImage(rendered, l.x, l.y); else c.drawImage(rendered, 0, 0);
+    c.restore();
+  }
+
+  /** Redraw at the next frame, however many mouse moves arrive before it. */
+  function requestRender() {
+    if (!renderRaf) renderRaf = requestAnimationFrame(() => { renderRaf = 0; renderComposite(); });
   }
 
   function renderComposite(targetCanvas: HTMLCanvasElement = canvas, includeOverlays = true) {
@@ -1128,16 +1412,12 @@ export function mountPhotoViewer(
     if (showOriginal && baseOriginalCanvas && includeOverlays) {
       tctx.drawImage(baseOriginalCanvas, 0, 0, docW, docH);
     } else {
-      const buf = makeLayerCanvas(docW, docH), bctx = buf.getContext('2d')!;
-      for (const l of layers) {
-        if (!l.visible) continue;
-        bctx.save(); bctx.globalAlpha = l.opacity / 100; bctx.globalCompositeOperation = l.blend;
-        const rendered = renderMaskedLayer(l);
-        if (rendered === l.canvas) bctx.drawImage(rendered, l.x, l.y); else bctx.drawImage(rendered, 0, 0);
-        bctx.restore();
-      }
+      const buf = compositeBuf; buf.width = docW; buf.height = docH;
+      const bctx = buf.getContext('2d')!;
+      for (const l of layers) if (l.visible) drawLayer(bctx, l);
       tctx.save();
-      tctx.filter = `brightness(${brightness}%) contrast(${contrast}%) saturate(${saturate}%) sepia(${sepia}%) grayscale(${grayscale}%) hue-rotate(${hue}deg) invert(${invert}%) blur(${blurPx}px)`;
+      const neutral = brightness === 100 && contrast === 100 && saturate === 100 && !sepia && !grayscale && !hue && !invert && !blurPx;
+      if (!neutral) tctx.filter = `brightness(${brightness}%) contrast(${contrast}%) saturate(${saturate}%) sepia(${sepia}%) grayscale(${grayscale}%) hue-rotate(${hue}deg) invert(${invert}%) blur(${blurPx}px)`;
       tctx.drawImage(buf, 0, 0); tctx.restore();
       if (vignette > 0) {
         const grd = tctx.createRadialGradient(docW / 2, docH / 2, Math.min(docW, docH) * 0.25, docW / 2, docH / 2, Math.max(docW, docH) * 0.72);
@@ -1174,7 +1454,7 @@ export function mountPhotoViewer(
         tctx.restore();
       }
       if (selectionMask) {
-        const b = getSelectionBounds(selectionMask);
+        const b = boundsOf(selectionMask);
         if (b) {
           tctx.save(); tctx.strokeStyle = '#ffffff'; tctx.lineWidth = Math.max(2, docW / 420); tctx.setLineDash([8, 6]); tctx.strokeRect(b.x, b.y, b.w, b.h);
           tctx.strokeStyle = '#0f172a'; tctx.lineDashOffset = 7; tctx.strokeRect(b.x, b.y, b.w, b.h); tctx.restore();
@@ -1219,8 +1499,8 @@ export function mountPhotoViewer(
     $<HTMLInputElement>('#psNavZoomRange').value = String(Math.max(15, Math.min(500, fitMode ? curPct : Math.round(zoom * 100))));
   }
 
-  function drawShapeOnCtx(c: CanvasRenderingContext2D, kind: ToolId, x1: number, y1: number, x2: number, y2: number) {
-    c.strokeStyle = brushColor; c.fillStyle = brushColor; c.globalAlpha = brushOpacity / 100;
+  function drawShapeOnCtx(c: CanvasRenderingContext2D, kind: ToolId, x1: number, y1: number, x2: number, y2: number, color = brushColor) {
+    c.strokeStyle = color; c.fillStyle = color; c.globalAlpha = brushOpacity / 100;
     c.lineWidth = Math.max(2, brushSize / 3); c.lineCap = 'round'; c.lineJoin = 'round';
     if (kind === 'rect') {
       const rx = Math.min(x1, x2), ry = Math.min(y1, y2), rw = Math.abs(x2 - x1), rh = Math.abs(y2 - y1);
@@ -1241,34 +1521,6 @@ export function mountPhotoViewer(
     return layer.editingMask && layer.maskCanvas ? layer.maskCanvas : layer.canvas;
   }
 
-  function commitLayerEditWithSelection(layer: Layer, beforeData: Uint8ClampedArray) {
-    if (!selectionMask) return;
-    const tc = getPaintTargetCanvas(layer), lctx = tc.getContext('2d')!;
-    const merged = applyMaskClippedEdit(beforeData, lctx.getImageData(0, 0, tc.width, tc.height).data, selectionMask);
-    lctx.putImageData(new ImageData(new Uint8ClampedArray(merged), tc.width, tc.height), 0, 0);
-  }
-
-  function floodFillLayer(layer: Layer, startX: number, startY: number, fillHex: string) {
-    const tc = getPaintTargetCanvas(layer), lctx = tc.getContext('2d')!;
-    const lx = Math.floor(startX - layer.x), ly = Math.floor(startY - layer.y), w = tc.width, h = tc.height;
-    if (lx < 0 || ly < 0 || lx >= w || ly >= h) return;
-    const imgData = lctx.getImageData(0, 0, w, h), before = new Uint8ClampedArray(imgData.data), d = imgData.data;
-    const idx0 = (ly * w + lx) * 4, tr = d[idx0], tg = d[idx0 + 1], tb = d[idx0 + 2], ta = d[idx0 + 3];
-    const [fr, fg, fb] = hexToRgba(fillHex), fa = Math.round((brushOpacity / 100) * 255);
-    if (tr === fr && tg === fg && tb === fb && ta === fa) return;
-    const tol = wandTolerance + 8, visited = new Uint8Array(w * h), stack = [lx + ly * w];
-    while (stack.length) {
-      const p = stack.pop()!; if (visited[p]) continue; visited[p] = 1;
-      const i = p * 4;
-      if (Math.abs(d[i] - tr) <= tol && Math.abs(d[i + 1] - tg) <= tol && Math.abs(d[i + 2] - tb) <= tol && Math.abs(d[i + 3] - ta) <= tol) {
-        d[i] = fr; d[i + 1] = fg; d[i + 2] = fb; d[i + 3] = fa;
-        const x = p % w, y = (p / w) | 0;
-        if (x > 0 && !visited[p - 1]) stack.push(p - 1); if (x < w - 1 && !visited[p + 1]) stack.push(p + 1);
-        if (y > 0 && !visited[p - w]) stack.push(p - w); if (y < h - 1 && !visited[p + w]) stack.push(p + w);
-      }
-    }
-    lctx.putImageData(new ImageData(new Uint8ClampedArray(applyMaskClippedEdit(before, d, selectionMask)), w, h), 0, 0);
-  }
 
   function renderLayersPanel() {
     const list = $('#psLayersList'), active = getActiveLayer();
@@ -1286,11 +1538,11 @@ export function mountPhotoViewer(
       const row = document.createElement('div');
       row.className = 'ps-layer-row' + (l.id === activeLayerId ? ' active' : '');
       row.innerHTML = `
-        <button class="t-btn" data-lvis="${l.id}" style="padding:2px 5px;font-size:0.74rem">${l.visible ? '👁' : '🚫'}</button>
+        <button class="t-btn" data-lvis="${esc(l.id)}" style="padding:2px 5px;font-size:0.74rem">${l.visible ? '👁' : '🚫'}</button>
         <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(l.name)}${l.maskCanvas ? ' 🎭' : ''}</span>
-        <button class="t-btn" data-lup="${l.id}" style="padding:1px 5px;font-size:0.7rem">▲</button>
-        <button class="t-btn" data-ldn="${l.id}" style="padding:1px 5px;font-size:0.7rem">▼</button>
-        ${layers.length > 1 ? `<button class="t-btn" data-ldel="${l.id}" style="padding:1px 5px;font-size:0.7rem;color:#ef4444">✕</button>` : ''}
+        <button class="t-btn" data-lup="${esc(l.id)}" style="padding:1px 5px;font-size:0.7rem">▲</button>
+        <button class="t-btn" data-ldn="${esc(l.id)}" style="padding:1px 5px;font-size:0.7rem">▼</button>
+        ${layers.length > 1 ? `<button class="t-btn" data-ldel="${esc(l.id)}" style="padding:1px 5px;font-size:0.7rem;color:#ef4444">✕</button>` : ''}
       `;
       row.addEventListener('click', (e) => {
         if ((e.target as HTMLElement).closest('button')) return;
@@ -1298,10 +1550,10 @@ export function mountPhotoViewer(
       });
       list.appendChild(row);
     }
-    list.querySelectorAll<HTMLButtonElement>('[data-lvis]').forEach((b) => b.addEventListener('click', () => { const l = layers.find((x) => x.id === b.dataset.lvis); if (l) { l.visible = !l.visible; renderLayersPanel(); renderComposite(); } }));
-    list.querySelectorAll<HTMLButtonElement>('[data-lup]').forEach((b) => b.addEventListener('click', () => { const i = layers.findIndex((x) => x.id === b.dataset.lup); if (i >= 0 && i < layers.length - 1) { pushUndo(); [layers[i], layers[i + 1]] = [layers[i + 1], layers[i]]; renderLayersPanel(); renderComposite(); } }));
-    list.querySelectorAll<HTMLButtonElement>('[data-ldn]').forEach((b) => b.addEventListener('click', () => { const i = layers.findIndex((x) => x.id === b.dataset.ldn); if (i > 0) { pushUndo(); [layers[i], layers[i - 1]] = [layers[i - 1], layers[i]]; renderLayersPanel(); renderComposite(); } }));
-    list.querySelectorAll<HTMLButtonElement>('[data-ldel]').forEach((b) => b.addEventListener('click', () => { if (layers.length <= 1) return; pushUndo(); commitLiveSession(); layers = layers.filter((x) => x.id !== b.dataset.ldel); if (!layers.some((x) => x.id === activeLayerId)) activeLayerId = layers[layers.length - 1].id; renderLayersPanel(); renderComposite(); }));
+    list.querySelectorAll<HTMLButtonElement>('[data-lvis]').forEach((b) => b.addEventListener('click', () => { const l = layers.find((x) => x.id === b.dataset.lvis); if (l) { commitLiveSession(); pushUndo(false); l.visible = !l.visible; renderLayersPanel(); renderComposite(); } }));
+    list.querySelectorAll<HTMLButtonElement>('[data-lup]').forEach((b) => b.addEventListener('click', () => { const i = layers.findIndex((x) => x.id === b.dataset.lup); if (i >= 0 && i < layers.length - 1) { commitLiveSession(); pushUndo(false); [layers[i], layers[i + 1]] = [layers[i + 1], layers[i]]; renderLayersPanel(); renderComposite(); } }));
+    list.querySelectorAll<HTMLButtonElement>('[data-ldn]').forEach((b) => b.addEventListener('click', () => { const i = layers.findIndex((x) => x.id === b.dataset.ldn); if (i > 0) { commitLiveSession(); pushUndo(false); [layers[i], layers[i - 1]] = [layers[i - 1], layers[i]]; renderLayersPanel(); renderComposite(); } }));
+    list.querySelectorAll<HTMLButtonElement>('[data-ldel]').forEach((b) => b.addEventListener('click', () => { if (layers.length <= 1) return; commitLiveSession(); pushUndo(false); layers = layers.filter((x) => x.id !== b.dataset.ldel); if (!layers.some((x) => x.id === activeLayerId)) activeLayerId = layers[layers.length - 1].id; renderLayersPanel(); renderComposite(); }));
   }
 
   function syncSliders() {
@@ -1322,18 +1574,21 @@ export function mountPhotoViewer(
     syncSliders(); renderComposite();
   }
 
-  function applyGimpFilterToActiveLayer(fn: (d: Uint8ClampedArray, w: number, h: number) => Uint8ClampedArray, label: string) {
+  function applyGimpFilterToActiveLayer(fn: (d: Uint8ClampedArray, w: number, h: number, sel: SelectionMask | null) => Uint8ClampedArray, label: string) {
     commitLiveSession();
     const layer = getActiveLayer(); if (!layer) return showToast('Aucun calque actif.');
+    const w = layer.canvas.width, h = layer.canvas.height, sel = layerSelection(layer);
+    if (sel && !boundsOf(sel)) return showToast('La sélection est en dehors du calque actif.');
+    const before = layer.canvas.getContext('2d')!.getImageData(0, 0, w, h).data;
+    const result = fn(new Uint8ClampedArray(before), w, h, sel);
+    if (result.every((v, i) => v === before[i])) return showToast(`${label} : aucun pixel à modifier sur ce calque.`);
     pushUndo();
-    const lctx = layer.canvas.getContext('2d')!, w = layer.canvas.width, h = layer.canvas.height;
-    const result = fn(lctx.getImageData(0, 0, w, h).data, w, h);
-    lctx.putImageData(new ImageData(new Uint8ClampedArray(result), w, h), 0, 0);
+    layer.canvas.getContext('2d')!.putImageData(new ImageData(new Uint8ClampedArray(result), w, h), 0, 0);
     renderComposite(); updateHistogramUI(); showToast(`Appliqué : ${label}`);
   }
 
   function addStyledTextLayer(txt: string, cx: number, cy: number) {
-    commitLiveSession(); pushUndo(); layerSeq++;
+    commitLiveSession(); pushUndo(false); layerSeq++;
     const tc = makeLayerCanvas(docW, docH), tctx = tc.getContext('2d')!, sz = Math.max(26, Math.round(textSize * (Math.min(docW, docH) / 720)));
     tctx.font = `900 ${sz}px "Segoe UI", system-ui, sans-serif`; tctx.textAlign = 'center'; tctx.textBaseline = 'middle';
     if (textStyle === 'neon') { tctx.shadowColor = brushColor; tctx.shadowBlur = Math.round(sz * 0.45); tctx.fillStyle = '#ffffff'; tctx.fillText(txt, cx, cy); tctx.strokeStyle = brushColor; tctx.lineWidth = Math.max(2, sz / 24); tctx.strokeText(txt, cx, cy); }
@@ -1346,7 +1601,7 @@ export function mountPhotoViewer(
   }
 
   function addStickerLayer(label: string) {
-    commitLiveSession(); pushUndo(); layerSeq++;
+    commitLiveSession(); pushUndo(false); layerSeq++;
     const c = makeLayerCanvas(docW, docH), lctx = c.getContext('2d')!, cx = docW / 2, cy = docH / 2, isBadge = label.length > 2;
     if (isBadge) {
       const sz = Math.max(24, Math.round(Math.min(docW, docH) * 0.055)); lctx.font = `900 ${sz}px "Segoe UI", sans-serif`;
@@ -1363,6 +1618,8 @@ export function mountPhotoViewer(
 
   function setTool(t: ToolId) {
     commitLiveSession();
+    // A shortcut pressed in the middle of a stroke ends that stroke.
+    isDown = false; endStroke(); endGesture(); previewShape = null; previewGrad = null;
     activeTool = t; cropRect = null; lassoPoints = []; polyPoints = []; previewSelRect = null;
     $('#pvCropBar').style.display = t === 'crop' ? 'block' : 'none';
     $('#psGradMode').style.display = t === 'gradient' ? 'inline-block' : 'none';
@@ -1401,10 +1658,15 @@ export function mountPhotoViewer(
     renderComposite();
   }
 
+  async function newDocByUser(w = 1280, h = 720) {
+    if (await confirmDiscard()) createBlankDoc(w, h, '#ffffff');
+  }
+
+  /** Does not ask: the callers that may replace a document go through newDocByUser. */
   function createBlankDoc(w = 1280, h = 720, fill = '#ffffff') {
-    commitLiveSession();
+    openSeq++;
+    commitLiveSession(); resetDocState();
     docW = w; docH = h; currentPath = null; currentName = 'montage.png'; siblings = []; sibIndex = -1; renderStrip();
-    selectionMask = null; updateSelectionUi();
     const bg = makeLayerCanvas(w, h), bctx = bg.getContext('2d')!; bctx.fillStyle = fill; bctx.fillRect(0, 0, w, h);
     baseOriginalCanvas = makeLayerCanvas(w, h); baseOriginalCanvas.getContext('2d')!.drawImage(bg, 0, 0);
     const paint = makeLayerCanvas(w, h); layerSeq = 2;
@@ -1412,55 +1674,61 @@ export function mountPhotoViewer(
       { id: 'l_bg', name: 'Arrière-plan', canvas: bg, maskEnabled: true, editingMask: false, lockAlpha: false, locked: false, styles: defaultLayerStyle(), x: 0, y: 0, visible: true, opacity: 100, blend: 'source-over' },
       { id: 'l_2', name: 'Calque 1', canvas: paint, maskEnabled: true, editingMask: false, lockAlpha: false, locked: false, styles: defaultLayerStyle(), x: 0, y: 0, visible: true, opacity: 100, blend: 'source-over' }
     ];
-    activeLayerId = 'l_2'; undoStack = []; redoStack = [];
-    $('#pvEmpty').style.display = 'none'; canvas.style.display = 'block';
-    $<HTMLInputElement>('#pvOutW').value = String(docW); $<HTMLInputElement>('#pvOutH').value = String(docH);
-    const defaultMime = /\.(jpe?g)$/i.test(currentName) ? 'image/jpeg' : /\.webp$/i.test(currentName) ? 'image/webp' : 'image/png';
-    const outFmtEl = root.querySelector<HTMLSelectElement>('#pvOutFmt');
-    const vFmtEl = root.querySelector<HTMLSelectElement>('#pvViewerOutFmt');
-    if (outFmtEl) outFmtEl.value = defaultMime;
-    if (vFmtEl) vFmtEl.value = defaultMime;
-    updateExportEstimate();
+    activeLayerId = 'l_2';
+    $('#pvEmpty').style.display = 'none'; canvas.style.display = 'block'; $('#pvTitleLabel').textContent = 'Nouveau montage';
+    setDefaultOutputFormat(); syncOutputSize();
     $('#pvMetaBox').innerHTML = `<strong>Nouveau montage</strong><br>${docW} × ${docH} px`;
     resetGlobalAdj(); renderLayersPanel(); setViewMode('studio'); setTool('brush');
   }
 
-  async function openFile(payload: FileReadDto, refreshSibs = true) {
-    commitLiveSession();
+  /** Returns false when the user keeps the current document, or when another file was opened meanwhile. */
+  async function openDocument(payload: FileReadDto, refreshSibs = true): Promise<boolean> {
+    if (!(await confirmDiscard())) return false;
+    const seq = ++openSeq;
+    const virtual = !payload.path || payload.path.startsWith('demo://') || payload.path.startsWith('mem://');
     if (payload.name.toLowerCase().endsWith('.toolityy-img')) {
-      const txt = new TextDecoder().decode(Uint8Array.from(atob(payload.base64), (c) => c.charCodeAt(0)));
-      await loadProjectJson(txt); showToast(`Projet « ${payload.name} » chargé !`); return;
+      // Files over 80 MB come without their content.
+      const txt = payload.base64 || virtual ? new TextDecoder().decode(base64ToBytes(payload.base64)) : await rustApi.readTextFile(payload.path);
+      if (seq !== openSeq || !(await loadProjectJson(txt, virtual ? null : payload.path))) return false;
+      showToast(`Projet « ${payload.name} » chargé !`); return true;
     }
-    const img = new Image();
-    await new Promise<void>((res, rej) => { img.onload = () => res(); img.onerror = () => rej(new Error('Image illisible.')); img.src = `data:${extToMime(payload.name)};base64,${payload.base64}`; });
-    currentPath = payload.path; currentName = payload.name; docW = img.naturalWidth; docH = img.naturalHeight;
-    selectionMask = null; updateSelectionUi();
-    const bg = makeLayerCanvas(docW, docH); bg.getContext('2d')!.drawImage(img, 0, 0);
-    baseOriginalCanvas = makeLayerCanvas(docW, docH); baseOriginalCanvas.getContext('2d')!.drawImage(img, 0, 0);
+    let source: HTMLCanvasElement | HTMLImageElement;
+    if (!virtual && lrCtrl && /\.(tiff?|tga|cr2|cr3|nef|arw|dng|raf|orf|rw2|pef|srw)$/i.test(payload.name)) {
+      source = await lrCtrl.decodeFile(payload.path, payload.name);
+    } else {
+      if (!payload.base64) throw new Error(payload.size ? 'fichier trop volumineux (plus de 80 Mo).' : 'fichier vide.');
+      const img = new Image();
+      await new Promise<void>((res, rej) => { img.onload = () => res(); img.onerror = () => rej(new Error('Image illisible.')); img.src = `data:${extToMime(payload.name)};base64,${payload.base64}`; });
+      if (!img.naturalWidth || !img.naturalHeight) throw new Error('dimensions de l’image inconnues.');
+      source = img;
+    }
+    if (seq !== openSeq) return false;
+    commitLiveSession(); resetDocState();
+    currentPath = virtual ? null : payload.path; currentName = payload.name;
+    if (virtual) { siblings = []; sibIndex = -1; renderStrip(); }
+    docW = source instanceof HTMLImageElement ? source.naturalWidth : source.width;
+    docH = source instanceof HTMLImageElement ? source.naturalHeight : source.height;
+    const bg = makeLayerCanvas(docW, docH); bg.getContext('2d')!.drawImage(source, 0, 0);
+    baseOriginalCanvas = cloneCanvas(bg);
     layerSeq = 1;
     layers = [{ id: 'l_bg', name: 'Photo d’origine', canvas: bg, maskEnabled: true, editingMask: false, lockAlpha: false, locked: false, styles: defaultLayerStyle(), x: 0, y: 0, visible: true, opacity: 100, blend: 'source-over' }];
-    activeLayerId = 'l_bg'; undoStack = []; redoStack = [];
-    $<HTMLButtonElement>('#pvUndoBtn').disabled = true; $<HTMLButtonElement>('#pvRedoBtn').disabled = true;
+    activeLayerId = 'l_bg';
     $('#pvEmpty').style.display = 'none'; canvas.style.display = 'block'; $('#pvTitleLabel').textContent = payload.name;
-    $<HTMLInputElement>('#pvOutW').value = String(docW); $<HTMLInputElement>('#pvOutH').value = String(docH);
-    const defaultMime = /\.(jpe?g)$/i.test(currentName) ? 'image/jpeg' : /\.webp$/i.test(currentName) ? 'image/webp' : 'image/png';
-    const outFmtEl = root.querySelector<HTMLSelectElement>('#pvOutFmt');
-    const vFmtEl = root.querySelector<HTMLSelectElement>('#pvViewerOutFmt');
-    if (outFmtEl) outFmtEl.value = defaultMime;
-    if (vFmtEl) vFmtEl.value = defaultMime;
-    updateExportEstimate();
+    setDefaultOutputFormat(); syncOutputSize();
     $('#pvMetaBox').innerHTML = `<strong>${esc(payload.name)}</strong><br>${docW} × ${docH} px · ${fmtBytes(payload.size)}`;
     fitMode = true; resetGlobalAdj(); renderLayersPanel(); updateHistogramUI();
     if (refreshSibs && payload.path && lrCtrl) {
-      await lrCtrl.openExternalPath(payload.path, payload.name, `data:${extToMime(payload.name)};base64,${payload.base64}`);
+      await lrCtrl.openExternalPath(payload.path, payload.name, payload.base64 ? `data:${extToMime(payload.name)};base64,${payload.base64}` : undefined);
+      if (seq !== openSeq) return false;
       if (viewMode !== 'studio' && viewMode !== 'viewer') {
         setViewMode('develop');
       }
     }
-    if (refreshSibs && payload.path) {
-      try { const res = await rustApi.listSiblingImages(payload.path); siblings = res.files || []; sibIndex = res.index >= 0 ? res.index : siblings.findIndex((s) => s.path === payload.path); renderStrip(); }
+    if (refreshSibs && !virtual) {
+      try { const res = await rustApi.listSiblingImages(payload.path); if (seq !== openSeq) return false; siblings = res.files || []; sibIndex = res.index >= 0 ? res.index : siblings.findIndex((s) => s.path === payload.path); renderStrip(); }
       catch { siblings = []; sibIndex = -1; renderStrip(); }
     }
+    return true;
   }
 
   function renderStrip() {
@@ -1474,237 +1742,405 @@ export function mountPhotoViewer(
     });
   }
 
-  async function loadPath(path: string, refreshSibs = true) {
-    try { const f = await rustApi.readFileDirect(path); await openFile(f, refreshSibs); sibIndex = siblings.findIndex((s) => s.path === path); renderStrip(); }
-    catch (e: any) { showToast('Erreur photo : ' + (e?.message || e)); }
-  }
-
-  function canvasCoords(e: MouseEvent): { x: number; y: number } {
-    const r = canvas.getBoundingClientRect();
-    return { x: Math.max(0, Math.min(docW, ((e.clientX - r.left) / r.width) * docW)), y: Math.max(0, Math.min(docH, ((e.clientY - r.top) / r.height) * docH)) };
-  }
-
-  function paintBrushStroke(layer: Layer, x1: number, y1: number, x2: number, y2: number, mode: 'brush' | 'pencil' | 'airbrush' | 'eraser') {
-    const tc = getPaintTargetCanvas(layer), lctx = tc.getContext('2d')!;
-    const needRestore = Boolean(selectionMask) || (layer.lockAlpha && !layer.editingMask && mode !== 'eraser');
-    const before = needRestore ? lctx.getImageData(0, 0, tc.width, tc.height).data : null;
-    lctx.save();
-    lctx.globalCompositeOperation = mode === 'eraser' ? 'destination-out' : 'source-over';
-    lctx.globalAlpha = mode === 'airbrush' ? (brushOpacity / 100) * 0.28 : brushOpacity / 100;
-    lctx.strokeStyle = brushColor; lctx.lineWidth = brushSize;
-    lctx.lineCap = mode === 'pencil' ? 'square' : 'round'; lctx.lineJoin = 'round';
-    if (mode === 'airbrush') { lctx.shadowColor = brushColor; lctx.shadowBlur = Math.max(4, brushSize * 0.65); }
-    else if (mode !== 'pencil') { const softness = Math.round(((100 - brushHardness) / 100) * (brushSize * 0.45)); if (softness > 0) { lctx.shadowColor = mode === 'eraser' ? 'rgba(0,0,0,1)' : brushColor; lctx.shadowBlur = softness; } }
-    lctx.beginPath(); lctx.moveTo(x1 - layer.x, y1 - layer.y); lctx.lineTo(x2 - layer.x, y2 - layer.y); lctx.stroke(); lctx.restore();
-    if (before) {
-      if (layer.lockAlpha && !layer.editingMask && mode !== 'eraser') {
-        const after = lctx.getImageData(0, 0, tc.width, tc.height).data;
-        for (let i = 0; i < after.length; i += 4) after[i + 3] = before[i + 3];
-        lctx.putImageData(new ImageData(new Uint8ClampedArray(after), tc.width, tc.height), 0, 0);
-      }
-      if (selectionMask) commitLayerEditWithSelection(layer, before);
+  async function loadPath(path: string, refreshSibs = true): Promise<boolean> {
+    loadFailed = false;
+    try {
+      if (!(await openDocument(await rustApi.readFileDirect(path), refreshSibs))) return false;
+      sibIndex = siblings.findIndex((s) => s.path === path); navIndex = -1; renderStrip();
+      return true;
+    } catch (e: any) {
+      loadFailed = true;
+      showToast('Erreur photo : ' + (e?.message || e));
+      return false;
     }
+  }
+
+  function canvasCoords(e: MouseEvent, clamp = true): { x: number; y: number } {
+    const r = canvas.getBoundingClientRect();
+    const x = ((e.clientX - r.left) / r.width) * docW, y = ((e.clientY - r.top) / r.height) * docH;
+    return clamp ? { x: Math.max(0, Math.min(docW, x)), y: Math.max(0, Math.min(docH, y)) } : { x, y };
+  }
+
+  const paintColor = (layer: Layer, hex = brushColor) => (layer.editingMask && layer.maskCanvas ? toMaskGray(hex) : hex);
+
+  /** A layer that was moved or cropped may not reach the whole document: enlarge it before painting. */
+  function growLayerToDoc(layer: Layer) {
+    const c = layer.canvas, x0 = Math.min(0, layer.x), y0 = Math.min(0, layer.y);
+    const w = Math.max(docW, layer.x + c.width) - x0, h = Math.max(docH, layer.y + c.height) - y0;
+    if (w === c.width && h === c.height) return;
+    const grown = makeLayerCanvas(w, h);
+    grown.getContext('2d')!.drawImage(c, layer.x - x0, layer.y - y0);
+    layer.canvas = grown;
+    if (layer.maskCanvas) {
+      const mask = makeLayerCanvas(w, h), mctx = mask.getContext('2d')!;
+      mctx.fillStyle = '#ffffff'; mctx.fillRect(0, 0, w, h);
+      mctx.drawImage(layer.maskCanvas, layer.x - x0, layer.y - y0);
+      layer.maskCanvas = mask;
+    }
+    layer.x = x0; layer.y = y0;
+  }
+
+  /** The selection as an alpha channel, in the layer's own pixels. */
+  function selectionAlpha(layer: Layer): HTMLCanvasElement | null {
+    const sel = layerSelection(layer);
+    if (!sel) return null;
+    const c = makeLayerCanvas(sel.width, sel.height), cctx = c.getContext('2d')!;
+    const img = cctx.createImageData(sel.width, sel.height);
+    for (let p = 0; p < sel.data.length; p++) img.data[p * 4 + 3] = sel.data[p];
+    cctx.putImageData(img, 0, 0);
+    return c;
+  }
+
+  /** Lays a painted buffer on the layer (or its mask), inside the selection and the locked transparency. */
+  function blendPaint(layer: Layer, paint: HTMLCanvasElement, sel: HTMLCanvasElement | null, x: number, y: number, w: number, h: number, opacity: number, erase = false) {
+    let src = paint, sx = x, sy = y;
+    if (sel) {
+      src = makeLayerCanvas(w, h); sx = 0; sy = 0;
+      const sctx = src.getContext('2d')!;
+      sctx.drawImage(paint, x, y, w, h, 0, 0, w, h);
+      sctx.globalCompositeOperation = 'destination-in';
+      sctx.drawImage(sel, x, y, w, h, 0, 0, w, h);
+    }
+    const onMask = layer.editingMask && layer.maskCanvas;
+    const tctx = getPaintTargetCanvas(layer).getContext('2d')!;
+    tctx.save();
+    tctx.globalAlpha = opacity;
+    tctx.globalCompositeOperation = erase ? 'destination-out' : layer.lockAlpha && !onMask ? 'source-atop' : 'source-over';
+    tctx.drawImage(src, sx, sy, w, h, x, y, w, h);
+    tctx.restore();
+  }
+
+  let strokeSel: HTMLCanvasElement | null = null;
+  function beginStroke(layer: Layer) {
+    pushUndo();
+    growLayerToDoc(layer);
+    const tc = getPaintTargetCanvas(layer);
+    paintBase = cloneCanvas(tc);
+    strokeBuf = makeLayerCanvas(tc.width, tc.height);
+    strokeSel = selectionAlpha(layer);
+  }
+
+  function endStroke() {
+    paintBase = null; strokeBuf = null; strokeSel = null; cloneBase = null; cloneCover = null;
+  }
+
+  /**
+   * The stroke is built opaque in its own buffer, then laid once on the untouched pixels: overlapping
+   * segments do not add up, so the opacity is the one chosen.
+   */
+  function paintBrushStroke(layer: Layer, x1: number, y1: number, x2: number, y2: number, mode: 'brush' | 'pencil' | 'airbrush' | 'eraser') {
+    if (!paintBase || !strokeBuf) return;
+    const onMask = Boolean(layer.editingMask && layer.maskCanvas), erase = mode === 'eraser';
+    // Erasing on a mask means hiding, that is painting black.
+    const color = erase ? '#000000' : paintColor(layer);
+    const sctx = strokeBuf.getContext('2d')!;
+    sctx.save();
+    sctx.globalAlpha = mode === 'airbrush' ? 0.28 : 1;
+    sctx.strokeStyle = color; sctx.lineWidth = brushSize;
+    sctx.lineCap = mode === 'pencil' ? 'square' : 'round'; sctx.lineJoin = 'round';
+    const softness = mode === 'airbrush' ? Math.max(4, brushSize * 0.65) : mode === 'pencil' ? 0 : Math.round(((100 - brushHardness) / 100) * (brushSize * 0.45));
+    if (softness > 0) { sctx.shadowColor = color; sctx.shadowBlur = softness; }
+    const ax = x1 - layer.x, ay = y1 - layer.y, bx = x2 - layer.x, by = y2 - layer.y;
+    sctx.beginPath(); sctx.moveTo(ax, ay); sctx.lineTo(bx, by); sctx.stroke(); sctx.restore();
+
+    const m = Math.ceil(brushSize * 0.75 + softness * 1.5) + 3, tc = getPaintTargetCanvas(layer);
+    const x = Math.max(0, Math.floor(Math.min(ax, bx) - m)), y = Math.max(0, Math.floor(Math.min(ay, by) - m));
+    const w = Math.min(tc.width, Math.ceil(Math.max(ax, bx) + m)) - x, h = Math.min(tc.height, Math.ceil(Math.max(ay, by) + m)) - y;
+    if (w <= 0 || h <= 0) return;
+    const tctx = tc.getContext('2d')!;
+    tctx.clearRect(x, y, w, h);
+    tctx.drawImage(paintBase, x, y, w, h, x, y, w, h);
+    blendPaint(layer, strokeBuf, strokeSel, x, y, w, h, brushOpacity / 100, erase && !onMask);
+  }
+
+  /**
+   * Edits the pixels of one area of the layer (or of its mask when it is being edited). `fn` gets the
+   * area and its position in the layer. The selection and the locked transparency are respected.
+   */
+  function editRegion(layer: Layer, x0: number, y0: number, x1: number, y1: number, fn: (d: Uint8ClampedArray, w: number, h: number, ox: number, oy: number) => Uint8ClampedArray) {
+    const tc = getPaintTargetCanvas(layer), lctx = tc.getContext('2d')!;
+    const ox = Math.max(0, Math.floor(x0)), oy = Math.max(0, Math.floor(y0));
+    const w = Math.min(tc.width, Math.ceil(x1)) - ox, h = Math.min(tc.height, Math.ceil(y1)) - oy;
+    if (w <= 0 || h <= 0) return;
+    const img = lctx.getImageData(ox, oy, w, h), before = new Uint8ClampedArray(img.data);
+    let after = fn(img.data, w, h, ox, oy);
+    if (selectionMask) after = applyMaskClippedEdit(before, after, shiftSelection(selectionMask, layer.x + ox, layer.y + oy, w, h));
+    if (layer.lockAlpha && tc === layer.canvas) for (let i = 3; i < after.length; i += 4) after[i] = before[i];
+    lctx.putImageData(new ImageData(new Uint8ClampedArray(after), w, h), ox, oy);
   }
 
   function applyDodgeBurnAt(layer: Layer, x: number, y: number, lighten: boolean) {
-    const lctx = layer.canvas.getContext('2d')!, r = Math.max(6, Math.round(brushSize / 2));
-    const lx = Math.round(x - layer.x), ly = Math.round(y - layer.y), sx = Math.max(0, lx - r), sy = Math.max(0, ly - r);
-    const sw = Math.min(layer.canvas.width - sx, r * 2), sh = Math.min(layer.canvas.height - sy, r * 2);
-    if (sw <= 1 || sh <= 1) return;
-    const img = lctx.getImageData(sx, sy, sw, sh), d = img.data, factor = (brushOpacity / 100) * 18 * (lighten ? 1 : -1);
-    for (let py = 0; py < sh; py++) for (let px = 0; px < sw; px++) {
-      const dist = Math.hypot(sx + px - lx, sy + py - ly); if (dist > r) continue;
-      if (selectionMask && selectionMask.data[(sy + py) * layer.canvas.width + (sx + px)] === 0) continue;
-      const delta = Math.round(factor * (1 - dist / r)), i = (py * sw + px) * 4;
-      d[i] = Math.max(0, Math.min(255, d[i] + delta)); d[i + 1] = Math.max(0, Math.min(255, d[i + 1] + delta)); d[i + 2] = Math.max(0, Math.min(255, d[i + 2] + delta));
-    }
-    lctx.putImageData(img, sx, sy);
+    const r = Math.max(6, Math.round(brushSize / 2)), lx = Math.round(x - layer.x), ly = Math.round(y - layer.y);
+    const factor = (brushOpacity / 100) * 18 * (lighten ? 1 : -1);
+    editRegion(layer, lx - r, ly - r, lx + r + 1, ly + r + 1, (d, w, h, ox, oy) => {
+      for (let py = 0; py < h; py++) for (let px = 0; px < w; px++) {
+        const dist = Math.hypot(ox + px - lx, oy + py - ly); if (dist > r) continue;
+        const delta = Math.round(factor * (1 - dist / r)), i = (py * w + px) * 4;
+        d[i] += delta; d[i + 1] += delta; d[i + 2] += delta;
+      }
+      return d;
+    });
   }
 
   function applySmudgeMove(layer: Layer, x1: number, y1: number, x2: number, y2: number) {
-    const lctx = layer.canvas.getContext('2d')!, r = Math.max(6, Math.round(brushSize / 2));
-    const lx1 = Math.round(x1 - layer.x - r), ly1 = Math.round(y1 - layer.y - r), lx2 = Math.round(x2 - layer.x - r), ly2 = Math.round(y2 - layer.y - r), sz = r * 2;
-    if (lx1 < 0 || ly1 < 0 || lx1 + sz >= layer.canvas.width || ly1 + sz >= layer.canvas.height) return;
-    const patch = makeLayerCanvas(sz, sz); patch.getContext('2d')!.drawImage(layer.canvas, lx1, ly1, sz, sz, 0, 0, sz, sz);
-    lctx.save(); lctx.globalAlpha = (brushOpacity / 100) * 0.45; lctx.beginPath(); lctx.arc(x2 - layer.x, y2 - layer.y, r, 0, Math.PI * 2); lctx.clip(); lctx.drawImage(patch, lx2, ly2); lctx.restore();
+    const r = Math.max(6, Math.round(brushSize / 2)), sz = r * 2;
+    const ax = x1 - layer.x, ay = y1 - layer.y, bx = x2 - layer.x, by = y2 - layer.y;
+    editRegion(layer, Math.min(ax, bx) - r - 1, Math.min(ay, by) - r - 1, Math.max(ax, bx) + r + 1, Math.max(ay, by) + r + 1, (d, w, h, ox, oy) => {
+      const area = makeLayerCanvas(w, h), actx = area.getContext('2d')!;
+      actx.putImageData(new ImageData(new Uint8ClampedArray(d), w, h), 0, 0);
+      const patch = makeLayerCanvas(sz, sz), pctx = patch.getContext('2d')!;
+      // Small steps, so that a quick move pulls a continuous trail.
+      const steps = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / Math.max(2, r / 3)));
+      for (let s = 1; s <= steps; s++) {
+        const fx = Math.round(ax + ((bx - ax) * (s - 1)) / steps - r) - ox, fy = Math.round(ay + ((by - ay) * (s - 1)) / steps - r) - oy;
+        const cx = ax + ((bx - ax) * s) / steps - ox, cy = ay + ((by - ay) * s) / steps - oy;
+        pctx.clearRect(0, 0, sz, sz); pctx.drawImage(area, -fx, -fy);
+        actx.save(); actx.globalAlpha = (brushOpacity / 100) * 0.45; actx.beginPath(); actx.arc(cx, cy, r, 0, Math.PI * 2); actx.clip();
+        actx.drawImage(patch, Math.round(cx - r), Math.round(cy - r)); actx.restore();
+      }
+      return actx.getImageData(0, 0, w, h).data;
+    });
   }
 
   function applyLocalBlurAt(layer: Layer, x: number, y: number) {
-    const lctx = layer.canvas.getContext('2d')!, r = Math.max(8, brushSize / 2);
-    const lx = x - layer.x, ly = y - layer.y, sx = Math.max(0, Math.floor(lx - r)), sy = Math.max(0, Math.floor(ly - r));
-    const sw = Math.min(layer.canvas.width - sx, Math.ceil(r * 2)), sh = Math.min(layer.canvas.height - sy, Math.ceil(r * 2));
-    if (sw <= 1 || sh <= 1) return;
-    const patch = makeLayerCanvas(sw, sh), pctx = patch.getContext('2d')!;
-    pctx.filter = 'blur(8px)'; pctx.drawImage(layer.canvas, sx, sy, sw, sh, 0, 0, sw, sh);
-    lctx.save(); lctx.beginPath(); lctx.arc(lx, ly, r, 0, Math.PI * 2); lctx.clip(); lctx.drawImage(patch, sx, sy); lctx.restore();
+    const r = Math.max(8, brushSize / 2), pad = 10, lx = x - layer.x, ly = y - layer.y;
+    editRegion(layer, lx - r - pad, ly - r - pad, lx + r + pad, ly + r + pad, (d, w, h, ox, oy) => {
+      const blurred = applyGaussianBlur(d, w, h, 5);
+      for (let py = 0; py < h; py++) for (let px = 0; px < w; px++) {
+        if (Math.hypot(ox + px - lx, oy + py - ly) > r) continue;
+        const i = (py * w + px) * 4;
+        d[i] = blurred[i]; d[i + 1] = blurred[i + 1]; d[i + 2] = blurred[i + 2]; d[i + 3] = blurred[i + 3];
+      }
+      return d;
+    });
   }
 
-  function applyCloneAt(layer: Layer, x: number, y: number) {
-    if (!cloneSrc) return;
-    const lctx = layer.canvas.getContext('2d')!, r = Math.max(6, brushSize / 2);
-    const lx = x - layer.x, ly = y - layer.y, sx = Math.max(0, Math.floor(lx + cloneOffset.dx - r)), sy = Math.max(0, Math.floor(ly + cloneOffset.dy - r));
-    const sw = Math.min(layer.canvas.width - sx, Math.ceil(r * 2)), sh = Math.min(layer.canvas.height - sy, Math.ceil(r * 2));
-    if (sw <= 1 || sh <= 1) return;
-    lctx.save(); lctx.globalAlpha = brushOpacity / 100; lctx.beginPath(); lctx.arc(lx, ly, r, 0, Math.PI * 2); lctx.clip(); lctx.drawImage(layer.canvas, sx, sy, sw, sh, lx - r, ly - r, sw, sh); lctx.restore();
+  // Clone stamp: always copies the pixels as they were before the stroke, never its own result.
+  let cloneBase: ImageData | null = null;
+  let cloneCover: Uint8Array | null = null;
+  function beginClone(layer: Layer) {
+    pushUndo();
+    growLayerToDoc(layer);
+    const tc = getPaintTargetCanvas(layer);
+    cloneBase = tc.getContext('2d')!.getImageData(0, 0, tc.width, tc.height);
+    cloneCover = new Uint8Array(tc.width * tc.height);
+  }
+
+  function applyCloneMove(layer: Layer, x1: number, y1: number, x2: number, y2: number) {
+    if (!cloneBase || !cloneCover) return;
+    const base = cloneBase.data, W = cloneBase.width, H = cloneBase.height, cover = cloneCover;
+    const r = Math.max(6, brushSize / 2), ax = x1 - layer.x, ay = y1 - layer.y, vx = x2 - x1, vy = y2 - y1, len2 = vx * vx + vy * vy;
+    editRegion(layer, Math.min(ax, ax + vx) - r - 1, Math.min(ay, ay + vy) - r - 1, Math.max(ax, ax + vx) + r + 1, Math.max(ay, ay + vy) + r + 1, (d, w, h, ox, oy) => {
+      for (let py = 0; py < h; py++) for (let px = 0; px < w; px++) {
+        const X = ox + px, Y = oy + py, sx = X + cloneOffset.dx, sy = Y + cloneOffset.dy;
+        const t = len2 ? Math.max(0, Math.min(1, ((X + 0.5 - ax) * vx + (Y + 0.5 - ay) * vy) / len2)) : 0;
+        const reach = Math.max(0, Math.min(1, r + 0.5 - Math.hypot(X + 0.5 - ax - vx * t, Y + 0.5 - ay - vy * t)));
+        const p = Y * W + X;
+        cover[p] = Math.max(cover[p], Math.round(reach * 255));
+        const i = (py * w + px) * 4, b = p * 4, k = (cover[p] / 255) * (brushOpacity / 100);
+        const inside = sx >= 0 && sy >= 0 && sx < W && sy < H;
+        const s = inside ? (sy * W + sx) * 4 : 0, sa = inside ? (base[s + 3] / 255) * k : 0, ba = base[b + 3] / 255, oa = sa + ba * (1 - sa);
+        for (let c = 0; c < 3; c++) d[i + c] = oa ? Math.round((base[s + c] * sa + base[b + c] * ba * (1 - sa)) / oa) : base[b + c];
+        d[i + 3] = Math.round(oa * 255);
+      }
+      return d;
+    });
+  }
+
+  function applySpongeStamp(layer: Layer, x: number, y: number, saturateMode: boolean) {
+    const r = Math.max(5, Math.round(brushSize / 2)) + 2, lx = x - layer.x, ly = y - layer.y;
+    editRegion(layer, lx - r, ly - r, lx + r, ly + r, (d, w, h, ox, oy) => applySpongeAt(d, w, h, lx - ox, ly - oy, brushSize / 2, saturateMode));
+  }
+
+  function applyLiquifyMove(layer: Layer, x1: number, y1: number, x2: number, y2: number) {
+    const ax = x1 - layer.x, ay = y1 - layer.y, bx = x2 - layer.x, by = y2 - layer.y;
+    const r = Math.max(8, brushSize) + Math.ceil(Math.hypot(bx - ax, by - ay)) + 2;
+    editRegion(layer, bx - r, by - r, bx + r, by + r, (d, w, h, ox, oy) => applyLiquifyPush(d, w, h, ax - ox, ay - oy, bx - ox, by - oy, brushSize, 0.75));
+  }
+
+  function applySpotHeal(layer: Layer, x: number, y: number) {
+    const r = Math.ceil(Math.max(4, Math.min(90, brushSize / 2)) * 1.5) + 8, lx = x - layer.x, ly = y - layer.y;
+    editRegion(layer, lx - r, ly - r, lx + r, ly + r, (d, w, h, ox, oy) => applySpotHealAt(d, w, h, lx - ox, ly - oy, brushSize / 2));
   }
 
   canvas.addEventListener('contextmenu', (e) => { if (viewMode === 'studio' && activeTool === 'clone') e.preventDefault(); });
   canvas.addEventListener('dblclick', () => {
     if (activeTool === 'polyLasso' && polyPoints.length >= 3) {
-      selectionMask = createLassoSelection(docW, docH, polyPoints);
-      polyPoints = []; updateSelectionUi(); renderComposite();
-      showToast('Sélection polygonale créée !');
+      const mask = createLassoSelection(docW, docH, polyPoints);
+      polyPoints = []; setSelection(mask, 'Sélection polygonale créée !'); renderComposite();
     }
   });
 
   canvas.addEventListener('mousedown', (e) => {
-    if (!layers.length) return;
-    if (viewMode === 'viewer' && activeTool !== 'crop') return;
-    const pt = canvasCoords(e), layer = getActiveLayer(); if (!layer) return;
+    if (!layers.length || viewMode === 'viewer') return;
+    if (e.button !== 0 && !(activeTool === 'clone' && e.button === 2)) return;
+    const pt = canvasCoords(e);
 
     if (activeTool === 'polyLasso') { polyPoints.push(pt); renderComposite(); return; }
     if (activeTool === 'clone' && (e.altKey || e.button === 2)) { cloneSrc = pt; showToast('Point source défini !'); renderComposite(); return; }
     if (activeTool === 'picker') {
-      const px = ctx.getImageData(Math.floor(pt.x), Math.floor(pt.y), 1, 1).data;
+      // Read the picture itself, not the grid or selection lines drawn over it.
+      renderComposite(histogramBuf, false);
+      const px = histogramBuf.getContext('2d')!.getImageData(Math.min(docW - 1, Math.floor(pt.x)), Math.min(docH - 1, Math.floor(pt.y)), 1, 1).data;
+      if (!px[3]) return showToast('Zone transparente : aucune couleur à prélever.');
       brushColor = rgbToHex(px[0], px[1], px[2]); $<HTMLInputElement>('#psColor').value = brushColor;
       showToast(`Couleur prélevée : ${brushColor}`); return;
     }
-    if (activeTool === 'wand') {
-      commitLiveSession();
-      const lctx = layer.canvas.getContext('2d')!, imgData = lctx.getImageData(0, 0, layer.canvas.width, layer.canvas.height);
-      const mask = createFuzzySelection(imgData.data, layer.canvas.width, layer.canvas.height, pt.x - layer.x, pt.y - layer.y, wandTolerance);
-      if (e.altKey) { pushUndo(); for (let p = 0; p < mask.data.length; p++) if (mask.data[p] > 0) imgData.data[p * 4 + 3] = 0; lctx.putImageData(imgData, 0, 0); showToast('Zone détourée !'); }
-      else { selectionMask = mask; updateSelectionUi(); showToast('Sélection Baguette créée !'); }
+    commitLiveSession();
+    const layer = getActiveLayer(); if (!layer) return;
+    if (activeTool === 'wand' || activeTool === 'selColor') {
+      const w = layer.canvas.width, h = layer.canvas.height, lx = Math.floor(pt.x - layer.x), ly = Math.floor(pt.y - layer.y);
+      if (lx < 0 || ly < 0 || lx >= w || ly >= h) return showToast('Ce point est en dehors du calque actif.');
+      const imgData = layer.canvas.getContext('2d')!.getImageData(0, 0, w, h), i0 = (ly * w + lx) * 4;
+      const mask = activeTool === 'wand'
+        ? createFuzzySelection(imgData.data, w, h, lx, ly, wandTolerance)
+        : createColorSelection(imgData.data, w, h, imgData.data[i0], imgData.data[i0 + 1], imgData.data[i0 + 2], wandTolerance);
+      if (activeTool === 'wand' && e.altKey) {
+        pushUndo();
+        for (let p = 0; p < mask.data.length; p++) if (mask.data[p] > 0) imgData.data[p * 4 + 3] = 0;
+        layer.canvas.getContext('2d')!.putImageData(imgData, 0, 0); showToast('Zone détourée !');
+      } else {
+        setSelection(shiftSelection(mask, -layer.x, -layer.y, docW, docH), activeTool === 'wand' ? 'Sélection Baguette créée !' : 'Sélection par couleur active !');
+      }
       renderComposite(); return;
     }
-    if (activeTool === 'selColor') {
-      const lctx = layer.canvas.getContext('2d')!, imgData = lctx.getImageData(0, 0, layer.canvas.width, layer.canvas.height);
-      const lx = Math.floor(pt.x - layer.x), ly = Math.floor(pt.y - layer.y), i0 = (ly * layer.canvas.width + lx) * 4;
-      selectionMask = createColorSelection(imgData.data, layer.canvas.width, layer.canvas.height, imgData.data[i0], imgData.data[i0 + 1], imgData.data[i0 + 2], wandTolerance);
-      updateSelectionUi(); renderComposite(); showToast('Sélection par couleur active !'); return;
-    }
-    if (activeTool === 'bucket') { commitLiveSession(); pushUndo(); floodFillLayer(layer, pt.x, pt.y, brushColor); renderComposite(); updateHistogramUI(); return; }
-    if (activeTool === 'text') { const txt = prompt('Texte à ajouter :', 'MON TITRE'); if (txt && txt.trim()) addStyledTextLayer(txt.trim(), pt.x, pt.y); return; }
-    if (activeTool === 'spotHeal') {
-      commitLiveSession(); pushUndo();
-      const lctx = layer.canvas.getContext('2d')!, img = lctx.getImageData(0, 0, layer.canvas.width, layer.canvas.height);
-      const res = applySpotHealAt(img.data, layer.canvas.width, layer.canvas.height, pt.x - layer.x, pt.y - layer.y, brushSize / 2, selectionMask);
-      lctx.putImageData(new ImageData(new Uint8ClampedArray(res), layer.canvas.width, layer.canvas.height), 0, 0);
+    if (activeTool === 'bucket') {
+      pushUndo(); growLayerToDoc(layer);
+      const [r, g, b] = hexToRgba(paintColor(layer)), tc = getPaintTargetCanvas(layer);
+      const sx = Math.min(docW - 1, Math.floor(pt.x)) - layer.x, sy = Math.min(docH - 1, Math.floor(pt.y)) - layer.y;
+      editRegion(layer, 0, 0, tc.width, tc.height, (d, w, h) => applyFloodFill(d, w, h, sx, sy, [r, g, b], brushOpacity / 100, wandTolerance + 8));
       renderComposite(); updateHistogramUI(); return;
     }
+    if (activeTool === 'text') { const txt = prompt('Texte à ajouter :', 'MON TITRE'); if (txt && txt.trim()) addStyledTextLayer(txt.trim(), pt.x, pt.y); return; }
+    if (activeTool === 'spotHeal') { pushUndo(); applySpotHeal(layer, pt.x, pt.y); renderComposite(); updateHistogramUI(); return; }
 
-    commitLiveSession();
     isDown = true; startPt = pt; lastPt = pt;
-    if (activeTool === 'move') { dragLayerOrigin = { x: layer.x, y: layer.y }; pushUndo(); }
+    if (activeTool === 'move') dragLayerOrigin = { x: layer.x, y: layer.y };
     else if (activeTool === 'selRect' || activeTool === 'selEllipse') previewSelRect = { x: pt.x, y: pt.y, w: 0, h: 0 };
     else if (activeTool === 'lasso') lassoPoints = [pt];
-    else if (activeTool === 'brush' || activeTool === 'pencil' || activeTool === 'airbrush' || activeTool === 'eraser') { pushUndo(); paintBrushStroke(layer, pt.x, pt.y, pt.x + 0.1, pt.y + 0.1, activeTool); renderComposite(); }
+    else if (activeTool === 'brush' || activeTool === 'pencil' || activeTool === 'airbrush' || activeTool === 'eraser') { beginStroke(layer); paintBrushStroke(layer, pt.x, pt.y, pt.x + 0.1, pt.y + 0.1, activeTool); renderComposite(); }
     else if (activeTool === 'dodge' || activeTool === 'burn') { pushUndo(); applyDodgeBurnAt(layer, pt.x, pt.y, activeTool === 'dodge'); renderComposite(); }
     else if (activeTool === 'liquify' || activeTool === 'smudge') pushUndo();
-    else if (activeTool === 'sponge') {
-      pushUndo();
-      const lctx = layer.canvas.getContext('2d')!, img = lctx.getImageData(0, 0, layer.canvas.width, layer.canvas.height);
-      const res = applySpongeAt(img.data, layer.canvas.width, layer.canvas.height, pt.x - layer.x, pt.y - layer.y, brushSize / 2, !e.altKey, selectionMask);
-      lctx.putImageData(new ImageData(new Uint8ClampedArray(res), layer.canvas.width, layer.canvas.height), 0, 0); renderComposite();
-    } else if (activeTool === 'blur') { pushUndo(); applyLocalBlurAt(layer, pt.x, pt.y); renderComposite(); }
+    else if (activeTool === 'sponge') { pushUndo(); applySpongeStamp(layer, pt.x, pt.y, !e.altKey); renderComposite(); }
+    else if (activeTool === 'blur') { pushUndo(); applyLocalBlurAt(layer, pt.x, pt.y); renderComposite(); }
     else if (activeTool === 'clone') {
       if (!cloneSrc) { showToast('Alt+Clic d’abord sur la zone source !'); isDown = false; return; }
-      pushUndo(); cloneOffset = { dx: cloneSrc.x - pt.x, dy: cloneSrc.y - pt.y }; applyCloneAt(layer, pt.x, pt.y); renderComposite();
+      beginClone(layer); cloneOffset = { dx: Math.round(cloneSrc.x - pt.x), dy: Math.round(cloneSrc.y - pt.y) }; applyCloneMove(layer, pt.x, pt.y, pt.x, pt.y); renderComposite();
     } else if (activeTool === 'gradient') previewGrad = { x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y };
     else if (activeTool === 'crop') cropRect = { x: pt.x, y: pt.y, w: 0, h: 0 };
     else if (activeTool === 'rect' || activeTool === 'circle' || activeTool === 'arrow') previewShape = { x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y };
   });
 
+  // Tools that may go past the edge: clamping them would draw along the border.
+  const FREE_TOOLS: ToolId[] = ['move', 'brush', 'pencil', 'airbrush', 'eraser', 'dodge', 'burn', 'liquify', 'sponge', 'smudge', 'blur', 'clone'];
   window.addEventListener('mousemove', (e) => {
     if (!isDown) return;
-    const pt = canvasCoords(e), layer = getActiveLayer(); if (!layer) return;
-    if (activeTool === 'move') { layer.x = Math.round(dragLayerOrigin.x + (pt.x - startPt.x)); layer.y = Math.round(dragLayerOrigin.y + (pt.y - startPt.y)); renderComposite(); }
-    else if (activeTool === 'selRect' || activeTool === 'selEllipse') { previewSelRect = { x: Math.min(startPt.x, pt.x), y: Math.min(startPt.y, pt.y), w: Math.abs(pt.x - startPt.x), h: Math.abs(pt.y - startPt.y) }; renderComposite(); }
-    else if (activeTool === 'lasso') { lassoPoints.push(pt); renderComposite(); }
-    else if (activeTool === 'brush' || activeTool === 'pencil' || activeTool === 'airbrush' || activeTool === 'eraser') { paintBrushStroke(layer, lastPt.x, lastPt.y, pt.x, pt.y, activeTool); lastPt = pt; renderComposite(); }
-    else if (activeTool === 'dodge' || activeTool === 'burn') { applyDodgeBurnAt(layer, pt.x, pt.y, activeTool === 'dodge'); lastPt = pt; renderComposite(); }
-    else if (activeTool === 'liquify') {
-      const lctx = layer.canvas.getContext('2d')!, img = lctx.getImageData(0, 0, layer.canvas.width, layer.canvas.height);
-      const res = applyLiquifyPush(img.data, layer.canvas.width, layer.canvas.height, lastPt.x - layer.x, lastPt.y - layer.y, pt.x - layer.x, pt.y - layer.y, brushSize, 0.75);
-      lctx.putImageData(new ImageData(new Uint8ClampedArray(res), layer.canvas.width, layer.canvas.height), 0, 0); lastPt = pt; renderComposite();
-    } else if (activeTool === 'sponge') {
-      const lctx = layer.canvas.getContext('2d')!, img = lctx.getImageData(0, 0, layer.canvas.width, layer.canvas.height);
-      const res = applySpongeAt(img.data, layer.canvas.width, layer.canvas.height, pt.x - layer.x, pt.y - layer.y, brushSize / 2, !e.altKey, selectionMask);
-      lctx.putImageData(new ImageData(new Uint8ClampedArray(res), layer.canvas.width, layer.canvas.height), 0, 0); lastPt = pt; renderComposite();
-    } else if (activeTool === 'smudge') { applySmudgeMove(layer, lastPt.x, lastPt.y, pt.x, pt.y); lastPt = pt; renderComposite(); }
-    else if (activeTool === 'blur') { applyLocalBlurAt(layer, pt.x, pt.y); lastPt = pt; renderComposite(); }
-    else if (activeTool === 'clone') { applyCloneAt(layer, pt.x, pt.y); lastPt = pt; renderComposite(); }
-    else if (activeTool === 'gradient') { previewGrad = { x1: startPt.x, y1: startPt.y, x2: pt.x, y2: pt.y }; renderComposite(); }
-    else if (activeTool === 'crop') { cropRect = { x: Math.min(startPt.x, pt.x), y: Math.min(startPt.y, pt.y), w: Math.abs(pt.x - startPt.x), h: Math.abs(pt.y - startPt.y) }; renderComposite(); }
-    else if (activeTool === 'rect' || activeTool === 'circle' || activeTool === 'arrow') { previewShape = { x1: startPt.x, y1: startPt.y, x2: pt.x, y2: pt.y }; renderComposite(); }
+    const pt = canvasCoords(e, !FREE_TOOLS.includes(activeTool)), layer = getActiveLayer(); if (!layer) return;
+    if (activeTool === 'move') {
+      const nx = Math.round(dragLayerOrigin.x + (pt.x - startPt.x)), ny = Math.round(dragLayerOrigin.y + (pt.y - startPt.y));
+      if (nx === layer.x && ny === layer.y) return;
+      beginGesture(); layer.x = nx; layer.y = ny;
+    }
+    else if (activeTool === 'selRect' || activeTool === 'selEllipse') previewSelRect = { x: Math.min(startPt.x, pt.x), y: Math.min(startPt.y, pt.y), w: Math.abs(pt.x - startPt.x), h: Math.abs(pt.y - startPt.y) };
+    else if (activeTool === 'lasso') lassoPoints.push(pt);
+    else if (activeTool === 'brush' || activeTool === 'pencil' || activeTool === 'airbrush' || activeTool === 'eraser') paintBrushStroke(layer, lastPt.x, lastPt.y, pt.x, pt.y, activeTool);
+    else if (activeTool === 'dodge' || activeTool === 'burn') applyDodgeBurnAt(layer, pt.x, pt.y, activeTool === 'dodge');
+    else if (activeTool === 'liquify') applyLiquifyMove(layer, lastPt.x, lastPt.y, pt.x, pt.y);
+    else if (activeTool === 'sponge') applySpongeStamp(layer, pt.x, pt.y, !e.altKey);
+    else if (activeTool === 'smudge') applySmudgeMove(layer, lastPt.x, lastPt.y, pt.x, pt.y);
+    else if (activeTool === 'blur') applyLocalBlurAt(layer, pt.x, pt.y);
+    else if (activeTool === 'clone') applyCloneMove(layer, lastPt.x, lastPt.y, pt.x, pt.y);
+    else if (activeTool === 'gradient') previewGrad = { x1: startPt.x, y1: startPt.y, x2: pt.x, y2: pt.y };
+    else if (activeTool === 'crop') cropRect = { x: Math.min(startPt.x, pt.x), y: Math.min(startPt.y, pt.y), w: Math.abs(pt.x - startPt.x), h: Math.abs(pt.y - startPt.y) };
+    else if (activeTool === 'rect' || activeTool === 'circle' || activeTool === 'arrow') previewShape = { x1: startPt.x, y1: startPt.y, x2: pt.x, y2: pt.y };
+    lastPt = pt;
+    requestRender();
   });
 
   window.addEventListener('mouseup', () => {
     if (!isDown) return; isDown = false;
+    endStroke();
     const layer = getActiveLayer();
     if ((activeTool === 'selRect' || activeTool === 'selEllipse') && previewSelRect) {
-      selectionMask = previewSelRect.w > 3 && previewSelRect.h > 3
-        ? (activeTool === 'selEllipse' ? createEllipseSelection(docW, docH, previewSelRect.x, previewSelRect.y, previewSelRect.w, previewSelRect.h) : createRectSelection(docW, docH, previewSelRect.x, previewSelRect.y, previewSelRect.w, previewSelRect.h))
-        : null;
-      previewSelRect = null; updateSelectionUi(); renderComposite(); return;
-    }
-    if (activeTool === 'lasso') { if (lassoPoints.length >= 3) selectionMask = createLassoSelection(docW, docH, lassoPoints); lassoPoints = []; updateSelectionUi(); renderComposite(); return; }
-    if (activeTool === 'gradient' && previewGrad && layer) {
-      const { x1, y1, x2, y2 } = previewGrad; previewGrad = null;
-      if (Math.hypot(x2 - x1, y2 - y1) > 4) {
-        pushUndo();
-        const tc = getPaintTargetCanvas(layer), lctx = tc.getContext('2d')!, before = selectionMask ? lctx.getImageData(0, 0, tc.width, tc.height).data : null;
-        lctx.save(); lctx.globalAlpha = brushOpacity / 100;
-        const grd = gradMode === 'radial' ? lctx.createRadialGradient(x1 - layer.x, y1 - layer.y, 0, x1 - layer.x, y1 - layer.y, Math.max(10, Math.hypot(x2 - x1, y2 - y1))) : lctx.createLinearGradient(x1 - layer.x, y1 - layer.y, x2 - layer.x, y2 - layer.y);
-        grd.addColorStop(0, brushColor); grd.addColorStop(1, bgColor); lctx.fillStyle = grd; lctx.fillRect(0, 0, tc.width, tc.height); lctx.restore();
-        if (before) commitLayerEditWithSelection(layer, before); updateHistogramUI();
-      }
+      const p = previewSelRect; previewSelRect = null;
+      setSelection(p.w > 3 && p.h > 3 ? (activeTool === 'selEllipse' ? createEllipseSelection : createRectSelection)(docW, docH, p.x, p.y, p.w, p.h) : null);
       renderComposite(); return;
     }
-    if (previewShape && layer) {
-      pushUndo(); const lctx = layer.canvas.getContext('2d')!; lctx.save();
-      drawShapeOnCtx(lctx, activeTool, previewShape.x1 - layer.x, previewShape.y1 - layer.y, previewShape.x2 - layer.x, previewShape.y2 - layer.y);
-      lctx.restore(); previewShape = null; renderComposite(); updateHistogramUI();
+    if (activeTool === 'lasso') { const pts = lassoPoints; lassoPoints = []; if (pts.length >= 3) setSelection(createLassoSelection(docW, docH, pts)); renderComposite(); return; }
+    if (activeTool === 'crop') { renderComposite(); return; }
+    const commitBuffer = (opacity: number, draw: (c: CanvasRenderingContext2D, w: number, h: number) => void) => {
+      pushUndo(); growLayerToDoc(layer!);
+      const tc = getPaintTargetCanvas(layer!), buf = makeLayerCanvas(tc.width, tc.height);
+      draw(buf.getContext('2d')!, tc.width, tc.height);
+      blendPaint(layer!, buf, selectionAlpha(layer!), 0, 0, tc.width, tc.height, opacity);
+    };
+    if (activeTool === 'gradient' && previewGrad && layer) {
+      const { x1, y1, x2, y2 } = previewGrad; previewGrad = null;
+      const len = Math.hypot(x2 - x1, y2 - y1);
+      if (len > 4) commitBuffer(brushOpacity / 100, (c, w, h) => {
+        const ax = x1 - layer.x, ay = y1 - layer.y;
+        const grd = gradMode === 'radial' ? c.createRadialGradient(ax, ay, 0, ax, ay, Math.max(10, len)) : c.createLinearGradient(ax, ay, x2 - layer.x, y2 - layer.y);
+        grd.addColorStop(0, paintColor(layer)); grd.addColorStop(1, paintColor(layer, bgColor)); c.fillStyle = grd; c.fillRect(0, 0, w, h);
+      });
     }
+    if (previewShape && layer) {
+      const s = previewShape; previewShape = null;
+      if (Math.hypot(s.x2 - s.x1, s.y2 - s.y1) > 3) commitBuffer(1, (c) => drawShapeOnCtx(c, activeTool, s.x1 - layer.x, s.y1 - layer.y, s.x2 - layer.x, s.y2 - layer.y, paintColor(layer)));
+    }
+    endGesture();
+    renderComposite(); updateHistogramUI();
   });
 
-  function transformAllLayers(kind: 'rotL' | 'rotR' | 'flipH' | 'flipV') {
+  type TransformKind = 'rotL' | 'rotR' | 'flipH' | 'flipV';
+  function transformCanvas(c: HTMLCanvasElement, kind: TransformKind): HTMLCanvasElement {
+    const turn = kind === 'rotL' || kind === 'rotR';
+    const nc = makeLayerCanvas(turn ? c.height : c.width, turn ? c.width : c.height), nctx = nc.getContext('2d')!;
+    if (kind === 'rotL') { nctx.translate(0, nc.height); nctx.rotate(-Math.PI / 2); }
+    else if (kind === 'rotR') { nctx.translate(nc.width, 0); nctx.rotate(Math.PI / 2); }
+    else if (kind === 'flipH') { nctx.translate(nc.width, 0); nctx.scale(-1, 1); }
+    else { nctx.translate(0, nc.height); nctx.scale(1, -1); }
+    nctx.drawImage(c, 0, 0);
+    return nc;
+  }
+
+  function transformAllLayers(kind: TransformKind) {
     if (!layers.length) return;
-    commitLiveSession(); pushUndo();
-    const newW = (kind === 'rotL' || kind === 'rotR') ? docH : docW, newH = (kind === 'rotL' || kind === 'rotR') ? docW : docH;
+    commitLiveSession(); pushUndo(false);
     for (const l of layers) {
-      const nc = makeLayerCanvas(newW, newH), nctx = nc.getContext('2d')!; nctx.save();
-      if (kind === 'rotL') { nctx.translate(0, newH); nctx.rotate(-Math.PI / 2); } else if (kind === 'rotR') { nctx.translate(newW, 0); nctx.rotate(Math.PI / 2); }
-      else if (kind === 'flipH') { nctx.translate(newW, 0); nctx.scale(-1, 1); } else if (kind === 'flipV') { nctx.translate(0, newH); nctx.scale(1, -1); }
-      nctx.drawImage(l.canvas, l.x, l.y); nctx.restore(); l.canvas = nc; l.x = 0; l.y = 0;
+      const { x, y } = l, right = docW - x - l.canvas.width, bottom = docH - y - l.canvas.height;
+      l.canvas = transformCanvas(l.canvas, kind);
+      if (l.maskCanvas) l.maskCanvas = transformCanvas(l.maskCanvas, kind);
+      if (kind === 'rotL') { l.x = y; l.y = right; } else if (kind === 'rotR') { l.x = bottom; l.y = x; }
+      else if (kind === 'flipH') l.x = right; else l.y = bottom;
     }
-    docW = newW; docH = newH; selectionMask = null; updateSelectionUi();
-    $<HTMLInputElement>('#pvOutW').value = String(docW); $<HTMLInputElement>('#pvOutH').value = String(docH);
-    const defaultMime = /\.(jpe?g)$/i.test(currentName) ? 'image/jpeg' : /\.webp$/i.test(currentName) ? 'image/webp' : 'image/png';
-    const outFmtEl = root.querySelector<HTMLSelectElement>('#pvOutFmt');
-    const vFmtEl = root.querySelector<HTMLSelectElement>('#pvViewerOutFmt');
-    if (outFmtEl) outFmtEl.value = defaultMime;
-    if (vFmtEl) vFmtEl.value = defaultMime;
-    updateExportEstimate();
+    if (baseOriginalCanvas) baseOriginalCanvas = transformCanvas(baseOriginalCanvas, kind);
+    if (kind === 'rotL' || kind === 'rotR') [docW, docH] = [docH, docW];
+    selectionMask = null; cropRect = null; cloneSrc = null; updateSelectionUi();
+    syncOutputSize();
     renderComposite(); updateHistogramUI();
   }
 
   $('#pvApplyCropBtn').addEventListener('click', () => {
     if (!cropRect || cropRect.w < 12 || cropRect.h < 12) return showToast('Tracez d’abord un rectangle.');
-    commitLiveSession(); pushUndo();
-    const nw = Math.round(cropRect.w), nh = Math.round(cropRect.h), ox = Math.round(cropRect.x), oy = Math.round(cropRect.y);
-    for (const l of layers) { const nc = makeLayerCanvas(nw, nh); nc.getContext('2d')!.drawImage(l.canvas, ox - l.x, oy - l.y, nw, nh, 0, 0, nw, nh); l.canvas = nc; l.x = 0; l.y = 0; }
-    docW = nw; docH = nh; cropRect = null; selectionMask = null; updateSelectionUi();
-    $<HTMLInputElement>('#pvOutW').value = String(docW); $<HTMLInputElement>('#pvOutH').value = String(docH);
-    const defaultMime = /\.(jpe?g)$/i.test(currentName) ? 'image/jpeg' : /\.webp$/i.test(currentName) ? 'image/webp' : 'image/png';
-    const outFmtEl = root.querySelector<HTMLSelectElement>('#pvOutFmt');
-    const vFmtEl = root.querySelector<HTMLSelectElement>('#pvViewerOutFmt');
-    if (outFmtEl) outFmtEl.value = defaultMime;
-    if (vFmtEl) vFmtEl.value = defaultMime;
-    updateExportEstimate();
-    setTool('move'); renderComposite(); updateHistogramUI(); showToast(`Image recadrée à ${docW} × ${docH} px`);
-  });
-  $('#pvCancelCropBtn').addEventListener('click', () => { cropRect = null; setTool('move'); });
+    const ox = Math.round(cropRect.x), oy = Math.round(cropRect.y);
+    const nw = Math.min(docW, Math.round(cropRect.x + cropRect.w)) - ox, nh = Math.min(docH, Math.round(cropRect.y + cropRect.h)) - oy;
+    commitLiveSession(); pushUndo(false);
+    const cut = (c: HTMLCanvasElement, x: number, y: number, fill = '') => {
+      const nc = makeLayerCanvas(nw, nh), nctx = nc.getContext('2d')!;
+      if (fill) { nctx.fillStyle = fill; nctx.fillRect(0, 0, nw, nh); }
+      nctx.drawImage(c, x - ox, y - oy);
+      return nc;
+    };
+    for (const l of layers) {
+      l.canvas = cut(l.canvas, l.x, l.y);
+      if (l.maskCanvas) l.maskCanvas = cut(l.maskCanvas, l.x, l.y, '#ffffff');
+      l.x = 0; l.y = 0;
+    }
+    if (baseOriginalCanvas) baseOriginalCanvas = cut(baseOriginalCanvas, 0, 0);
+    docW = nw; docH = nh; selectionMask = null; cloneSrc = null; updateSelectionUi();
+    syncOutputSize();
+    setTool('move'); updateHistogramUI(); showToast(`Image recadrée à ${docW} × ${docH} px`);
+  });  $('#pvCancelCropBtn').addEventListener('click', () => { cropRect = null; setTool('move'); });
 
   root.querySelectorAll<HTMLButtonElement>('.ps-tbtn').forEach((b) => b.addEventListener('click', () => setTool((b.dataset.tool || 'brush') as ToolId)));
   $('#psColor').addEventListener('input', (e) => { brushColor = (e.target as HTMLInputElement).value; });
@@ -1724,19 +2160,23 @@ export function mountPhotoViewer(
   $('#psAutoCutoutTopBtn').addEventListener('click', runAutoCutout);
   $('#psAutoCutoutPaneBtn').addEventListener('click', runAutoCutout);
 
-  $('#psSelGrowBtn').addEventListener('click', () => { if (selectionMask) { selectionMask = growSelection(selectionMask, 3); renderComposite(); } });
-  $('#psSelInvBtn').addEventListener('click', () => { if (selectionMask) { selectionMask = invertSelection(selectionMask); renderComposite(); } });
+  $('#psSelGrowBtn').addEventListener('click', () => { if (selectionMask) { selectionMask = growSelection(selectionMask, 3); updateSelectionUi(); renderComposite(); } });
+  $('#psSelInvBtn').addEventListener('click', () => { if (selectionMask) { setSelection(invertSelection(selectionMask)); renderComposite(); } });
   $('#psSelFeatherBtn').addEventListener('click', () => { if (selectionMask) { selectionMask = featherSelection(selectionMask, 6); renderComposite(); showToast('Contours adoucis (6px).'); } });
   $('#psSelDelBtn').addEventListener('click', () => {
-    const l = getActiveLayer(); if (!selectionMask || !l) return; pushUndo();
+    commitLiveSession();
+    const l = getActiveLayer(), sel = l && layerSelection(l); if (!l || !sel) return;
+    if (!boundsOf(sel)) return showToast('La sélection est en dehors du calque actif.');
+    pushUndo();
     const lctx = l.canvas.getContext('2d')!, img = lctx.getImageData(0, 0, l.canvas.width, l.canvas.height);
-    for (let p = 0; p < selectionMask.data.length; p++) if (selectionMask.data[p] > 0) img.data[p * 4 + 3] = Math.round(img.data[p * 4 + 3] * (1 - selectionMask.data[p] / 255));
+    for (let p = 0; p < sel.data.length; p++) if (sel.data[p] > 0) img.data[p * 4 + 3] = Math.round(img.data[p * 4 + 3] * (1 - sel.data[p] / 255));
     lctx.putImageData(img, 0, 0); renderComposite(); updateHistogramUI();
   });
   $('#psSelClearBtn').addEventListener('click', () => { selectionMask = null; updateSelectionUi(); renderComposite(); });
 
   // ALL STUDIO ADJUSTMENTS UPDATE LIVE ON INPUT!
   $('#psLiveResetAllBtn').addEventListener('click', () => {
+    cancelAnimationFrame(liveRaf); liveRaf = 0;
     if (liveSession) {
       const l = getActiveLayer();
       if (l && liveSession.layerId === l.id) {
@@ -1795,34 +2235,53 @@ export function mountPhotoViewer(
     window.addEventListener('mouseup', () => { dragPt = null; });
   })();
 
-  $('#gtCenterBtn').addEventListener('click', () => { const l = getActiveLayer(); if (l) { pushUndo(); l.x = 0; l.y = 0; renderComposite(); } });
+  /** Box around what is actually drawn on the layer (its canvas is usually as large as the document). */
+  function contentBounds(l: Layer) {
+    const b = getAlphaBounds(l.canvas.getContext('2d')!.getImageData(0, 0, l.canvas.width, l.canvas.height).data, l.canvas.width, l.canvas.height);
+    if (!b) showToast('Ce calque est vide.');
+    return b;
+  }
+  $('#gtCenterBtn').addEventListener('click', () => {
+    commitLiveSession();
+    const l = getActiveLayer(), b = l && contentBounds(l); if (!l || !b) return;
+    pushUndo(false); l.x = Math.round((docW - b.w) / 2 - b.x); l.y = Math.round((docH - b.h) / 2 - b.y); renderComposite();
+  });
   $('#gtFitCanvasBtn').addEventListener('click', () => {
-    const l = getActiveLayer(); if (!l) return;
-    commitLiveSession(); pushUndo();
-    const nc = makeLayerCanvas(docW, docH); nc.getContext('2d')!.drawImage(l.canvas, 0, 0, docW, docH);
-    l.canvas = nc; l.x = 0; l.y = 0; renderComposite();
+    commitLiveSession();
+    const l = getActiveLayer(), b = l && contentBounds(l); if (!l || !b) return;
+    pushUndo(false);
+    const k = Math.min(docW / b.w, docH / b.h), dw = Math.round(b.w * k), dh = Math.round(b.h * k);
+    const fit = (c: HTMLCanvasElement, fill = '') => {
+      const nc = makeLayerCanvas(docW, docH), nctx = nc.getContext('2d')!;
+      if (fill) { nctx.fillStyle = fill; nctx.fillRect(0, 0, docW, docH); }
+      nctx.imageSmoothingQuality = 'high';
+      nctx.drawImage(c, b.x, b.y, b.w, b.h, Math.round((docW - dw) / 2), Math.round((docH - dh) / 2), dw, dh);
+      return nc;
+    };
+    l.canvas = fit(l.canvas); if (l.maskCanvas) l.maskCanvas = fit(l.maskCanvas, '#ffffff');
+    l.x = 0; l.y = 0; renderComposite();
   });
 
   root.querySelectorAll<HTMLButtonElement>('[data-gflt]').forEach((b) => {
     b.addEventListener('click', () => {
       const f = b.dataset.gflt!;
-      if (f === 'gblur') applyGimpFilterToActiveLayer((d, w, h) => applyGaussianBlur(d, w, h, 3, selectionMask), 'Flou Gaussien');
-      else if (f === 'motion') applyGimpFilterToActiveLayer((d, w, h) => applyMotionBlur(d, w, h, 14, 0, selectionMask), 'Flou directionnel');
-      else if (f === 'radial') applyGimpFilterToActiveLayer((d, w, h) => applyRadialBlur(d, w, h, 12, selectionMask), 'Flou Radial');
-      else if (f === 'sharpen') applyGimpFilterToActiveLayer((d, w, h) => applyUnsharpMask(d, w, h, 1.3, 2, selectionMask), 'Netteté');
-      else if (f === 'highpass') applyGimpFilterToActiveLayer((d, w, h) => applyHighPass(d, w, h, 4, selectionMask), 'Passe-Haut');
-      else if (f === 'bloom') applyGimpFilterToActiveLayer((d, w, h) => applyBloomGlow(d, w, h, 0.55, selectionMask), 'Bloom / Lueur');
-      else if (f === 'oil') applyGimpFilterToActiveLayer((d, w, h) => applyOilPaint(d, w, h, 3, selectionMask), 'Peinture Huile');
-      else if (f === 'halftone') applyGimpFilterToActiveLayer((d, w, h) => applyHalftone(d, w, h, 8, selectionMask), 'Trame Halftone');
-      else if (f === 'chroma') applyGimpFilterToActiveLayer((d, w, h) => applyChromaticAberration(d, w, h, 6, selectionMask), 'Aberration chromatique');
-      else if (f === 'emboss') applyGimpFilterToActiveLayer((d, w, h) => applyEmboss(d, w, h, selectionMask), 'Estampage / Relief');
-      else if (f === 'edge') applyGimpFilterToActiveLayer((d, w, h) => applyEdgeDetect(d, w, h, selectionMask), 'Contours Sobel');
-      else if (f === 'pixelate') applyGimpFilterToActiveLayer((d, w, h) => applyPixelate(d, w, h, 12, selectionMask), 'Pixelliser');
-      else if (f === 'noise') applyGimpFilterToActiveLayer((d) => applyNoise(d, 26, true, selectionMask), 'Grain / Bruit');
-      else if (f === 'posterize') applyGimpFilterToActiveLayer((d) => applyPosterize(d, 5, selectionMask), 'Postériser');
-      else if (f === 'threshold') applyGimpFilterToActiveLayer((d) => applyThreshold(d, 128, selectionMask), 'Seuil N&B');
-      else if (f === 'desat') applyGimpFilterToActiveLayer((d) => applyDesaturate(d, 'luminance', selectionMask), 'Désaturer');
-      else if (f === 'invert') applyGimpFilterToActiveLayer((d) => applyInvert(d, selectionMask), 'Inverser');
+      if (f === 'gblur') applyGimpFilterToActiveLayer((d, w, h, sel) => applyGaussianBlur(d, w, h, 3, sel), 'Flou Gaussien');
+      else if (f === 'motion') applyGimpFilterToActiveLayer((d, w, h, sel) => applyMotionBlur(d, w, h, 14, 0, sel), 'Flou directionnel');
+      else if (f === 'radial') applyGimpFilterToActiveLayer((d, w, h, sel) => applyRadialBlur(d, w, h, 12, sel), 'Flou Radial');
+      else if (f === 'sharpen') applyGimpFilterToActiveLayer((d, w, h, sel) => applyUnsharpMask(d, w, h, 1.3, 2, sel), 'Netteté');
+      else if (f === 'highpass') applyGimpFilterToActiveLayer((d, w, h, sel) => applyHighPass(d, w, h, 4, sel), 'Passe-Haut');
+      else if (f === 'bloom') applyGimpFilterToActiveLayer((d, w, h, sel) => applyBloomGlow(d, w, h, 0.55, sel), 'Bloom / Lueur');
+      else if (f === 'oil') applyGimpFilterToActiveLayer((d, w, h, sel) => applyOilPaint(d, w, h, 3, sel), 'Peinture Huile');
+      else if (f === 'halftone') applyGimpFilterToActiveLayer((d, w, h, sel) => applyHalftone(d, w, h, 8, sel), 'Trame Halftone');
+      else if (f === 'chroma') applyGimpFilterToActiveLayer((d, w, h, sel) => applyChromaticAberration(d, w, h, 6, sel), 'Aberration chromatique');
+      else if (f === 'emboss') applyGimpFilterToActiveLayer((d, w, h, sel) => applyEmboss(d, w, h, sel), 'Estampage / Relief');
+      else if (f === 'edge') applyGimpFilterToActiveLayer((d, w, h, sel) => applyEdgeDetect(d, w, h, sel), 'Contours Sobel');
+      else if (f === 'pixelate') applyGimpFilterToActiveLayer((d, w, h, sel) => applyPixelate(d, w, h, 12, sel), 'Pixelliser');
+      else if (f === 'noise') applyGimpFilterToActiveLayer((d, _w, _h, sel) => applyNoise(d, 26, true, sel), 'Grain / Bruit');
+      else if (f === 'posterize') applyGimpFilterToActiveLayer((d, _w, _h, sel) => applyPosterize(d, 5, sel), 'Postériser');
+      else if (f === 'threshold') applyGimpFilterToActiveLayer((d, _w, _h, sel) => applyThreshold(d, 128, sel), 'Seuil N&B');
+      else if (f === 'desat') applyGimpFilterToActiveLayer((d, _w, _h, sel) => applyDesaturate(d, 'luminance', sel), 'Désaturer');
+      else if (f === 'invert') applyGimpFilterToActiveLayer((d, _w, _h, sel) => applyInvert(d, sel), 'Inverser');
     });
   });
 
@@ -1830,9 +2289,10 @@ export function mountPhotoViewer(
     commitLiveSession(); const l = getActiveLayer(); if (!l) return; pushUndo();
     const mc = makeLayerCanvas(l.canvas.width, l.canvas.height), mctx = mc.getContext('2d')!;
     mctx.fillStyle = '#ffffff'; mctx.fillRect(0, 0, mc.width, mc.height);
-    if (selectionMask) {
+    const sel = layerSelection(l);
+    if (sel) {
       const img = mctx.getImageData(0, 0, mc.width, mc.height);
-      for (let p = 0; p < selectionMask.data.length; p++) { const v = selectionMask.data[p]; img.data[p * 4] = v; img.data[p * 4 + 1] = v; img.data[p * 4 + 2] = v; }
+      for (let p = 0; p < sel.data.length; p++) { const v = sel.data[p]; img.data[p * 4] = v; img.data[p * 4 + 1] = v; img.data[p * 4 + 2] = v; }
       mctx.putImageData(img, 0, 0);
     }
     l.maskCanvas = mc; l.maskEnabled = true; l.editingMask = true;
@@ -1840,25 +2300,29 @@ export function mountPhotoViewer(
     renderLayersPanel(); renderComposite(); showToast('Masque créé ! Peignez en noir pour masquer, blanc pour révéler.');
   });
   $('#psApplyMaskBtn').addEventListener('click', () => {
-    const l = getActiveLayer(); if (!l || !l.maskCanvas) return; pushUndo();
-    l.canvas = renderMaskedLayer(l); l.maskCanvas = undefined; l.editingMask = false;
+    commitLiveSession();
+    const l = getActiveLayer(); if (!l || !l.maskCanvas) return; pushUndo(false);
+    // Only the mask: shadow, outline and glow stay editable layer effects.
+    l.canvas = bakeMask(l); l.maskCanvas = undefined; l.editingMask = false;
     renderLayersPanel(); renderComposite();
   });
   $('#psLockAlpha').addEventListener('change', (e) => { const l = getActiveLayer(); if (l) l.lockAlpha = (e.target as HTMLInputElement).checked; });
   $('#psEditMaskChk').addEventListener('change', (e) => { const l = getActiveLayer(); if (!l || !l.maskCanvas) return; l.editingMask = (e.target as HTMLInputElement).checked; renderLayersPanel(); });
-  const updFx = (fn: (s: LayerStyleFx) => void) => { const l = getActiveLayer(); if (!l) return; fn(l.styles); renderComposite(); };
+  const updFx = (fn: (s: LayerStyleFx) => void) => { if (!getActiveLayer()) return; commitLiveSession(); beginGesture(); fn(getActiveLayer()!.styles); requestRender(); };
+
   $('#fxShadow').addEventListener('change', (e) => updFx((s) => { s.shadowEnabled = (e.target as HTMLInputElement).checked; }));
   $('#fxShadowCol').addEventListener('input', (e) => updFx((s) => { s.shadowColor = (e.target as HTMLInputElement).value; }));
   $('#fxStroke').addEventListener('change', (e) => updFx((s) => { s.strokeEnabled = (e.target as HTMLInputElement).checked; }));
   $('#fxStrokeCol').addEventListener('input', (e) => updFx((s) => { s.strokeColor = (e.target as HTMLInputElement).value; }));
   $('#fxGlow').addEventListener('change', (e) => updFx((s) => { s.glowEnabled = (e.target as HTMLInputElement).checked; }));
   $('#fxGlowCol').addEventListener('input', (e) => updFx((s) => { s.glowColor = (e.target as HTMLInputElement).value; }));
+  ['#fxShadow', '#fxStroke', '#fxGlow', '#fxShadowCol', '#fxStrokeCol', '#fxGlowCol'].forEach((id) => $(id).addEventListener('change', endGesture));
 
   $('#psQuickTextBtn').addEventListener('click', () => { if (!docW) createBlankDoc(1280, 720, '#0f172a'); const txt = prompt('Texte du titre :', 'MON TITRE'); if (txt && txt.trim()) addStyledTextLayer(txt.trim(), docW / 2, docH / 2); });
-  root.querySelectorAll<HTMLButtonElement>('[data-tpl]').forEach((b) => b.addEventListener('click', () => { const [tw, th] = (b.dataset.tpl || '1400x1400').split('x').map(Number); createBlankDoc(tw, th, '#ffffff'); }));
+  root.querySelectorAll<HTMLButtonElement>('[data-tpl]').forEach((b) => b.addEventListener('click', () => { const [tw, th] = (b.dataset.tpl || '1400x1400').split('x').map(Number); void newDocByUser(tw, th); }));
   root.querySelectorAll<HTMLButtonElement>('[data-bggrad]').forEach((b) => {
     b.addEventListener('click', () => {
-      if (!docW) createBlankDoc(1280, 720, '#0f172a'); commitLiveSession(); pushUndo();
+      if (!docW) createBlankDoc(1280, 720, '#0f172a'); commitLiveSession(); pushUndo(false);
       const cols = (b.dataset.bggrad || '#0f172a,#4f46e5,#06b6d4').split(','), c = makeLayerCanvas(docW, docH), lctx = c.getContext('2d')!;
       const g = lctx.createLinearGradient(0, 0, docW, docH); g.addColorStop(0, cols[0]); g.addColorStop(0.55, cols[1] || cols[0]); g.addColorStop(1, cols[2] || cols[1] || cols[0]);
       lctx.fillStyle = g; lctx.fillRect(0, 0, docW, docH); layerSeq++;
@@ -1880,50 +2344,95 @@ export function mountPhotoViewer(
     });
   });
 
-  $('#psAddLayerBtn').addEventListener('click', () => { commitLiveSession(); if (!docW) createBlankDoc(1280, 720, '#ffffff'); pushUndo(); layerSeq++; const nl: Layer = { id: 'l_' + layerSeq, name: `Calque ${layerSeq}`, canvas: makeLayerCanvas(docW, docH), maskEnabled: true, editingMask: false, lockAlpha: false, locked: false, styles: defaultLayerStyle(), x: 0, y: 0, visible: true, opacity: 100, blend: 'source-over' }; layers.push(nl); activeLayerId = nl.id; renderLayersPanel(); });
+  $('#psAddLayerBtn').addEventListener('click', () => { commitLiveSession(); if (!docW) createBlankDoc(1280, 720, '#ffffff'); pushUndo(false); layerSeq++; const nl: Layer = { id: 'l_' + layerSeq, name: `Calque ${layerSeq}`, canvas: makeLayerCanvas(docW, docH), maskEnabled: true, editingMask: false, lockAlpha: false, locked: false, styles: defaultLayerStyle(), x: 0, y: 0, visible: true, opacity: 100, blend: 'source-over' }; layers.push(nl); activeLayerId = nl.id; renderLayersPanel(); });
   $('#psImportImgLayerBtn').addEventListener('click', async () => {
+    const im = new Image();
+    let f: FileReadDto;
+    try {
+      const picked = await rustApi.pickFile([{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg'] }]); if (!picked.length) return;
+      f = await rustApi.readFileDirect(picked[0]);
+      if (!f.base64) throw new Error('fichier vide ou trop volumineux (plus de 80 Mo).');
+      await new Promise<void>((res, rej) => { im.onload = () => res(); im.onerror = () => rej(new Error('image illisible.')); im.src = `data:${extToMime(f.name)};base64,${f.base64}`; });
+    } catch (e: any) { return showToast('Import impossible : ' + (e?.message || e)); }
     commitLiveSession(); if (!docW) createBlankDoc(1280, 720, '#ffffff');
-    const picked = await rustApi.pickFile([{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg'] }]); if (!picked.length) return;
-    const f = await rustApi.readFileDirect(picked[0]), im = new Image();
-    await new Promise<void>((res, rej) => { im.onload = () => res(); im.onerror = () => rej(); im.src = `data:${extToMime(f.name)};base64,${f.base64}`; });
-    pushUndo(); layerSeq++;
+    pushUndo(false); layerSeq++;
     const lc = makeLayerCanvas(docW, docH), scale = Math.min(1, (docW * 0.65) / im.naturalWidth, (docH * 0.65) / im.naturalHeight);
     const dw = Math.round(im.naturalWidth * scale), dh = Math.round(im.naturalHeight * scale);
+    lc.getContext('2d')!.imageSmoothingQuality = 'high';
     lc.getContext('2d')!.drawImage(im, Math.round((docW - dw) / 2), Math.round((docH - dh) / 2), dw, dh);
     const nl: Layer = { id: 'l_' + layerSeq, name: `🖼️ ${f.name.slice(0, 16)}`, canvas: lc, maskEnabled: true, editingMask: false, lockAlpha: false, locked: false, styles: defaultLayerStyle(), x: 0, y: 0, visible: true, opacity: 100, blend: 'source-over' };
     layers.push(nl); activeLayerId = nl.id; renderLayersPanel(); renderComposite(); setTool('move');
   });
-  $('#psDupLayerBtn').addEventListener('click', () => { commitLiveSession(); const l = getActiveLayer(); if (!l) return; pushUndo(); layerSeq++; const c = makeLayerCanvas(l.canvas.width, l.canvas.height); c.getContext('2d')!.drawImage(l.canvas, 0, 0); const copy: Layer = { ...l, id: 'l_' + layerSeq, name: `${l.name} (copie)`, canvas: c, styles: { ...l.styles }, x: l.x + 16, y: l.y + 16 }; layers.push(copy); activeLayerId = copy.id; renderLayersPanel(); renderComposite(); });
+  $('#psDupLayerBtn').addEventListener('click', () => { commitLiveSession(); const l = getActiveLayer(); if (!l) return; pushUndo(false); layerSeq++; const copy: Layer = { ...l, id: 'l_' + layerSeq, name: `${l.name} (copie)`, canvas: cloneCanvas(l.canvas), maskCanvas: l.maskCanvas && cloneCanvas(l.maskCanvas), styles: { ...l.styles }, x: l.x + 16, y: l.y + 16 }; layers.push(copy); activeLayerId = copy.id; renderLayersPanel(); renderComposite(); });
   $('#psMergeDownBtn').addEventListener('click', () => {
     commitLiveSession(); const idx = layers.findIndex((x) => x.id === activeLayerId); if (idx <= 0) return showToast('Aucun calque en dessous.');
-    pushUndo(); const top = layers[idx], bot = layers[idx - 1], bctx = bot.canvas.getContext('2d')!;
-    bctx.save(); bctx.globalAlpha = top.opacity / 100; bctx.globalCompositeOperation = top.blend; bctx.drawImage(renderMaskedLayer(top), 0, 0); bctx.restore();
+    const top = layers[idx], bot = layers[idx - 1];
+    if (!top.visible || !bot.visible) return showToast('Affichez les deux calques avant de les fusionner.');
+    pushUndo(false);
+    // Bake both as they look (position, opacity, mask, effects); the result keeps the blend mode of the lower one.
+    const merged = makeLayerCanvas(docW, docH), mctx = merged.getContext('2d')!;
+    drawLayer(mctx, bot, 'source-over'); drawLayer(mctx, top);
+    bot.canvas = merged; bot.maskCanvas = undefined; bot.editingMask = false; bot.styles = defaultLayerStyle();
+    bot.x = 0; bot.y = 0; bot.opacity = 100;
     layers.splice(idx, 1); activeLayerId = bot.id; renderLayersPanel(); renderComposite();
   });
   $('#psFlattenBtn').addEventListener('click', () => {
-    commitLiveSession(); if (layers.length <= 1) return; pushUndo();
+    commitLiveSession(); if (layers.length <= 1) return; pushUndo(false);
     const flat = makeLayerCanvas(docW, docH); renderComposite(flat, false);
     layers = [{ id: 'l_flat', name: 'Image aplatie', canvas: flat, maskEnabled: true, editingMask: false, lockAlpha: false, locked: false, styles: defaultLayerStyle(), x: 0, y: 0, visible: true, opacity: 100, blend: 'source-over' }];
     activeLayerId = 'l_flat'; resetGlobalAdj(); renderLayersPanel(); renderComposite();
   });
-  blendSel.addEventListener('change', () => { const l = getActiveLayer(); if (l) { l.blend = blendSel.value as GlobalCompositeOperation; renderComposite(); } });
-  $('#psLayerOp').addEventListener('input', (e) => { const l = getActiveLayer(); if (l) { l.opacity = Number((e.target as HTMLInputElement).value); $('#psLayerOpVal').textContent = `${l.opacity}%`; renderComposite(); } });
+  blendSel.addEventListener('change', () => { commitLiveSession(); const l = getActiveLayer(); if (l) { pushUndo(false); l.blend = blendSel.value as GlobalCompositeOperation; renderComposite(); } });
+  $('#psLayerOp').addEventListener('input', (e) => { commitLiveSession(); const l = getActiveLayer(); if (l) { beginGesture(); l.opacity = Number((e.target as HTMLInputElement).value); $('#psLayerOpVal').textContent = `${l.opacity}%`; requestRender(); } });
+  $('#psLayerOp').addEventListener('change', endGesture);
 
   async function savePhotoProject() {
     if (!docW) return showToast('Aucun document ouvert.');
-    const json = serializeImgProject(exportProjectObject()), blob = new Blob([json], { type: 'application/json' });
-    await downloadBlob(blob, `${(currentName || 'montage').replace(/\.[^.]+$/, '')}.toolityy-img`);
+    commitLiveSession();
+    try {
+      const rev = docRev, fileName = `${(currentName || 'montage').replace(/\.[^.]+$/, '')}.toolityy-img`;
+      const json = serializeImgProject(await exportProjectObject());
+      if (isTauriRuntime()) {
+        let outPath = await rustApi.saveFilePath(fileName, [{ name: 'Projet photo Toolityy', extensions: ['toolityy-img'] }]);
+        if (!outPath) return;
+        if (!/\.toolityy-img$/i.test(outPath)) outPath += '.toolityy-img';
+        await rustApi.writeBase64File(outPath, bytesToBase64(new TextEncoder().encode(json)));
+        showToast(`Projet enregistré : ${outPath.split(/[\\/]/).pop()}`);
+      } else {
+        if (await downloadBlob(new Blob([json], { type: 'application/json' }), fileName) === false) return;
+      }
+      if (rev !== docRev) return;
+      dirty = false;
+      clearTimeout(autosaveTimer);
+      showRecoverButtons(false);
+      await rustApi.storeSet(AUTOSAVE_PHOTO_KEY, '').catch(() => {});
+    } catch (e: any) {
+      showToast('Le projet n’a pas pu être enregistré : ' + (e?.message || e));
+    }
   }
   async function pickPhoto() {
-    const picked = await rustApi.pickFile([{ name: 'Photos & Projets Toolityy', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg', 'ico', 'avif', 'toolityy-img'] }]);
+    const picked = await rustApi.pickFile([{ name: 'Photos & Projets Toolityy', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg', 'ico', 'avif', 'tif', 'tiff', 'tga', 'toolityy-img'] }]);
     if (picked.length) await loadPath(picked[0], true);
   }
-  function step(delta: number) { if (siblings.length <= 1) return; sibIndex = (sibIndex + delta + siblings.length) % siblings.length; loadPath(siblings[sibIndex].path, false); }
+  async function step(delta: number) {
+    if (siblings.length <= 1) return;
+    // After an unreadable photo, continue from it rather than trying it again and again.
+    const next = ((navIndex >= 0 ? navIndex : sibIndex) + delta + siblings.length) % siblings.length;
+    if (!(await loadPath(siblings[next].path, false)) && loadFailed) navIndex = next;
+  }
 
   $('#pvOpenBtn').addEventListener('click', pickPhoto); $('#pvEmptyOpenBtn').addEventListener('click', pickPhoto);
   $('#pvSaveProjBtn').addEventListener('click', savePhotoProject); $('#pvSaveProjBtn2').addEventListener('click', savePhotoProject);
-  $('#pvRecoverAutoBtn').addEventListener('click', async () => { const raw = await rustApi.storeGet<string>(AUTOSAVE_PHOTO_KEY, ''); if (raw) { await loadProjectJson(raw); showToast('Session récupérée !'); } });
-  $('#pvNewDocBtn').addEventListener('click', () => createBlankDoc(1280, 720, '#ffffff')); $('#pvEmptyStudioBtn').addEventListener('click', () => createBlankDoc(1280, 720, '#ffffff'));
+  const recoverAutosave = async () => {
+    if (!(await confirmDiscard())) return;
+    try {
+      const raw = await rustApi.storeGet<string>(AUTOSAVE_PHOTO_KEY, '');
+      if (!raw) return showToast('Aucun montage à récupérer.');
+      if (await loadProjectJson(raw, null)) { dirty = true; showToast('Session récupérée !'); }
+    } catch (e: any) { showToast('Récupération impossible : ' + (e?.message || e)); }
+  };
+  $('#pvRecoverAutoBtn').addEventListener('click', recoverAutosave); $('#lrTopRecoverBtn').addEventListener('click', recoverAutosave);
+  $('#pvNewDocBtn').addEventListener('click', () => newDocByUser()); $('#pvEmptyStudioBtn').addEventListener('click', () => newDocByUser());
   $('#pvEnterStudioBtn').addEventListener('click', () => setViewMode('studio')); $('#pvEnterStudioSideBtn').addEventListener('click', () => setViewMode('studio'));
   $('#pvExitStudioBtn').addEventListener('click', () => setViewMode('viewer'));
   $('#pvUndoBtn').addEventListener('click', doUndo); $('#pvRedoBtn').addEventListener('click', doRedo);
@@ -1965,7 +2474,8 @@ export function mountPhotoViewer(
   })();
   $('#pvRotL').addEventListener('click', () => transformAllLayers('rotL')); $('#pvRotR').addEventListener('click', () => transformAllLayers('rotR'));
   $('#pvFlipH').addEventListener('click', () => transformAllLayers('flipH')); $('#pvFlipV').addEventListener('click', () => transformAllLayers('flipV'));
-  $('#pvResetAdjBtn').addEventListener('click', resetGlobalAdj); $('#pvViewerResetBtn').addEventListener('click', resetGlobalAdj);
+  const resetAdjByUser = () => { pushUndo(false); resetGlobalAdj(); };
+  $('#pvResetAdjBtn').addEventListener('click', resetAdjByUser); $('#pvViewerResetBtn').addEventListener('click', resetAdjByUser);
   $('#pvViewerCropBtn').addEventListener('click', () => { setViewMode('studio'); setTool('crop'); });
 
   const cmp = $('#pvCompareBtn');
@@ -1973,18 +2483,19 @@ export function mountPhotoViewer(
   cmp.addEventListener('mouseup', () => { showOriginal = false; renderComposite(); });
   cmp.addEventListener('mouseleave', () => { if (showOriginal) { showOriginal = false; renderComposite(); } });
 
-  root.querySelectorAll<HTMLButtonElement>('[data-pp]').forEach((b) => b.addEventListener('click', () => { const p = PHOTO_PRESETS[b.dataset.pp || 'orig']; if (!p) return; brightness = p.bri; contrast = p.con; saturate = p.sat; sepia = p.sep; grayscale = p.gray; hue = p.hue; vignette = p.vig; blurPx = p.blur; syncSliders(); renderComposite(); }));
-  const bindSlider = (id: string, setter: (v: number) => void) => root.querySelector<HTMLInputElement>(id)?.addEventListener('input', (e) => { setter(Number((e.target as HTMLInputElement).value)); syncSliders(); renderComposite(); });
+  root.querySelectorAll<HTMLButtonElement>('[data-pp]').forEach((b) => b.addEventListener('click', () => { const p = PHOTO_PRESETS[b.dataset.pp || 'orig']; if (!p) return; pushUndo(false); if (b.dataset.pp === 'orig') invert = 0; brightness = p.bri; contrast = p.con; saturate = p.sat; sepia = p.sep; grayscale = p.gray; hue = p.hue; vignette = p.vig; blurPx = p.blur; syncSliders(); renderComposite(); }));
+  const bindSlider = (id: string, setter: (v: number) => void) => root.querySelector<HTMLInputElement>(id)?.addEventListener('input', (e) => { beginGesture(); setter(Number((e.target as HTMLInputElement).value)); syncSliders(); requestRender(); });
+  ['#pvBri', '#pvBriV', '#pvCon', '#pvConV', '#pvSat', '#pvSatV', '#pvSep', '#pvHue', '#pvVig', '#pvVigV', '#pvBlur'].forEach((id) => root.querySelector(id)?.addEventListener('change', endGesture));
   bindSlider('#pvBri', (v) => (brightness = v)); bindSlider('#pvBriV', (v) => (brightness = v)); bindSlider('#pvCon', (v) => (contrast = v)); bindSlider('#pvConV', (v) => (contrast = v));
   bindSlider('#pvSat', (v) => (saturate = v)); bindSlider('#pvSatV', (v) => (saturate = v)); bindSlider('#pvSep', (v) => (sepia = v)); bindSlider('#pvHue', (v) => (hue = v));
   bindSlider('#pvVig', (v) => (vignette = v)); bindSlider('#pvVigV', (v) => (vignette = v)); bindSlider('#pvBlur', (v) => (blurPx = v));
-  $('#pvInv').addEventListener('change', (e) => { invert = (e.target as HTMLInputElement).checked ? 100 : 0; renderComposite(); });
+  $('#pvInv').addEventListener('change', (e) => { pushUndo(false); invert = (e.target as HTMLInputElement).checked ? 100 : 0; renderComposite(); });
 
   function updateExportEstimate() {
     if (!docW || !docH) return;
     const fmt = $<HTMLSelectElement>('#pvOutFmt').value;
-    if (fmt === 'application/pdf') { $('#pvOutEstSize').textContent = 'Format PDF vectoriel/image'; return; }
-    const tw = Math.max(16, Number($<HTMLInputElement>('#pvOutW').value) || docW), th = Math.max(16, Number($<HTMLInputElement>('#pvOutH').value) || docH);
+    if (fmt === 'application/pdf') { $('#pvOutEstSize').textContent = 'PDF d’une page contenant l’image'; return; }
+    const { tw, th } = outputSize();
     const est = fmt === 'image/png' ? tw * th * 1.4 : tw * th * 0.25 * exportQuality;
     $('#pvOutEstSize').textContent = `Poids estimé : ~${fmtBytes(Math.round(est))}`;
   }
@@ -2016,72 +2527,110 @@ export function mountPhotoViewer(
     updateExportEstimate();
   });
 
-  async function exportDocument() {
-    if (!docW || !docH) return showToast('Aucune image à enregistrer.');
-    let fmt = $<HTMLSelectElement>('#pvOutFmt').value;
-    const tw = Math.max(16, Number($<HTMLInputElement>('#pvOutW').value) || docW);
-    const th = Math.max(16, Number($<HTMLInputElement>('#pvOutH').value) || docH);
-    const full = makeLayerCanvas(docW, docH); renderComposite(full, false);
-    const out = makeLayerCanvas(tw, th); out.getContext('2d')!.drawImage(full, 0, 0, tw, th);
-    const base = (currentName || 'photo').replace(/\.[^.]+$/, '');
-    const defaultExt = fmt === 'image/jpeg' ? 'jpg' : fmt === 'image/webp' ? 'webp' : fmt === 'application/pdf' ? 'pdf' : 'png';
+  $('#pvOutW').addEventListener('input', () => {
+    const v = Number($<HTMLInputElement>('#pvOutW').value);
+    if (v > 0 && docW && $<HTMLInputElement>('#pvOutLock').checked) $<HTMLInputElement>('#pvOutH').value = String(Math.max(1, Math.round((v * docH) / docW)));
+    updateExportEstimate();
+  });
+  $('#pvOutH').addEventListener('input', () => {
+    const v = Number($<HTMLInputElement>('#pvOutH').value);
+    if (v > 0 && docH && $<HTMLInputElement>('#pvOutLock').checked) $<HTMLInputElement>('#pvOutW').value = String(Math.max(1, Math.round((v * docW) / docH)));
+    updateExportEstimate();
+  });
 
-    const encodeCanvasToMime = async (targetMime: string): Promise<Blob | null> => {
-      if (targetMime === 'application/pdf' && (window as any).PDFLib) {
-        const pdf = await (window as any).PDFLib.PDFDocument.create();
-        const jpgBytes = await new Promise<ArrayBuffer>((res) => out.toBlob((b) => b!.arrayBuffer().then(res), 'image/jpeg', exportQuality));
-        const emb = await pdf.embedJpg(jpgBytes);
-        const pg = pdf.addPage([tw, th]);
-        pg.drawImage(emb, { x: 0, y: 0, width: tw, height: th });
-        return new Blob([await pdf.save()], { type: 'application/pdf' });
-      }
-      return await new Promise<Blob | null>((res) => out.toBlob(res, targetMime, exportQuality));
-    };
-
-    if (isTauriRuntime()) {
-      const allFilters = [
-        { name: 'JPEG Compressé (.jpg)', extensions: ['jpg', 'jpeg'] },
-        { name: 'WebP Ultra léger (.webp)', extensions: ['webp'] },
-        { name: 'PNG Sans perte (.png)', extensions: ['png'] },
-        { name: 'Document PDF (.pdf)', extensions: ['pdf'] },
-      ];
-      allFilters.sort((a, b) => (a.extensions.includes(defaultExt) ? -1 : b.extensions.includes(defaultExt) ? 1 : 0));
-      let outPath = await rustApi.saveFilePath(`${base}-retouche.${defaultExt}`, allFilters);
-      if (!outPath) return;
-      if (!/\.(jpe?g|png|webp|pdf)$/i.test(outPath)) {
-        outPath = `${outPath}.${defaultExt}`;
-      }
-      // Always encode in the REAL format matching the chosen file extension!
-      const low = outPath.toLowerCase();
-      fmt = low.endsWith('.jpg') || low.endsWith('.jpeg')
-        ? 'image/jpeg'
-        : low.endsWith('.webp')
-          ? 'image/webp'
-          : low.endsWith('.pdf')
-            ? 'application/pdf'
-            : 'image/png';
-      const blob = await encodeCanvasToMime(fmt);
-      if (!blob) return showToast('Impossible d’encoder l’image.');
-      const buf = new Uint8Array(await blob.arrayBuffer());
-      let bin = '';
-      for (let i = 0; i < buf.length; i += 8192) bin += String.fromCharCode(...buf.subarray(i, i + 8192));
-      await rustApi.writeBase64File(outPath, btoa(bin));
-      showToast(`💾 Enregistré (${fmtBytes(blob.size)}) : ${outPath.split(/[\\/]/).pop()}`);
-      return;
-    }
-
-    const blob = await encodeCanvasToMime(fmt);
-    if (blob) await downloadBlob(blob, `${base}-retouche.${defaultExt}`);
+  function outputSize(): { tw: number; th: number } {
+    const read = (id: string, fallback: number) => { const v = Math.round(Number($<HTMLInputElement>(id).value)); return v > 0 ? v : fallback; };
+    return { tw: read('#pvOutW', docW), th: read('#pvOutH', docH) };
   }
 
+  async function encodeDocument(mime: string): Promise<Blob> {
+    const { tw, th } = outputSize();
+    const full = makeLayerCanvas(docW, docH); renderComposite(full, false);
+    const out = makeLayerCanvas(tw, th), octx = out.getContext('2d')!;
+    const pdf = mime === 'application/pdf';
+    // JPEG has no transparency: without a background it would come out black.
+    if (pdf || mime === 'image/jpeg') { octx.fillStyle = '#ffffff'; octx.fillRect(0, 0, tw, th); }
+    octx.imageSmoothingQuality = 'high';
+    octx.drawImage(full, 0, 0, tw, th);
+    const imgMime = pdf ? 'image/jpeg' : mime;
+    const blob = await new Promise<Blob | null>((res) => out.toBlob(res, imgMime, exportQuality));
+    if (!blob) throw new Error('image trop grande pour être encodée.');
+    // An unknown format silently falls back to PNG.
+    if (blob.type && blob.type !== imgMime) throw new Error(`ce système ne sait pas créer de fichier ${imgMime.replace('image/', '').toUpperCase()}.`);
+    if (!pdf) return blob;
+    const PDFLib = (window as any).PDFLib;
+    if (!PDFLib) throw new Error('le module PDF n’est pas chargé.');
+    const doc = await PDFLib.PDFDocument.create();
+    const emb = await doc.embedJpg(await blob.arrayBuffer());
+    doc.addPage([tw, th]).drawImage(emb, { x: 0, y: 0, width: tw, height: th });
+    return new Blob([await doc.save()], { type: 'application/pdf' });
+  }
+
+  async function exportDocument() {
+    if (!docW || !docH) return showToast('Aucune image à enregistrer.');
+    if (exporting) return;
+    commitLiveSession();
+    exporting = true;
+    try {
+      let fmt = $<HTMLSelectElement>('#pvOutFmt').value;
+      const base = (currentName || 'photo').replace(/\.[^.]+$/, '');
+      const defaultExt = fmt === 'image/jpeg' ? 'jpg' : fmt === 'image/webp' ? 'webp' : fmt === 'application/pdf' ? 'pdf' : 'png';
+      const rev = docRev;
+      // A flat copy does not keep the layers: a montage stays "unsaved" until its project is saved.
+      const markExported = () => { if (rev === docRev && layers.length === 1) dirty = false; };
+
+      if (isTauriRuntime()) {
+        const allFilters = [
+          { name: 'JPEG Compressé (.jpg)', extensions: ['jpg', 'jpeg'] },
+          { name: 'WebP Ultra léger (.webp)', extensions: ['webp'] },
+          { name: 'PNG Sans perte (.png)', extensions: ['png'] },
+          { name: 'Document PDF (.pdf)', extensions: ['pdf'] },
+        ];
+        allFilters.sort((a, b) => (a.extensions.includes(defaultExt) ? -1 : b.extensions.includes(defaultExt) ? 1 : 0));
+        let outPath = await rustApi.saveFilePath(`${base}-retouche.${defaultExt}`, allFilters);
+        if (!outPath) return;
+        if (!/\.(jpe?g|png|webp|pdf)$/i.test(outPath)) {
+          outPath = `${outPath}.${defaultExt}`;
+        }
+        // Always encode in the REAL format matching the chosen file extension!
+        const low = outPath.toLowerCase();
+        fmt = low.endsWith('.jpg') || low.endsWith('.jpeg')
+          ? 'image/jpeg'
+          : low.endsWith('.webp')
+            ? 'image/webp'
+            : low.endsWith('.pdf')
+              ? 'application/pdf'
+              : 'image/png';
+        const blob = await encodeDocument(fmt);
+        await rustApi.writeBase64File(outPath, bytesToBase64(new Uint8Array(await blob.arrayBuffer())));
+        markExported();
+        showToast(`💾 Enregistré (${fmtBytes(blob.size)}) : ${outPath.split(/[\\/]/).pop()}`);
+        return;
+      }
+
+      if (await downloadBlob(await encodeDocument(fmt), `${base}-retouche.${defaultExt}`) === false) return;
+      markExported();
+    } catch (e: any) {
+      showToast('Enregistrement impossible : ' + (e?.message || e));
+    } finally {
+      exporting = false;
+    }
+  }
   $('#pvSaveAsBtn').addEventListener('click', exportDocument); $('#pvQuickSaveBtn').addEventListener('click', exportDocument);
   $('#pvExplorerBtn').addEventListener('click', () => { if (currentPath) rustApi.showItemInFolder(currentPath); });
   $('#pvTrashBtn').addEventListener('click', async () => {
-    if (!currentPath || !confirm(`Mettre « ${currentName} » à la corbeille ?`)) return;
-    await rustApi.trashItem(currentPath); showToast('Photo envoyée à la corbeille.');
-    siblings = siblings.filter((s) => s.path !== currentPath);
-    if (siblings.length) loadPath(siblings[Math.min(sibIndex, siblings.length - 1)].path, false);
-    else { currentPath = null; layers = []; docW = 0; docH = 0; canvas.style.display = 'none'; $('#pvEmpty').style.display = 'block'; renderStrip(); renderLayersPanel(); }
+    const path = currentPath;
+    if (!path || !(await confirm(`Mettre « ${currentName} » à la corbeille ?`))) return;
+    // Another photo was opened while the question was on screen.
+    if (path !== currentPath) return;
+    try { await rustApi.trashItem(path); } catch (e: any) { return showToast('Suppression impossible : ' + (e?.message || e)); }
+    showToast('Photo envoyée à la corbeille.');
+    siblings = siblings.filter((s) => s.path !== path);
+    if (path !== currentPath) return renderStrip();
+    dirty = false; clearTimeout(autosaveTimer);
+
+    if (siblings.length && (await loadPath(siblings[Math.max(0, Math.min(sibIndex, siblings.length - 1))].path, false))) return;
+    else { resetDocState(); currentPath = null; layers = []; docW = 0; docH = 0; canvas.style.display = 'none'; $('#pvEmpty').style.display = 'block'; renderStrip(); renderLayersPanel(); }
   });
   $('#pvSendExifBtn').addEventListener('click', () => openInToolbox('exif'));
   $('#pvSendIdBtn').addEventListener('click', () => openInToolbox('idphoto'));
@@ -2089,13 +2638,16 @@ export function mountPhotoViewer(
   window.addEventListener('keydown', (e) => {
     if (!root.classList.contains('active')) return;
     if ((e.target as HTMLElement)?.tagName === 'INPUT' || (e.target as HTMLElement)?.tagName === 'TEXTAREA' || (e.target as HTMLElement)?.tagName === 'SELECT') return;
-    if ((viewMode === 'library' || viewMode === 'develop' || viewMode === 'batch') && lrCtrl?.handleKeydown(e)) {
+    // The studio document is hidden in these tabs: its shortcuts must not change it.
+    if (viewMode === 'library' || viewMode === 'develop' || viewMode === 'batch') {
+      lrCtrl?.handleKeydown(e);
       return;
     }
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); doUndo(); return; }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) doRedo(); else doUndo(); return; }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); doRedo(); return; }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && viewMode === 'studio' && docW) { e.preventDefault(); selectionMask = createRectSelection(docW, docH, 0, 0, docW, docH); updateSelectionUi(); renderComposite(); return; }
-    if (e.key === 'Escape' && selectionMask) { selectionMask = null; updateSelectionUi(); renderComposite(); return; }
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === 'Escape' && (selectionMask || polyPoints.length)) { selectionMask = null; polyPoints = []; updateSelectionUi(); renderComposite(); return; }
     if (e.key === 'ArrowRight') step(1); else if (e.key === 'ArrowLeft') step(-1);
     else if (e.key === '+' || e.key === '=') { fitMode = false; zoom = Math.min(6, zoom * 1.2); renderComposite(); }
     else if (e.key === '-') { fitMode = false; zoom = Math.max(0.1, zoom / 1.2); renderComposite(); }
@@ -2109,5 +2661,10 @@ export function mountPhotoViewer(
     }
   });
 
-  return { openFile };
+  window.addEventListener('beforeunload', (e) => { if (dirty && !isTauriRuntime()) e.preventDefault(); });
+
+  return {
+    openFile: async (payload, refreshSibs) => { await openDocument(payload, refreshSibs); },
+    hasUnsavedChanges: () => dirty,
+  };
 }

@@ -19,10 +19,10 @@ function fmtTime(sec: number): string {
 
 interface SubCue { start: number; end: number; text: string; }
 
-function parseSrtOrVtt(raw: string): SubCue[] {
+export function parseSrtOrVtt(raw: string): SubCue[] {
   const cues: SubCue[] = [];
   const norm = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-  const blocks = norm.split(/\n{2,}/);
+  const blocks = norm.split(/\n[ \t]*\n/);
   const toSec = (t: string): number => {
     const clean = t.trim().replace(',', '.');
     const parts = clean.split(':').map(Number);
@@ -37,11 +37,22 @@ function parseSrtOrVtt(raw: string): SubCue[] {
     const [a, b] = lines[timeIdx].split('-->');
     const start = toSec(a);
     const end = toSec((b || '').trim().split(/\s+/)[0]);
-    const text = lines.slice(timeIdx + 1).join('\n').replace(/<[^>]+>/g, '').trim();
+    const text = lines.slice(timeIdx + 1).join('\n').replace(/<[^>]+>|\{\\[^}]*\}/g, '').trim();
     if (text && end > start) cues.push({ start, end, text });
   }
   return cues;
 }
+
+/** Subtitle file of a video: same name, optionally followed by a language ("Film.fr.srt"). */
+export function findSubtitle<T extends { name: string }>(mediaName: string, subs: T[]): T | undefined {
+  const stem = mediaName.replace(/\.[^.]+$/, '').toLowerCase();
+  const base = (s: T) => s.name.replace(/\.[^.]+$/, '').toLowerCase();
+  // "Film 1" must not pick up "Film 10" or "Film 1 bis".
+  return subs.find((s) => base(s) === stem) || subs.find((s) => base(s).startsWith(stem) && /^[._\-([]/.test(base(s).slice(stem.length)));
+}
+
+/** Order of episodes as people number them: "2" before "10". */
+const byName = (a: { name: string }, b: { name: string }) => a.name.localeCompare(b.name, 'fr', { numeric: true, sensitivity: 'base' });
 
 const EQ_BANDS = [
   { freq: 60, label: '60 Hz' },
@@ -131,7 +142,7 @@ export function mountMediaPlayer(
             <div style="font-size:3.2rem;margin-bottom:10px;">🎬</div>
             <h2 style="margin:0 0 8px;color:#fff;">Lecteur Vidéo &amp; Flux Réseau</h2>
             <p style="color:#94a3b8;font-size:0.88rem;line-height:1.5;margin:0 0 18px;">
-              Lisez vos films, séries et musiques (MP4, MKV, WebM, MOV, AVI, MP3, FLAC, WAV…) ou ouvrez un flux réseau direct (HTTP/HTTPS, HLS, radio Web), avec sous-titres automatiques, son jusqu’à 200 % et retouche en direct.
+              Lisez vos films, séries et musiques (MP4, MKV, WebM, MOV, AVI, MP3, FLAC, WAV…) ou ouvrez un flux réseau direct (HTTP/HTTPS, HLS, radio Web), avec sous-titres automatiques, son jusqu’à 200 % et retouche en direct. MKV, AVI, HEVC et WMA demandent un moteur vidéo, téléchargé une seule fois (Internet nécessaire).
             </p>
             <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-bottom:16px;">
               <button type="button" class="t-btn t-btn-primary" id="mpEmptyOpen">📂 Ouvrir une vidéo ou musique</button>
@@ -330,8 +341,12 @@ export function mountMediaPlayer(
       gainNode.connect(analyser);
       analyser.connect(audioCtx.destination);
       audioConnected = true;
+      eqFilters.forEach((flt, i) => { flt.gain.value = Number(root.querySelector<HTMLInputElement>(`[data-eq="${i}"]`)?.value) || 0; });
+      setVolumePct(Number($<HTMLInputElement>('#mpVol').value));
       startSpectrum();
-    } catch {}
+    } catch {
+      if (!audioConnected) { audioCtx?.close().catch(() => {}); audioCtx = null; gainNode = null; analyser = null; eqFilters = []; }
+    }
   }
 
   let spectrumRunning = false;
@@ -424,6 +439,40 @@ export function mountMediaPlayer(
   let liveBaseOffsetSec = 0;
   let probedDurationSec = 0;
   let userSeeking = false;
+  let openSeq = 0;
+  let streamUrl = '';
+  let shuffleDone = new Set<string>();
+
+  // Loading a source resets the speed to the default one: the selector would lie.
+  function applySpeed() {
+    const v = Number($<HTMLSelectElement>('#mpSpeed').value) || 1;
+    video.defaultPlaybackRate = v;
+    video.playbackRate = v;
+  }
+
+  function setSubOffset(sec: number) {
+    subOffsetSec = sec;
+    $('#mpSubOffLbl').textContent = `${sec.toFixed(1)} s`;
+  }
+
+  function syncPlayBtn() { $('#mpPlayBtn').textContent = video.paused ? '▶ Lire' : '⏸ Pause'; }
+
+  /** Next entry of the list, or -1 at the end. In shuffle each file is played once per round. */
+  function nextIndex(manual: boolean): number {
+    if (!playlist.length) return -1;
+    if (shuffle && playlist.length > 1) {
+      const pool = (all: boolean) => playlist.map((_, i) => i).filter((i) => i !== playIdx && (all || !shuffleDone.has(playlist[i].path)));
+      let left = pool(false);
+      if (!left.length) {
+        if (loopMode !== 'all' && !manual) return -1;
+        shuffleDone = new Set();
+        left = pool(true);
+      }
+      return left[Math.floor(Math.random() * left.length)];
+    }
+    if (playIdx + 1 < playlist.length) return playIdx + 1;
+    return loopMode === 'all' || manual ? 0 : -1;
+  }
 
   function getCurrentTimeSec(): number {
     const raw = Number.isFinite(video.currentTime) ? video.currentTime : 0;
@@ -439,16 +488,18 @@ export function mountMediaPlayer(
     if (!currentPath) return;
     playbackMode = mode;
     liveBaseOffsetSec = Math.max(0, atSec);
+    const seq = openSeq;
     const liveUrl = `${await rustApi.mediaLiveUrl(currentPath, liveBaseOffsetSec, mode)}&cb=${Date.now()}`;
+    if (seq !== openSeq) return; // another file was opened meanwhile
     video.pause();
     video.removeAttribute('src');
     video.load();
     video.src = liveUrl;
     video.load();
+    applySpeed();
     initWebAudio();
     if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
-    video.play().catch(() => {});
-    $('#mpPlayBtn').textContent = '⏸ Pause';
+    video.play().catch(syncPlayBtn);
   }
 
   async function seekToSec(targetSec: number) {
@@ -464,16 +515,18 @@ export function mountMediaPlayer(
   async function fixVideoCompatibility(forceFullVideo: boolean) {
     if (!currentPath || isFixingCodec) return;
     isFixingCodec = true;
+    const seq = openSeq;
     const banner = $('#mpCodecBanner');
     const msgEl = $('#mpCodecMsg');
     banner.style.display = 'flex';
     try {
       const hasFfmpeg = await rustApi.mediaFfmpegStatus();
       if (!hasFfmpeg) {
-        msgEl.textContent = '⬇️ Installation unique du moteur vidéo universel (une seule fois, ~5 secondes)…';
-        showToast('Installation du moteur vidéo universel…');
+        msgEl.textContent = '⬇️ Téléchargement du moteur vidéo universel (une seule fois, connexion Internet nécessaire)…';
+        showToast('Téléchargement du moteur vidéo universel…');
         await rustApi.mediaInstallFfmpeg();
       }
+      if (seq !== openSeq) return;
       const mode: 'audio' | 'full' = forceFullVideo ? 'full' : 'audio';
       const resumeAt = getCurrentTimeSec();
       await startLiveStream(mode, resumeAt);
@@ -497,9 +550,17 @@ export function mountMediaPlayer(
   $('#mpAutoFixFull').addEventListener('click', () => fixVideoCompatibility(true));
 
   async function openMediaPath(filePath: string, refreshFolder = true, startAtSec = 0) {
+    const seq = ++openSeq;
+    stopRecording(); // the clip belongs to the file being left
+    video.pause();
     currentPath = filePath;
+    streamUrl = '';
     currentName = filePath.split(/[\\/]/).pop() || filePath;
-    isAudioOnly = /\.(mp3|wav|flac|ogg|m4a|aac|opus)$/i.test(currentName);
+    isAudioOnly = /\.(mp3|wav|flac|ogg|m4a|aac|opus|wma)$/i.test(currentName);
+    cues = []; // the previous film's subtitles
+    setSubOffset(0);
+    shuffleDone.add(filePath);
+    if (!video.hasAttribute('crossorigin')) video.crossOrigin = 'anonymous';
     loopA = null; loopB = null; $('#mpABLabel').textContent = '';
     $('#mpCodecBanner').style.display = 'none';
     playbackMode = 'direct';
@@ -514,12 +575,14 @@ export function mountMediaPlayer(
 
     // Smart instant codec detection (50ms) -> auto-selects direct stream or zero-wait live FFmpeg stream!
     let probe = await rustApi.mediaProbe(filePath).catch(() => null);
+    if (seq !== openSeq) return;
     if (probe && probe.recommendedMode !== 'direct' && !probe.ffmpegReady) {
-      showToast('⬇️ Installation unique du lecteur universel (MKV/AVI/HEVC/AC3)…');
+      showToast('⬇️ Ce format demande le moteur vidéo universel : téléchargement unique, connexion Internet nécessaire…');
       try {
         await rustApi.mediaInstallFfmpeg();
         probe = await rustApi.mediaProbe(filePath).catch(() => probe);
-      } catch {}
+      } catch (err) { showToast(`Moteur vidéo non installé : ${String(err)}`); }
+      if (seq !== openSeq) return;
     }
 
     if (probe && probe.durationSec > 0) {
@@ -532,35 +595,38 @@ export function mountMediaPlayer(
     } else {
       playbackMode = 'direct';
       const url = await rustApi.mediaStreamUrl(filePath);
+      if (seq !== openSeq) return;
       video.src = url;
+      applySpeed();
       if (startAtSec > 0.2) {
-        video.addEventListener('loadedmetadata', () => { video.currentTime = startAtSec; }, { once: true });
+        video.addEventListener('loadedmetadata', () => { if (seq === openSeq) video.currentTime = startAtSec; }, { once: true });
       }
       initWebAudio();
       if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
-      video.play().catch(() => {});
-      $('#mpPlayBtn').textContent = '⏸ Pause';
+      video.play().catch(syncPlayBtn);
     }
 
+    const sibs = await rustApi.listSiblingMedia(filePath).catch(() => null);
+    if (seq !== openSeq) return;
     if (refreshFolder) {
-      try {
-        const sibs = await rustApi.listSiblingMedia(filePath);
-        playlist = sibs.files || [];
-        playIdx = sibs.index;
-        // Auto-load matching .srt / .vtt subtitle in the same folder!
-        cues = [];
-        const stem = currentName.replace(/\.[^.]+$/, '').toLowerCase();
-        const matchSub = (sibs.subtitles || []).find((s) => s.name.toLowerCase().startsWith(stem));
-        if (matchSub) {
-          const txt = await rustApi.readTextFile(matchSub.path);
-          cues = parseSrtOrVtt(txt);
-          if (cues.length) showToast(`Sous-titres détectés automatiquement : ${matchSub.name}`);
-        }
-      } catch {}
-    } else {
-      playIdx = playlist.findIndex((x) => x.path === filePath);
+      const files = [...(sibs?.files || [])];
+      // The folder listing skips some formats (WMA, FLV, TS…): keep the opened file in its own list.
+      if (!files.some((x) => x.path === filePath)) files.push({ path: filePath, name: currentName, ext: '', size: 0 });
+      playlist = files.sort(byName);
+      shuffleDone = new Set([filePath]);
     }
+    playIdx = playlist.findIndex((x) => x.path === filePath);
     renderPlaylist();
+
+    // Auto-load matching .srt / .vtt subtitle in the same folder!
+    const matchSub = findSubtitle(currentName, sibs?.subtitles || []);
+    if (!matchSub) return;
+    try {
+      const found = parseSrtOrVtt(await rustApi.readTextFile(matchSub.path));
+      if (seq !== openSeq || !found.length || cues.length) return;
+      cues = found;
+      showToast(`Sous-titres détectés automatiquement : ${matchSub.name}`);
+    } catch {}
   }
 
   // Side tab switcher
@@ -572,11 +638,14 @@ export function mountMediaPlayer(
     });
   });
 
+  // Off once the mini-player has been closed, until playback starts again.
+  let miniOn = false;
+
   function emitVideoMiniState(active = true) {
     window.dispatchEvent(new CustomEvent('t365-nowplaying', {
       detail: {
         source: 'media',
-        active: active && Boolean(currentPath && video.src),
+        active: active && Boolean((currentPath || streamUrl) && video.src),
         title: currentName || '',
         cover: '',
         playing: !video.paused,
@@ -593,14 +662,15 @@ export function mountMediaPlayer(
     else if (d.cmd === 'prev') $('#mpPrevBtn').click();
     else if (d.cmd === 'next') $('#mpNextBtn').click();
     else if (d.cmd === 'detach') {
-      if (!currentPath) return;
       const at = getCurrentTimeSec();
       video.pause();
-      $('#mpPlayBtn').textContent = '▶ Lire';
+      miniOn = false;
       emitVideoMiniState(false);
-      rustApi.openAppWindow('media', currentName || 'Lecteur Vidéo', currentPath, at, true).catch(() => {});
+      if (!currentPath) return showToast('Un flux réseau ne peut pas être détaché dans une fenêtre.');
+      rustApi.openAppWindow('media', currentName || 'Lecteur Vidéo', currentPath, at, true)
+        .catch((err) => showToast(`Fenêtre non ouverte : ${String(err)}`));
     }
-    else if (d.cmd === 'stop') { video.pause(); $('#mpPlayBtn').textContent = '▶ Lire'; emitVideoMiniState(false); }
+    else if (d.cmd === 'stop') { video.pause(); miniOn = false; emitVideoMiniState(false); }
   });
 
   // Playback events
@@ -612,8 +682,9 @@ export function mountMediaPlayer(
       $('#mpDurTime').textContent = fmtTime(d);
       if (d > 0) $<HTMLInputElement>('#mpSeek').value = String(Math.min(1000, Math.round((t / d) * 1000)));
     }
-    emitVideoMiniState(true);
-    if (loopA !== null && loopB !== null && loopB > loopA && t >= loopB) {
+    // pause() also fires this event: it must not bring a closed mini-player back.
+    if (miniOn) emitVideoMiniState(true);
+    if (loopA !== null && loopB !== null && loopB > loopA && t >= loopB && !video.paused) {
       seekToSec(loopA);
     }
     // Render active subtitle cue
@@ -634,22 +705,19 @@ export function mountMediaPlayer(
   });
 
   video.addEventListener('ended', () => {
-    if (loopMode === 'one') {
-      video.currentTime = 0;
-      video.play();
+    stopRecording();
+    const abLoop = loopA !== null && loopB !== null && loopB > loopA;
+    if (abLoop || loopMode === 'one') {
+      // A live stream only holds what follows its starting point: ask for it again.
+      seekToSec(abLoop ? loopA! : 0).then(() => video.play()).catch(syncPlayBtn);
       return;
     }
-    if (playlist.length > 1) {
-      const nxt = shuffle
-        ? Math.floor(Math.random() * playlist.length)
-        : (playIdx + 1);
-      if (nxt < playlist.length) openMediaPath(playlist[nxt].path, false);
-      else if (loopMode === 'all') openMediaPath(playlist[0].path, false);
-      else $('#mpPlayBtn').textContent = '▶ Lire';
-    } else {
-      $('#mpPlayBtn').textContent = '▶ Lire';
-    }
+    const nxt = currentPath ? nextIndex(false) : -1;
+    if (nxt >= 0) openMediaPath(playlist[nxt].path, false);
+    else syncPlayBtn();
   });
+  video.addEventListener('play', () => { miniOn = true; syncPlayBtn(); });
+  video.addEventListener('pause', syncPlayBtn);
 
   video.addEventListener('loadedmetadata', () => {
     if (!isAudioOnly && video.videoWidth === 0 && currentPath && playbackMode !== 'full') {
@@ -658,7 +726,10 @@ export function mountMediaPlayer(
   });
 
   video.addEventListener('error', () => {
-    if (!currentPath) return;
+    if (!currentPath) {
+      if (streamUrl && video.src) onStreamError();
+      return;
+    }
     if (playbackMode !== 'full') {
       fixVideoCompatibility(true);
     } else {
@@ -674,14 +745,18 @@ export function mountMediaPlayer(
       true
     );
     if (!picked.length) return;
+    const items = picked.map((p) => ({ path: p, name: p.split(/[\\/]/).pop() || p, ext: '', size: 0 }));
     if (addOnly && playlist.length) {
-      for (const p of picked) {
-        if (!playlist.some((x) => x.path === p)) {
-          playlist.push({ path: p, name: p.split(/[\\/]/).pop() || p, ext: '', size: 0 });
-        }
-      }
+      const known = new Set(playlist.map((x) => x.path));
+      const added = items.filter((x) => !known.has(x.path));
+      playlist = playlist.concat(added);
       renderPlaylist();
-      showToast(`${picked.length} fichier(s) ajouté(s) à la liste.`);
+      showToast(added.length ? `${added.length} fichier(s) ajouté(s) à la liste.` : 'Ces fichiers sont déjà dans la liste.');
+    } else if (picked.length > 1) {
+      // Several files chosen: play exactly those, not the whole folder of the first one.
+      playlist = items;
+      shuffleDone = new Set();
+      await openMediaPath(picked[0], false);
     } else {
       await openMediaPath(picked[0], true);
     }
@@ -697,19 +772,46 @@ export function mountMediaPlayer(
       return;
     }
     const audioStream = /\.(mp3|aac|ogg|opus|flac|wav|m4a)(\?|$)/i.test(clean);
+    openSeq++;
+    stopRecording();
+    video.pause();
     currentPath = null;
+    streamUrl = clean;
+    playIdx = -1;
+    playbackMode = 'direct'; liveBaseOffsetSec = 0; probedDurationSec = 0;
+    loopA = null; loopB = null; $('#mpABLabel').textContent = '';
+    cues = []; setSubOffset(0);
+    $('#mpCodecBanner').style.display = 'none';
     currentName = clean.split('/').pop()?.split('?')[0] || clean;
     isAudioOnly = audioStream;
     $('#mpEmpty').style.display = 'none';
     video.style.display = audioStream ? 'none' : 'block';
     ($('#mpAudioViz') as HTMLElement).style.display = audioStream ? 'block' : 'none';
     $('#mpTitleLabel').textContent = `📡 ${currentName}`;
-    video.removeAttribute('src');
-    video.load();
-    video.src = clean;
-    video.play().catch(() => showToast('Flux réseau non lisible directement par le navigateur.'));
-    $('#mpPlayBtn').textContent = '⏸ Pause';
-    showToast(`📡 Lecture du flux : ${currentName}`);
+    renderPlaylist();
+    video.crossOrigin = 'anonymous';
+    showToast(`📡 Connexion au flux : ${currentName}…`);
+    playStream();
+  }
+
+  function playStream() {
+    video.src = streamUrl;
+    applySpeed();
+    video.play().catch(syncPlayBtn);
+  }
+
+  function onStreamError() {
+    // Most web radios do not allow cross-origin reading. Playing them without it works
+    // as long as the sound does not go through the equalizer (it would be muted).
+    if (video.hasAttribute('crossorigin') && !audioConnected) {
+      video.removeAttribute('crossorigin');
+      playStream();
+      return;
+    }
+    syncPlayBtn();
+    showToast(audioConnected
+      ? 'Flux illisible. Si c’est une radio Web, redémarrez Toolityy et ouvrez-la avant tout autre fichier : l’égaliseur, déjà actif, bloque ces flux.'
+      : 'Flux illisible : adresse incorrecte, serveur injoignable ou format non pris en charge.');
   }
 
   $('#mpStreamBtn').addEventListener('click', () => {
@@ -726,8 +828,8 @@ export function mountMediaPlayer(
 
   function togglePlay() {
     if (!video.src) return;
-    if (video.paused) { video.play(); $('#mpPlayBtn').textContent = '⏸ Pause'; }
-    else { video.pause(); $('#mpPlayBtn').textContent = '▶ Lire'; }
+    if (video.paused) video.play().catch(() => { showToast('Lecture impossible pour ce média.'); syncPlayBtn(); });
+    else video.pause();
   }
   $('#mpPlayBtn').addEventListener('click', togglePlay);
   video.addEventListener('play', () => startSpectrum());
@@ -738,9 +840,9 @@ export function mountMediaPlayer(
   video.addEventListener('click', togglePlay);
   $('#mpBack10').addEventListener('click', () => { seekToSec(getCurrentTimeSec() - 10); });
   $('#mpFwd10').addEventListener('click', () => { seekToSec(getCurrentTimeSec() + 10); });
-  $('#mpFrameBtn').addEventListener('click', () => { video.pause(); $('#mpPlayBtn').textContent = '▶ Lire'; video.currentTime += 1 / 30; });
-  $('#mpPrevBtn').addEventListener('click', () => { if (playlist.length > 1) openMediaPath(playlist[(playIdx - 1 + playlist.length) % playlist.length].path, false); });
-  $('#mpNextBtn').addEventListener('click', () => { if (playlist.length > 1) openMediaPath(playlist[(playIdx + 1) % playlist.length].path, false); });
+  $('#mpFrameBtn').addEventListener('click', () => { video.pause(); video.currentTime += 1 / 30; });
+  $('#mpPrevBtn').addEventListener('click', () => { if (playlist.length > 1) openMediaPath(playlist[playIdx > 0 ? playIdx - 1 : playlist.length - 1].path, false); });
+  $('#mpNextBtn').addEventListener('click', () => { const n = playlist.length > 1 ? nextIndex(true) : -1; if (n >= 0) openMediaPath(playlist[n].path, false); });
 
   const seekEl = $<HTMLInputElement>('#mpSeek');
   seekEl.addEventListener('pointerdown', () => { userSeeking = true; });
@@ -762,21 +864,28 @@ export function mountMediaPlayer(
     }
   });
   window.addEventListener('pointerup', () => { userSeeking = false; });
-  $('#mpSpeed').addEventListener('change', (e) => { video.playbackRate = Number((e.target as HTMLSelectElement).value); });
+  $('#mpSpeed').addEventListener('change', applySpeed);
   $('#mpVol').addEventListener('input', (e) => setVolumePct(Number((e.target as HTMLInputElement).value)));
   $('#maBoost').addEventListener('input', (e) => setVolumePct(Number((e.target as HTMLInputElement).value)));
   $('#mpMuteBtn').addEventListener('click', () => { video.muted = !video.muted; $('#mpMuteBtn').textContent = video.muted ? '🔇' : '🔊'; });
 
   $('#mpShufBtn').addEventListener('click', () => {
     shuffle = !shuffle;
+    shuffleDone = new Set(currentPath ? [currentPath] : []);
     $('#mpShufBtn').textContent = `🔀 Aléatoire : ${shuffle ? 'Oui' : 'Non'}`;
   });
   $('#mpLoopBtn').addEventListener('click', () => {
     loopMode = loopMode === 'none' ? 'all' : (loopMode === 'all' ? 'one' : 'none');
     $('#mpLoopBtn').textContent = `🔁 Boucle : ${loopMode === 'none' ? 'Non' : loopMode === 'all' ? 'Liste' : '1 piste'}`;
   });
-  $('#mpSetA').addEventListener('click', () => { loopA = video.currentTime; $('#mpABLabel').textContent = `A: ${fmtTime(loopA)}${loopB !== null ? ` → B: ${fmtTime(loopB)}` : ''}`; });
-  $('#mpSetB').addEventListener('click', () => { loopB = video.currentTime; $('#mpABLabel').textContent = `${loopA !== null ? `A: ${fmtTime(loopA)}` : 'A: 00:00'} → B: ${fmtTime(loopB)}`; });
+  function showLoop() {
+    // In converted playback video.currentTime starts at 0 after each seek: use the real position.
+    if (loopB !== null && loopA === null) loopA = 0;
+    if (loopA !== null && loopB !== null && loopB < loopA) [loopA, loopB] = [loopB, loopA];
+    $('#mpABLabel').textContent = `A: ${fmtTime(loopA ?? 0)}${loopB !== null ? ` → B: ${fmtTime(loopB)}` : ''}`;
+  }
+  $('#mpSetA').addEventListener('click', () => { loopA = getCurrentTimeSec(); showLoop(); });
+  $('#mpSetB').addEventListener('click', () => { loopB = getCurrentTimeSec(); showLoop(); });
   $('#mpClrAB').addEventListener('click', () => { loopA = null; loopB = null; $('#mpABLabel').textContent = ''; });
 
   // Subtitles Search Online + Load + Sync
@@ -807,8 +916,12 @@ export function mountMediaPlayer(
           if (!hit) return;
           btn.textContent = '⏳…';
           try {
+            const seq = openSeq;
             const dl = await rustApi.downloadSubtitle(hit.downloadUrl, currentPath, lang);
-            cues = parseSrtOrVtt(dl.content);
+            if (seq !== openSeq) return; // another film was opened meanwhile
+            const found = parseSrtOrVtt(dl.content);
+            if (!found.length) throw 'ce fichier ne contient aucune réplique lisible.';
+            cues = found;
             subEnabled = true;
             $<HTMLInputElement>('#mpSubToggle').checked = true;
             showToast(`✅ Sous-titres téléchargés et activés (${cues.length} répliques) !`);
@@ -827,16 +940,19 @@ export function mountMediaPlayer(
   $('#mpSubLoadBtn').addEventListener('click', async () => {
     const p = await rustApi.pickFile([{ name: 'Sous-titres (.srt, .vtt)', extensions: ['srt', 'vtt'] }]);
     if (!p[0]) return;
-    const txt = await rustApi.readTextFile(p[0]);
-    cues = parseSrtOrVtt(txt);
+    let found: SubCue[] = [];
+    try { found = parseSrtOrVtt(await rustApi.readTextFile(p[0])); }
+    catch (err) { return showToast('Fichier illisible : ' + String(err)); }
+    if (!found.length) return showToast('Aucune réplique trouvée dans ce fichier de sous-titres.');
+    cues = found;
     subEnabled = true;
     $<HTMLInputElement>('#mpSubToggle').checked = true;
     showToast(`Sous-titres chargés (${cues.length} répliques).`);
   });
   $('#mpSubToggle').addEventListener('change', (e) => { subEnabled = (e.target as HTMLInputElement).checked; });
-  $('#mpSubMinus').addEventListener('click', () => { subOffsetSec -= 0.5; $('#mpSubOffLbl').textContent = `${subOffsetSec.toFixed(1)} s`; });
-  $('#mpSubZero').addEventListener('click', () => { subOffsetSec = 0; $('#mpSubOffLbl').textContent = '0.0 s'; });
-  $('#mpSubPlus').addEventListener('click', () => { subOffsetSec += 0.5; $('#mpSubOffLbl').textContent = `${subOffsetSec.toFixed(1)} s`; });
+  $('#mpSubMinus').addEventListener('click', () => setSubOffset(subOffsetSec - 0.5));
+  $('#mpSubZero').addEventListener('click', () => setSubOffset(0));
+  $('#mpSubPlus').addEventListener('click', () => setSubOffset(subOffsetSec + 0.5));
   $('#mpSubSize').addEventListener('input', (e) => { subFontSize = Number((e.target as HTMLInputElement).value); $('#mpSubSzLbl').textContent = String(subFontSize); });
   root.querySelectorAll<HTMLButtonElement>('[data-subc]').forEach((b) => b.addEventListener('click', () => { subColor = b.dataset.subc || '#ffffff'; }));
 
@@ -881,51 +997,82 @@ export function mountMediaPlayer(
     });
   });
 
+  /** Draws the current frame as displayed: colours, rotation and mirror included. */
+  function drawRetouched(c: HTMLCanvasElement, width: number) {
+    const h = Math.round((width / video.videoWidth) * video.videoHeight);
+    const turned = vRot % 180 !== 0;
+    const [cw, ch] = turned ? [h, width] : [width, h];
+    if (c.width !== cw || c.height !== ch) { c.width = cw; c.height = ch; }
+    const cx = c.getContext('2d')!;
+    cx.filter = `brightness(${vBri}%) contrast(${vCon}%) saturate(${vSat}%) sepia(${vSepia}%) grayscale(${vGray}%)`;
+    cx.setTransform(1, 0, 0, 1, cw / 2, ch / 2);
+    cx.rotate((vRot * Math.PI) / 180);
+    cx.scale(vFlipH ? -1 : 1, 1);
+    cx.drawImage(video, -width / 2, -h / 2, width, h);
+  }
+
+  function stopRecording() { if (recorder && recorder.state !== 'inactive') recorder.stop(); }
+
   // Capture photo HD from current video frame
   $('#mpSnapBtn').addEventListener('click', () => {
     if (!video.videoWidth) return showToast('Ouvrez d’abord une vidéo.');
     const c = document.createElement('canvas');
-    c.width = video.videoWidth;
-    c.height = video.videoHeight;
-    const cx = c.getContext('2d')!;
-    cx.filter = `brightness(${vBri}%) contrast(${vCon}%) saturate(${vSat}%) sepia(${vSepia}%) grayscale(${vGray}%)`;
-    cx.drawImage(video, 0, 0);
-    c.toBlob((b) => { if (b) downloadBlob(b, `capture-${fmtTime(video.currentTime).replace(/:/g, '-')}.png`); }, 'image/png');
+    drawRetouched(c, video.videoWidth);
+    const name = `capture-${fmtTime(getCurrentTimeSec()).replace(/:/g, '-')}.png`;
+    try {
+      c.toBlob((b) => {
+        if (b) downloadBlob(b, name).catch((err) => showToast('Capture non enregistrée : ' + String(err)));
+        else showToast('Capture impossible pour cette vidéo.');
+      }, 'image/png');
+    } catch { showToast('Capture impossible : le serveur de ce flux l’interdit.'); }
   });
 
   // Export retouched video clip directly from player!
   $('#mpRecBtn').addEventListener('click', () => {
     if (!video.videoWidth) return showToast('Ouvrez d’abord une vidéo.');
-    if (recorder && recorder.state === 'recording') {
-      recorder.stop();
-      cancelAnimationFrame(recRaf);
-      $('#mpRecBtn').textContent = '⏺ Enregistrer extrait';
-      return;
-    }
+    if (recorder && recorder.state !== 'inactive') return stopRecording();
     const c = document.createElement('canvas');
-    c.width = Math.min(1280, video.videoWidth);
-    c.height = Math.round((c.width / video.videoWidth) * video.videoHeight);
-    const cx = c.getContext('2d')!;
-    const drawLoop = () => {
-      cx.filter = `brightness(${vBri}%) contrast(${vCon}%) saturate(${vSat}%) sepia(${vSepia}%) grayscale(${vGray}%)`;
-      cx.drawImage(video, 0, 0, c.width, c.height);
-      recRaf = requestAnimationFrame(drawLoop);
+    const width = Math.min(1280, video.videoWidth);
+    let audioTap: MediaStreamAudioDestinationNode | null = null;
+    let stream: MediaStream | null = null;
+    const release = () => {
+      cancelAnimationFrame(recRaf);
+      if (audioTap) { try { gainNode?.disconnect(audioTap); } catch {} }
+      stream?.getTracks().forEach((tr) => tr.stop());
+      recorder = null;
+      $('#mpRecBtn').textContent = '⏺ Enregistrer extrait';
     };
-    drawLoop();
-    const stream = c.captureStream(30);
     try {
-      const vStream = (video as any).captureStream?.();
-      if (vStream) vStream.getAudioTracks().forEach((tr: MediaStreamTrack) => stream.addTrack(tr));
-    } catch {}
-    recChunks = [];
-    recorder = new MediaRecorder(stream, { mimeType: 'video/webm' });
-    recorder.ondataavailable = (ev) => { if (ev.data.size) recChunks.push(ev.data); };
-    recorder.onstop = () => {
-      const blob = new Blob(recChunks, { type: 'video/webm' });
-      downloadBlob(blob, `${currentName.replace(/\.[^.]+$/, '')}-extrait.webm`);
-    };
-    recorder.start();
-    if (video.paused) video.play();
+      const drawLoop = () => {
+        if (video.videoWidth) drawRetouched(c, width);
+        recRaf = requestAnimationFrame(drawLoop);
+      };
+      drawLoop();
+      stream = c.captureStream(30);
+      if (audioCtx && gainNode) {
+        // Sound as heard: volume boost and equalizer included.
+        audioTap = audioCtx.createMediaStreamDestination();
+        gainNode.connect(audioTap);
+        audioTap.stream.getAudioTracks().forEach((tr) => stream!.addTrack(tr));
+      } else {
+        (video as any).captureStream?.().getAudioTracks().forEach((tr: MediaStreamTrack) => stream!.addTrack(tr));
+      }
+      const clipName = `${currentName.replace(/\.[^.]+$/, '')}-extrait.webm`;
+      recChunks = [];
+      recorder = new MediaRecorder(stream, { mimeType: 'video/webm' });
+      recorder.ondataavailable = (ev) => { if (ev.data.size) recChunks.push(ev.data); };
+      recorder.onstop = () => {
+        const blob = new Blob(recChunks, { type: 'video/webm' });
+        release();
+        if (!blob.size) return showToast('Extrait vide : rien n’a été enregistré.');
+        downloadBlob(blob, clipName).catch((err) => showToast('Extrait non enregistré : ' + String(err)));
+      };
+      recorder.start(1000);
+    } catch (err) {
+      release();
+      return showToast('Enregistrement impossible pour cette vidéo : ' + String((err as Error)?.message || err));
+    }
+    if (video.paused) video.play().catch(syncPlayBtn);
     $('#mpRecBtn').textContent = '⏹ Arrêter & sauvegarder';
     showToast('Enregistrement de l’extrait retouché démarré… Cliquez à nouveau pour sauvegarder.');
   });
@@ -947,11 +1094,11 @@ export function mountMediaPlayer(
     if (!root.classList.contains('active')) return;
     if (e.target instanceof HTMLElement && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
     if (e.code === 'Space') { e.preventDefault(); togglePlay(); }
-    else if (e.key === 'ArrowRight') { e.preventDefault(); video.currentTime += 5; }
-    else if (e.key === 'ArrowLeft') { e.preventDefault(); video.currentTime = Math.max(0, video.currentTime - 5); }
+    else if (e.key === 'ArrowRight') { e.preventDefault(); if (video.src) seekToSec(getCurrentTimeSec() + 5); }
+    else if (e.key === 'ArrowLeft') { e.preventDefault(); if (video.src) seekToSec(getCurrentTimeSec() - 5); }
     else if (e.key === 'f' || e.key === 'F') { $('#mpFullBtn').click(); }
     else if (e.key === 'e' || e.key === 'E') { $('#mpFrameBtn').click(); }
   });
 
-  return { openMediaPath: (p) => openMediaPath(p, true) };
+  return { openMediaPath: (p, refreshFolder = true, startAtSec = 0) => openMediaPath(p, refreshFolder, startAtSec) };
 }

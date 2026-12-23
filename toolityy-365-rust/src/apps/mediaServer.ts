@@ -33,7 +33,27 @@ export function mountMediaServerView(
   }
 
   async function saveCfg() {
-    await rustApi.storeSet('lan_media_cfg', cfg).catch(() => {});
+    await rustApi.storeSet('lan_media_cfg', cfg).catch((e) => showToast('Réglages non enregistrés : ' + String(e)));
+  }
+
+  /** Keeps what was typed: every redraw rebuilds the fields. */
+  function readFields() {
+    const name = root.querySelector<HTMLInputElement>('#msName');
+    const port = Number(root.querySelector<HTMLInputElement>('#msPort')?.value);
+    if (name) cfg.name = name.value.trim() || 'Toolityy Media Server';
+    if (Number.isInteger(port) && port >= 1 && port <= 65535) cfg.port = port;
+  }
+
+  /** Sends the folder list to a running server. */
+  async function pushFolders(): Promise<boolean> {
+    if (!status?.running) return true;
+    try {
+      status = await rustApi.lanMediaStart(cfg.folders, status.port, cfg.name);
+      return true;
+    } catch (e) {
+      showToast('Le serveur n’a pas pris en compte ce changement : ' + String(e) + '. Arrêtez-le puis redémarrez-le.');
+      return false;
+    }
   }
 
   function render() {
@@ -46,7 +66,7 @@ export function mountMediaServerView(
             <div>
               <h2 style="margin:0 0 4px;">📺 Serveur Média Maison (TV, Téléphone &amp; Réseau local)</h2>
               <p class="t-muted" style="margin:0;line-height:1.5;">
-                Partagez vos dossiers de films, séries, musiques et photos sur votre Wi-Fi (façon Jellyfin / DLNA) — compatible <strong>Smart TV (Samsung, LG, Android TV), VLC, Kodi, Infuse, iPhone, Android, PS5 et Xbox</strong>.
+                Partagez vos dossiers de films, séries, musiques et photos sur votre Wi-Fi (façon Jellyfin / DLNA) — compatible <strong>Smart TV (Samsung, LG, Android TV), VLC, Kodi, Infuse, iPhone, Android et Xbox</strong>.
               </p>
             </div>
             <span class="t365-local-pill" style="${running ? 'color:#059669;border-color:#059669;' : 'color:var(--t-muted);background:var(--t-surface-2);border-color:var(--t-border);'}">
@@ -81,7 +101,7 @@ export function mountMediaServerView(
               <button type="button" class="t-btn t-btn-primary t-btn-sm" id="msAddFolder">+ Ajouter un dossier</button>
             </div>
             <p class="t-muted" style="margin:0;font-size:0.82rem;">
-              Sélectionnez vos dossiers de films, musiques ou photos. Seuls ces dossiers sont visibles sur votre réseau local (jamais sur Internet).
+              Sélectionnez vos dossiers de films, musiques ou photos. Seuls ces dossiers sont partagés, sur votre réseau local uniquement. Aucun mot de passe : tout appareil connecté à ce réseau peut les lire, n’activez pas le serveur sur un Wi-Fi public.
             </p>
             <div style="display:flex;flex-direction:column;gap:6px;">
               ${!cfg.folders.length
@@ -158,46 +178,59 @@ export function mountMediaServerView(
       const dir = await rustApi.pickFolder();
       if (!dir) return;
       if (!cfg.folders.includes(dir)) {
+        readFields();
         cfg.folders.push(dir);
         await saveCfg();
-        if (status?.running) {
-          status = await rustApi.lanMediaStart(cfg.folders, cfg.port, cfg.name);
-        }
+        if (await pushFolders()) showToast('Dossier ajouté au serveur maison !');
         render();
-        showToast('Dossier ajouté au serveur maison !');
-      }
+      } else showToast('Ce dossier est déjà partagé.');
     });
 
     root.querySelectorAll<HTMLButtonElement>('[data-ms-rm]').forEach((b) => {
       b.addEventListener('click', async () => {
+        readFields();
         cfg.folders.splice(Number(b.dataset.msRm), 1);
         await saveCfg();
-        if (status?.running) {
-          status = await rustApi.lanMediaStart(cfg.folders, cfg.port, cfg.name);
-        }
+        await pushFolders();
         render();
       });
     });
 
+    let starting = false;
     const startOrRefresh = async () => {
-      cfg.name = (root.querySelector('#msName') as HTMLInputElement).value.trim() || 'Toolityy Media Server';
-      cfg.port = Number((root.querySelector('#msPort') as HTMLInputElement).value || 8096);
+      if (starting) return;
+      const port = Number(root.querySelector<HTMLInputElement>('#msPort')!.value || 8096);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) return showToast('Port invalide : choisissez un nombre entre 1 et 65535 (8096 par défaut).');
       if (!cfg.folders.length) return showToast('Ajoutez d’abord au moins un dossier à partager !');
+      starting = true;
+      const wasPort = status?.running ? status.port : 0;
+      readFields();
+      cfg.port = port;
       await saveCfg();
       try {
-        status = await rustApi.lanMediaStart(cfg.folders, cfg.port, cfg.name);
-        showToast(`Serveur média démarré sur ${status.webUrl} (${status.itemCount} fichiers) !`);
-        render();
+        // A running server keeps its port: a new one needs a real restart.
+        if (wasPort && wasPort !== port) await rustApi.lanMediaStop();
+        status = await rustApi.lanMediaStart(cfg.folders, port, cfg.name);
+        const verb = wasPort ? 'actualisé' : 'démarré';
+        if (!status.itemCount) showToast(`Serveur ${verb}, mais aucun fichier vidéo, audio ou photo trouvé dans ces dossiers.`);
+        else if (status.port !== port) showToast(`Port ${port} déjà utilisé : serveur ${verb} sur ${status.webUrl} (${status.itemCount} fichiers).`);
+        else showToast(`Serveur média ${verb} sur ${status.webUrl} (${status.itemCount} fichiers) !`);
       } catch (e) {
         showToast('Erreur serveur réseau : ' + String(e));
+        status = await rustApi.lanMediaStatus().catch(() => status);
       }
+      starting = false;
+      render();
     };
 
     root.querySelector('#msStartBtn')?.addEventListener('click', startOrRefresh);
     root.querySelector('#msRescanBtn')?.addEventListener('click', startOrRefresh);
     root.querySelector('#msStopBtn')?.addEventListener('click', async () => {
-      status = await rustApi.lanMediaStop();
-      showToast('Serveur média arrêté.');
+      readFields();
+      try {
+        status = await rustApi.lanMediaStop();
+        showToast('Serveur média arrêté.');
+      } catch (e) { showToast('Le serveur n’a pas pu être arrêté : ' + String(e)); }
       render();
     });
 

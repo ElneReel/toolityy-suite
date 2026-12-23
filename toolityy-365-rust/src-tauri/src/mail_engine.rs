@@ -193,8 +193,7 @@ pub struct SendMailPayload {
 }
 
 pub fn get_accounts_public() -> Vec<MailAccountStored> {
-    let v = store::read_json_value("accounts", serde_json::json!([]));
-    let mut list: Vec<MailAccountStored> = serde_json::from_value(v).unwrap_or_default();
+    let mut list: Vec<MailAccountStored> = store::read_list_strict("accounts").unwrap_or_default();
     for a in &mut list {
         a.password_enc.clear();
     }
@@ -202,16 +201,14 @@ pub fn get_accounts_public() -> Vec<MailAccountStored> {
 }
 
 fn find_account_with_pass(id: &str) -> Result<(MailAccountStored, String), String> {
-    let v = store::read_json_value("accounts", serde_json::json!([]));
-    let list: Vec<MailAccountStored> = serde_json::from_value(v).unwrap_or_default();
+    let list: Vec<MailAccountStored> = store::read_list_strict("accounts")?;
     let acc = list.into_iter().find(|a| a.id == id).ok_or_else(|| "Compte introuvable.".to_string())?;
     let pass = store::decrypt_secret(&acc.password_enc);
     Ok((acc, pass))
 }
 
 pub fn save_account(input: MailAccountInput) -> Result<MailAccountStored, String> {
-    let v = store::read_json_value("accounts", serde_json::json!([]));
-    let mut list: Vec<MailAccountStored> = serde_json::from_value(v).unwrap_or_default();
+    let mut list: Vec<MailAccountStored> = store::read_list_strict("accounts")?;
     let id = if input.id.is_empty() {
         format!("acc_{}", chrono::Utc::now().timestamp_millis())
     } else {
@@ -252,19 +249,16 @@ pub fn save_account(input: MailAccountInput) -> Result<MailAccountStored, String
     } else {
         list.push(stored.clone());
     }
-    let val = serde_json::to_value(&list).map_err(|e| e.to_string())?;
-    store::write_json_value("accounts", &val)?;
+    store::write_list_strict("accounts", &list)?;
     let mut pub_copy = stored;
     pub_copy.password_enc.clear();
     Ok(pub_copy)
 }
 
 pub fn delete_account(id: &str) -> Result<bool, String> {
-    let v = store::read_json_value("accounts", serde_json::json!([]));
-    let list: Vec<MailAccountStored> = serde_json::from_value(v).unwrap_or_default();
+    let list: Vec<MailAccountStored> = store::read_list_strict("accounts")?;
     let next: Vec<MailAccountStored> = list.into_iter().filter(|a| a.id != id).collect();
-    let val = serde_json::to_value(&next).map_err(|e| e.to_string())?;
-    store::write_json_value("accounts", &val)?;
+    store::write_list_strict("accounts", &next)?;
     Ok(true)
 }
 

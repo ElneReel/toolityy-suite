@@ -369,13 +369,15 @@ export function applyDevelopRecipeToPixels(
 ): Uint8ClampedArray {
   const r = normalizeRecipe(rawRecipe);
   if (!hasDevelopPixelEdits(r)) return new Uint8ClampedArray(srcData);
+  // Radii are defined for the 1400 px preview: scale them so the export looks the same.
+  const radiusScale = Math.max(width, height) / 1400;
 
   let buf: Uint8ClampedArray = new Uint8ClampedArray(srcData);
 
   // 1. Local clarity + Temperature via existing gimpEngine
   if (r.temp !== 0 || r.clarity !== 0) {
     buf = new Uint8ClampedArray(
-      applyTemperatureAndClarity(buf, width, height, r.temp * 0.65, 0, r.clarity * 0.75, null)
+      applyTemperatureAndClarity(buf, width, height, r.temp * 0.65, 0, r.clarity * 0.75, null, 3 * radiusScale)
     );
   }
 
@@ -459,7 +461,7 @@ export function applyDevelopRecipeToPixels(
 
   // 4. Sharpen (Unsharp Mask)
   if (r.sharpen > 0 && width >= 4 && height >= 4) {
-    buf = new Uint8ClampedArray(applyUnsharpMask(buf, width, height, (r.sharpen / 100) * 1.4, 1.4));
+    buf = new Uint8ClampedArray(applyUnsharpMask(buf, width, height, (r.sharpen / 100) * 1.4, 1.4 * radiusScale));
   }
 
   // 5. Optical vignette (smooth elliptical falloff)
@@ -503,6 +505,8 @@ export interface RenderDevelopedOptions {
   watermarkText?: string;
   watermarkPos?: 'br' | 'bl' | 'center';
   watermarkOpacity?: number;
+  /** Colour painted under transparent areas, for formats without alpha (JPEG, BMP, PDF). */
+  background?: string;
 }
 
 export function renderDevelopedCanvas(
@@ -521,12 +525,12 @@ export function renderDevelopedCanvas(
     tw = Math.round(opts.exactWidth);
     th = Math.round(opts.exactHeight);
   } else if (opts.scalePct && opts.scalePct > 0 && opts.scalePct !== 100) {
-    tw = Math.max(16, Math.round((tw * opts.scalePct) / 100));
-    th = Math.max(16, Math.round((th * opts.scalePct) / 100));
+    tw = Math.max(1, Math.round((tw * opts.scalePct) / 100));
+    th = Math.max(1, Math.round((th * opts.scalePct) / 100));
   } else if (opts.maxEdge && opts.maxEdge > 0 && Math.max(tw, th) > opts.maxEdge) {
     const ratio = opts.maxEdge / Math.max(tw, th);
-    tw = Math.max(16, Math.round(tw * ratio));
-    th = Math.max(16, Math.round(th * ratio));
+    tw = Math.max(1, Math.round(tw * ratio));
+    th = Math.max(1, Math.round(th * ratio));
   }
 
   const out = document.createElement('canvas');
@@ -534,6 +538,7 @@ export function renderDevelopedCanvas(
   out.height = th;
   const ctx = out.getContext('2d')!;
   ctx.save();
+  ctx.imageSmoothingQuality = 'high';
   ctx.translate(tw / 2, th / 2);
   if (r.rotateDeg) ctx.rotate((r.rotateDeg * Math.PI) / 180);
   ctx.scale(r.flipH ? -1 : 1, r.flipV ? -1 : 1);
@@ -546,6 +551,14 @@ export function renderDevelopedCanvas(
     const imgData = ctx.getImageData(0, 0, tw, th);
     const edited = applyDevelopRecipeToPixels(imgData.data, tw, th, r);
     ctx.putImageData(new ImageData(new Uint8ClampedArray(edited), tw, th), 0, 0);
+  }
+
+  if (opts.background) {
+    ctx.save();
+    ctx.globalCompositeOperation = 'destination-over';
+    ctx.fillStyle = opts.background;
+    ctx.fillRect(0, 0, tw, th);
+    ctx.restore();
   }
 
   const wm = (opts.watermarkText || '').trim();
@@ -653,13 +666,220 @@ export function formatBatchOutputName(
   const idx3 = String(indexOneBased).padStart(3, '0');
   const rawTpl = (template || '{name}_retouche').trim() || '{name}';
   const replaced = rawTpl
-    .replace(/\{name\}/gi, base)
+    .replace(/\{name\}/gi, () => base)
     .replace(/\{index3\}/gi, idx3)
     .replace(/\{index\}/gi, String(indexOneBased))
     .replace(/\{date\}/gi, dateStr)
-    .replace(/\{preset\}/gi, (presetName || 'custom').replace(/\s+/g, '-').toLowerCase());
+    .replace(/\{preset\}/gi, () => (presetName || 'custom').replace(/\s+/g, '-').toLowerCase());
   const sanitized = replaced.replace(/[\\/:*?"<>|]/g, '_').replace(/\.+$/, '') || `${base}_${idx3}`;
   return `${sanitized}.${extClean}`;
+}
+
+/** Returns `name`, or `name_1`, `name_2`… when it is taken, and reserves the result. Case-insensitive. */
+export function reserveFreeName(name: string, taken: Set<string>): string {
+  const dot = name.lastIndexOf('.');
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot) : '';
+  let candidate = name;
+  for (let i = 1; taken.has(candidate.toLowerCase()); i++) candidate = `${stem}_${i}${ext}`;
+  taken.add(candidate.toLowerCase());
+  return candidate;
+}
+
+export function bytesToBase64(bytes: Uint8Array): string {
+  const parts: string[] = [];
+  // Multiple of 3 so that each piece encodes without padding.
+  for (let i = 0; i < bytes.length; i += 30000) {
+    parts.push(btoa(String.fromCharCode(...bytes.subarray(i, i + 30000))));
+  }
+  return parts.join('');
+}
+
+export function base64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+/** Uncompressed BMP (24 bits), TGA (32 bits) or TIFF (RGB, or RGBA when needed). */
+export function encodeUncompressedImage(
+  format: 'bmp' | 'tga' | 'tiff',
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number
+): Uint8Array {
+  const px = width * height;
+  if (format === 'bmp') {
+    const stride = Math.ceil((width * 3) / 4) * 4;
+    const out = new Uint8Array(54 + stride * height);
+    const v = new DataView(out.buffer);
+    out[0] = 0x42; out[1] = 0x4d;
+    v.setUint32(2, out.length, true);
+    v.setUint32(10, 54, true);
+    v.setUint32(14, 40, true);
+    v.setInt32(18, width, true);
+    v.setInt32(22, height, true);
+    v.setUint16(26, 1, true);
+    v.setUint16(28, 24, true);
+    v.setUint32(34, stride * height, true);
+    for (let y = 0; y < height; y++) {
+      let o = 54 + (height - 1 - y) * stride;
+      for (let x = 0; x < width; x++) {
+        const i = (y * width + x) * 4;
+        out[o++] = rgba[i + 2]; out[o++] = rgba[i + 1]; out[o++] = rgba[i];
+      }
+    }
+    return out;
+  }
+  if (format === 'tga') {
+    const out = new Uint8Array(18 + px * 4);
+    const v = new DataView(out.buffer);
+    out[2] = 2;
+    v.setUint16(12, width, true);
+    v.setUint16(14, height, true);
+    out[16] = 32;
+    out[17] = 0x28; // top-left origin, 8 alpha bits
+    for (let i = 0, o = 18; i < px * 4; i += 4) {
+      out[o++] = rgba[i + 2]; out[o++] = rgba[i + 1]; out[o++] = rgba[i]; out[o++] = rgba[i + 3];
+    }
+    return out;
+  }
+  let opaque = true;
+  for (let i = 3; i < px * 4 && opaque; i += 4) opaque = rgba[i] === 255;
+  const spp = opaque ? 3 : 4;
+  const tags: [number, number, number, number][] = [
+    [256, 4, 1, width], [257, 4, 1, height], [258, 3, spp, 0], [259, 3, 1, 1], [262, 3, 1, 2],
+    [273, 4, 1, 0], [277, 3, 1, spp], [278, 4, 1, height], [279, 4, 1, px * spp],
+  ];
+  if (!opaque) tags.push([338, 3, 1, 2]);
+  const bpsOff = 8 + 2 + tags.length * 12 + 4;
+  const dataOff = bpsOff + spp * 2;
+  tags[2][3] = bpsOff;
+  tags[5][3] = dataOff;
+  const out = new Uint8Array(dataOff + px * spp);
+  const v = new DataView(out.buffer);
+  out[0] = 0x49; out[1] = 0x49;
+  v.setUint16(2, 42, true);
+  v.setUint32(4, 8, true);
+  v.setUint16(8, tags.length, true);
+  tags.forEach(([tag, type, count, value], n) => {
+    const e = 10 + n * 12;
+    v.setUint16(e, tag, true);
+    v.setUint16(e + 2, type, true);
+    v.setUint32(e + 4, count, true);
+    v.setUint32(e + 8, value, true);
+  });
+  for (let c = 0; c < spp; c++) v.setUint16(bpsOff + c * 2, 8, true);
+  for (let i = 0, o = dataOff; i < px * 4; i += 4) {
+    out[o++] = rgba[i]; out[o++] = rgba[i + 1]; out[o++] = rgba[i + 2];
+    if (!opaque) out[o++] = rgba[i + 3];
+  }
+  return out;
+}
+
+/** Position of the orientation value and of the "next IFD" pointer in a TIFF header (EXIF or RAW file). */
+function readTiffHead(b: Uint8Array, start: number): { le: boolean; orientationAt: number; nextIfdAt: number } | null {
+  if (start + 8 > b.length) return null;
+  const le = b[start] === 0x49 && b[start + 1] === 0x49;
+  if (!le && !(b[start] === 0x4d && b[start + 1] === 0x4d)) return null;
+  const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  const ifd = start + v.getUint32(start + 4, le);
+  if (ifd + 2 > b.length) return null;
+  const count = v.getUint16(ifd, le);
+  const nextIfdAt = ifd + 2 + count * 12;
+  if (nextIfdAt + 4 > b.length) return null;
+  let orientationAt = -1;
+  for (let i = 0; i < count; i++) {
+    const e = ifd + 2 + i * 12;
+    if (v.getUint16(e, le) === 0x0112) orientationAt = e + 8;
+  }
+  return { le, orientationAt, nextIfdAt };
+}
+
+/**
+ * EXIF segment of a JPEG, ready for a re-encoded copy: orientation reset (the pixels are already
+ * upright) and embedded thumbnail unlinked (it would show the unedited picture).
+ */
+export function extractJpegExif(jpeg: Uint8Array): Uint8Array | null {
+  if (jpeg[0] !== 0xff || jpeg[1] !== 0xd8) return null;
+  let p = 2;
+  while (p + 4 <= jpeg.length && jpeg[p] === 0xff && jpeg[p + 1] !== 0xda && jpeg[p + 1] !== 0xd9) {
+    const len = (jpeg[p + 2] << 8) | jpeg[p + 3];
+    if (len < 2 || p + 2 + len > jpeg.length) return null;
+    const isExif = jpeg[p + 1] === 0xe1 && jpeg[p + 4] === 0x45 && jpeg[p + 5] === 0x78 && jpeg[p + 6] === 0x69 && jpeg[p + 7] === 0x66;
+    if (isExif) {
+      const seg = jpeg.slice(p, p + 2 + len);
+      const head = readTiffHead(seg, 10);
+      if (!head) return null;
+      const v = new DataView(seg.buffer);
+      if (head.orientationAt >= 0) v.setUint16(head.orientationAt, 1, head.le);
+      v.setUint32(head.nextIfdAt, 0, head.le);
+      return seg;
+    }
+    p += 2 + len;
+  }
+  return null;
+}
+
+export function insertJpegExif(jpeg: Uint8Array, segment: Uint8Array): Uint8Array {
+  const out = new Uint8Array(jpeg.length + segment.length);
+  out.set(jpeg.subarray(0, 2), 0);
+  out.set(segment, 2);
+  out.set(jpeg.subarray(2), 2 + segment.length);
+  return out;
+}
+
+/** Walks one JPEG stream from its SOI marker. */
+function walkJpeg(b: Uint8Array, start: number): { end: number; pixels: number; hasExif: boolean } | null {
+  let p = start + 2, pixels = 0, hasExif = false;
+  while (p + 4 <= b.length) {
+    if (b[p] !== 0xff) return null;
+    const m = b[p + 1];
+    if (m === 0xff) { p++; continue; }
+    if (m === 0xd9) return { end: p + 2, pixels, hasExif };
+    if (m < 0xc0 || (m >= 0xd0 && m <= 0xd8)) return null;
+    const len = (b[p + 2] << 8) | b[p + 3];
+    if (len < 2) return null;
+    // Baseline, extended or progressive only: a lossless SOF3 is the raw data itself.
+    if (m === 0xc0 || m === 0xc1 || m === 0xc2) pixels = ((b[p + 5] << 8) | b[p + 6]) * ((b[p + 7] << 8) | b[p + 8]);
+    if (m === 0xe1 && b[p + 4] === 0x45 && b[p + 5] === 0x78) hasExif = true;
+    p += 2 + len;
+    if (m !== 0xda) continue;
+    for (;;) {
+      p = b.indexOf(0xff, p);
+      if (p < 0 || p + 1 >= b.length) return null;
+      const n = b[p + 1];
+      if (n === 0 || (n >= 0xd0 && n <= 0xd7)) { p += 2; continue; }
+      break;
+    }
+  }
+  return null;
+}
+
+/** Largest JPEG preview stored by the camera inside a RAW file, or null. */
+export function extractRawPreview(raw: Uint8Array): Uint8Array | null {
+  let best: { start: number; end: number; pixels: number; hasExif: boolean } | null = null;
+  let p = 0;
+  while ((p = raw.indexOf(0xff, p)) >= 0 && p + 3 < raw.length) {
+    const found = raw[p + 1] === 0xd8 && raw[p + 2] === 0xff ? walkJpeg(raw, p) : null;
+    if (!found) { p++; continue; }
+    if (found.pixels > (best?.pixels ?? 0)) best = { start: p, ...found };
+    p = found.end;
+  }
+  if (!best) return null;
+  const jpeg = raw.slice(best.start, best.end);
+  const head = best.hasExif ? null : readTiffHead(raw, 0);
+  const orientation = head && head.orientationAt >= 0
+    ? new DataView(raw.buffer, raw.byteOffset).getUint16(head.orientationAt, head.le)
+    : 1;
+  if (orientation < 2 || orientation > 8) return jpeg;
+  // The preview does not carry the rotation: add it so that the browser turns the picture.
+  const exif = new Uint8Array([
+    0xff, 0xe1, 0, 34, 0x45, 0x78, 0x69, 0x66, 0, 0, 0x49, 0x49, 42, 0, 8, 0, 0, 0,
+    1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, orientation, 0, 0, 0, 0, 0, 0, 0,
+  ]);
+  return insertJpegExif(jpeg, exif);
 }
 
 export function computeCatalogStats(records: PhotoCatalogRecord[]): {

@@ -1,4 +1,4 @@
-import { rustApi } from '../api/tauriBridge';
+import { isTauriRuntime, rustApi } from '../api/tauriBridge';
 import {
   applyChromaKeyBuffer,
   applyVideoMaskClip,
@@ -7,19 +7,30 @@ import {
   detectBeatsFromPeaks,
   evaluateKeyframes,
   evaluateSpeedRamp,
+  fadeLevel,
   generateSynthMusicSamples,
   generateSynthSfxSamples,
+  getContentEnd,
+  layoutSubtitle,
+  mapSourceSegments,
+  maxClipDuration,
   MUSIC_PRESETS,
+  offsetScaleForResize,
+  planExport,
+  safeFileName,
   samplesToPeaks,
   samplesToWavBlob,
   SFX_PRESETS,
+  speedRampRate,
+  splitClip,
+  trimClipStart,
+  upsertKeyframe,
   VFX_CATALOG,
   VIDEO_LUTS
 } from './videoEngine';
 import {
   type AudioEqKind,
   type CensorModeKind,
-  type ClipKeyframe,
   exportSrtContent,
   parseSrtContent,
   parseVidProject,
@@ -30,12 +41,14 @@ import {
   type ToolityyVidProject,
   type TransitionKind,
   type VideoMaskKind,
-  type VideoVfxKind
+  type VideoVfxKind,
+  type VidTrackState
 } from '../utils/projectFormat';
 
 export interface VideoEditorController {
   addMediaPath(path: string): Promise<void>;
   openProjectPath(path: string): Promise<void>;
+  hasUnsavedChanges(): boolean;
 }
 
 type TrackKind = 'video1' | 'video2' | 'text' | 'audio';
@@ -47,9 +60,16 @@ interface TimelineClip extends SerializedVideoClip {
   imgEl?: HTMLImageElement;
   audioEl?: HTMLAudioElement;
   peaks?: number[];
+  /** Why the media cannot be shown: file gone, or format the player cannot read. */
+  problem?: 'absent' | 'unreadable';
+  /** Full quality URL while the proxy is playing: the export goes back to it. */
+  fullUrl?: string;
 }
 
 const AUTOSAVE_VID_KEY = 'autosave_video_v1';
+const AUTOSAVE_PREV_KEY = 'autosave_video_prev_v1';
+/** One IPC message per part: a whole render as a JSON array exceeds the maximum string size. */
+const TEMP_PART_BYTES = 8 * 1024 * 1024;
 
 const esc = (s: string) =>
   String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -70,6 +90,35 @@ function extToMime(name: string): string {
     mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', m4a: 'audio/mp4', flac: 'audio/flac'
   };
   return map[e] || 'application/octet-stream';
+}
+
+const baseName = (p: string) => p.split(/[\\/]/).pop() || p;
+const errText = (e: any) => {
+  const m = String(e?.message || e);
+  return m.includes('FFMPEG_MISSING') ? 'FFmpeg n’est pas installé.' : m;
+};
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((res, rej) => {
+    const r = new FileReader();
+    r.onload = () => res(String(r.result));
+    r.onerror = () => rej(r.error || new Error('Lecture impossible.'));
+    r.readAsDataURL(blob);
+  });
+}
+
+function dataUrlToBlob(url: string): Blob {
+  const comma = url.indexOf(','), bin = atob(url.slice(comma + 1)), u8 = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+  return new Blob([u8], { type: url.slice(5, comma).replace(/;base64$/, '') });
+}
+
+/** Projects saved before sounds were embedded only kept the preset name. */
+function regeneratePreset(name: string): Blob | null {
+  const music = MUSIC_PRESETS.find((m) => name.endsWith(m.label));
+  if (music) return samplesToWavBlob(generateSynthMusicSamples(music.id, 8.0));
+  const sfx = SFX_PRESETS.find((x) => name.endsWith(x.label));
+  return sfx ? samplesToWavBlob(generateSynthSfxSamples(sfx.id)) : null;
 }
 
 export function mountVideoEditor(
@@ -104,7 +153,7 @@ export function mountVideoEditor(
   let previewAudioEl: HTMLAudioElement | null = null;
   let previewAudioKey: string | null = null;
 
-  const trackState: Record<TrackKind, { hidden: boolean; muted: boolean; locked: boolean }> = {
+  const trackState: Record<TrackKind, VidTrackState> = {
     video1: { hidden: false, muted: false, locked: false },
     video2: { hidden: false, muted: false, locked: false },
     text:   { hidden: false, muted: false, locked: false },
@@ -115,6 +164,19 @@ export function mountVideoEditor(
   let micStream: MediaStream | null = null;
   let undoStack: string[] = [];
   let redoStack: string[] = [];
+
+  let projPath: string | null = null;
+  let revision = 0;
+  let savedRevision = 0;
+  let cleanFrame = false;
+  let onExportEnd: (() => void) | null = null;
+  // Bytes of the media that have no file on disk, by clip id. Kept after a deletion so that undo can restore them.
+  const embedded = new Map<string, Blob>();
+  const embeddedUrls = new WeakMap<Blob, string>();
+  const playablePaths = new Map<string, Promise<string>>();
+  const peaksByPath = new Map<string, Promise<number[]>>();
+  const isDirty = () => clips.length > 0 && revision !== savedRevision;
+  const run = (fn: () => Promise<unknown>) => () => { fn().catch((e) => showToast('Erreur : ' + errText(e))); };
 
   const chromaCanvas = document.createElement('canvas');
   const chromaCtx = chromaCanvas.getContext('2d', { willReadFrequently: true })!;
@@ -128,7 +190,7 @@ export function mountVideoEditor(
         <button class="t-btn t-btn-primary" id="veAddVideoBtn">🎬 + Vidéo/Img</button>
         <button class="t-btn" id="veAddAudioBtn">🎵 + Audio</button>
         <button class="t-btn" id="veAddTextBtn">𝐓 + Titre</button>
-        <button class="t-btn" id="veAutoSubBtn" title="Générer des sous-titres synchronisés depuis l’audio">🎙️ Sous-titres auto</button>
+        <button class="t-btn" id="veAutoSubBtn" title="Repérer les passages parlés et y placer des sous-titres à compléter (le texte n’est pas reconnu)">🎙️ Repérer la parole</button>
         <button class="t-btn" id="veEditSubsBtn" title="Éditer tous les sous-titres en tableau">💬 Éditer subs</button>
         <button class="t-btn" id="veCutSilencesBtn" title="Couper automatiquement les silences du clip sélectionné">✂️ Sans silences</button>
         <button class="t-btn" id="veBeatsBtn" title="Détecter les temps forts musicaux sur la règle">🥁 Beats</button>
@@ -146,7 +208,7 @@ export function mountVideoEditor(
         <button class="t-btn" id="veDelClipBtn" style="color:#ef4444" title="Supprimer (Suppr)">🗑️</button>
         <div style="margin-left:auto;display:flex;gap:4px;align-items:center">
           <button class="t-btn" id="veOpenProjBtn" title="Ouvrir .toolityy-vid">📂</button>
-          <button class="t-btn" id="veSaveProjBtn" title="Enregistrer .toolityy-vid">💼</button>
+          <button class="t-btn" id="veSaveProjBtn" title="Enregistrer .toolityy-vid (Ctrl+S) · Maj+clic : enregistrer sous">💼</button>
           <button class="t-btn" id="veImpSrtBtn" title="Importer .srt">📄+SRT</button>
           <button class="t-btn" id="veExpSrtBtn" title="Exporter .srt">⬇SRT</button>
           <select class="t-select" id="veResSel" style="width:138px;padding:3px 5px;font-size:0.73rem">
@@ -197,9 +259,10 @@ export function mountVideoEditor(
             <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
               <button class="t-btn t-btn-primary" id="veEmptyAddBtn">🎬 Importer des médias</button>
               <button class="t-btn" id="veRecoverBtn" style="display:none">♻️ Récupérer le dernier projet</button>
+              <button class="t-btn" id="veRecoverPrevBtn" style="display:none">♻️ Récupérer l’avant-dernier</button>
             </div>
           </div>
-          <div id="veExportBanner" style="display:none;position:absolute;bottom:48px;background:rgba(15,23,42,0.95);color:#fff;padding:10px 16px;border-radius:10px;border:1px solid #38bdf8;font-size:0.82rem;gap:10px;align-items:center">
+          <div id="veExportBanner" style="display:none;position:absolute;bottom:48px;z-index:61;background:rgba(15,23,42,0.95);color:#fff;padding:10px 16px;border-radius:10px;border:1px solid #38bdf8;font-size:0.82rem;gap:10px;align-items:center">
             <span id="veExportTxt">⏳ Exportation…</span>
             <button class="t-btn" id="veCancelExpBtn" style="padding:2px 8px;background:#ef4444;color:#fff;border:none">🛑 Annuler</button>
           </div>
@@ -214,6 +277,7 @@ export function mountVideoEditor(
           <div id="veInspector" style="display:none;flex-direction:column;gap:7px;font-size:0.74rem">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:4px">
               <strong id="veClipTitle" style="color:var(--t-accent);overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></strong>
+              <button class="t-btn" id="veRelinkBtn" style="display:none;padding:2px 6px;font-size:0.69rem;color:#ef4444" title="Choisir le nouvel emplacement du fichier">🔗 Relier…</button>
               <button class="t-btn" id="veProxyBtn" style="padding:2px 6px;font-size:0.69rem" title="Créer proxy 720p fluide">⚡ Proxy</button>
             </div>
 
@@ -362,7 +426,7 @@ export function mountVideoEditor(
       <div style="height:242px;background:var(--t-surface);border-top:1px solid var(--t-border);display:flex;flex-direction:column;overflow:hidden">
         <div style="display:flex;align-items:center;gap:10px;padding:5px 12px;background:var(--t-surface-2);border-bottom:1px solid var(--t-border);font-size:0.74rem">
           <strong>⏱️ Timeline Multipiste</strong>
-          <span class="t-muted">Glissez le centre = déplacer · Bords = rogner · 👁/🔊/🔒 par piste · Survolez LUT/VFX à gauche = aperçu direct</span>
+          <span class="t-muted">Glissez le centre = déplacer · Bords = rogner · 👁/🔊/🔒 par piste · ←/→ = image par image · Survolez LUT/VFX à gauche = aperçu direct</span>
           <label style="margin-left:auto;display:flex;align-items:center;gap:5px">Zoom <input type="range" id="veZoom" min="20" max="150" value="52" style="width:80px" /></label>
         </div>
         <div id="veTimelineScroll" style="flex:1;overflow:auto;position:relative;user-select:none">
@@ -386,6 +450,9 @@ export function mountVideoEditor(
         </div>
       </div>
 
+      <!-- Blocks the editor during an export: every change would end up in the video -->
+      <div id="veExportShield" style="display:none;position:absolute;inset:0;z-index:60;background:rgba(0,0,0,0.12);cursor:progress"></div>
+
       <!-- SUBTITLE BULK EDITOR OVERLAY -->
       <div id="veSubModal" style="display:none;position:absolute;inset:0;background:rgba(15,23,42,0.72);z-index:40;align-items:center;justify-content:center;padding:20px">
         <div class="t-card" style="width:100%;max-width:560px;max-height:80vh;display:flex;flex-direction:column;gap:10px">
@@ -406,10 +473,13 @@ export function mountVideoEditor(
   $<HTMLSelectElement>('#veLutSel').innerHTML = VIDEO_LUTS.map((l) => `<option value="${l.id}">${esc(l.label)}</option>`).join('');
   $<HTMLSelectElement>('#veVfxSel').innerHTML = VFX_CATALOG.map((v) => `<option value="${v.id}">${esc(v.label)}</option>`).join('');
 
-  (async () => {
+  // Kept in memory: the first automatic save of this session would otherwise replace it.
+  let recoverRaw = '', recoverPrevRaw = '';
+  const recoverReady = (async () => {
     try {
-      const saved = await rustApi.storeGet<string>(AUTOSAVE_VID_KEY, '');
-      if (saved && saved.includes('"toolityy-vid"')) $('#veRecoverBtn').style.display = 'inline-flex';
+      const saved = await rustApi.storeGet<string>(AUTOSAVE_VID_KEY, ''), prev = await rustApi.storeGet<string>(AUTOSAVE_PREV_KEY, '');
+      if (saved && saved.includes('"toolityy-vid"')) { recoverRaw = saved; $('#veRecoverBtn').style.display = 'inline-flex'; }
+      if (prev && prev.includes('"toolityy-vid"')) { recoverPrevRaw = prev; $('#veRecoverPrevBtn').style.display = 'inline-flex'; }
     } catch { /* ignore */ }
   })();
 
@@ -439,22 +509,21 @@ export function mountVideoEditor(
     renderLibraryPanel();
   }
 
-  function addSynthAudioToTimeline(label: string, samples: Float32Array, durSec: number) {
+  function addSynthAudioToTimeline(label: string, samples: Float32Array, durSec: number, withUndo = true) {
     stopSoundPreview();
-    pushUndo();
+    if (withUndo) pushUndo();
     clipSeq++;
     const blob = samplesToWavBlob(samples, 44100);
     const url = URL.createObjectURL(blob);
-    const aud = document.createElement('audio');
-    aud.src = url;
     const c: TimelineClip = {
       id: 'vc_' + clipSeq, track: 'audio', name: label, mediaType: 'audio',
-      mediaUrl: url, audioEl: aud, peaks: samplesToPeaks(samples, 80),
+      mediaUrl: url, audioEl: makeMediaEl('audio', url) as HTMLAudioElement, peaks: samplesToPeaks(samples, 80),
       startSec: playheadSec, durationSec: durSec, inOffsetSec: 0,
       volume: 100, speed: 1, speedRamp: 'flat', audioEq: 'normal', opacity: 100,
       brightness: 100, contrast: 100, saturate: 100, fadeInSec: 0.1, fadeOutSec: 0.1,
       scale: 100, xOffset: 0, yOffset: 0
     };
+    embedded.set(c.id, blob);
     clips.push(c);
     selectedClipId = c.id;
     renderTimeline(); syncInspector(); showToast(`Ajouté : ${label}`);
@@ -597,17 +666,17 @@ export function mountVideoEditor(
     });
     $('#veTplLower').addEventListener('click', () => {
       pushUndo(); clipSeq++;
-      clips.push({ id: 'vc_' + clipSeq, track: 'text', name: '📺 Bandeau', startSec: playheadSec, durationSec: 4, inOffsetSec: 0, mediaType: 'text', text: 'ALEX MARTIN • CRÉATEUR VIDÉO', textColor: '#ffffff', hiColor: '#3b82f6', fontSize: 42, subtitleStyle: 'pill', volume: 100, speed: 1, opacity: 100, brightness: 100, contrast: 100, saturate: 100, fadeInSec: 0.2, fadeOutSec: 0.2, scale: 100, xOffset: -140, yOffset: 20 });
+      clips.push({ id: 'vc_' + clipSeq, track: 'text', name: '📺 Bandeau', startSec: playheadSec, durationSec: 4, inOffsetSec: 0, mediaType: 'text', text: 'ALEX MARTIN • CRÉATEUR VIDÉO', textColor: '#ffffff', hiColor: '#3b82f6', fontSize: 42, subtitleStyle: 'pill', volume: 100, speed: 1, opacity: 100, brightness: 100, contrast: 100, saturate: 100, fadeInSec: 0.2, fadeOutSec: 0.2, scale: 100, xOffset: Math.round(-140 * refScale()), yOffset: Math.round(20 * refScale()) });
       renderTimeline(); renderFrame();
     });
     $('#veTplCount').addEventListener('click', () => {
       pushUndo();
       ['3', '2', '1', 'GO ! 🚀'].forEach((n, idx) => {
         clipSeq++;
-        clips.push({ id: 'vc_' + clipSeq, track: 'text', name: `⏱️ ${n}`, startSec: playheadSec + idx * 0.85, durationSec: 0.8, inOffsetSec: 0, mediaType: 'text', text: n, textColor: '#38bdf8', hiColor: '#facc15', fontSize: 92, subtitleStyle: 'neon', volume: 100, speed: 1, opacity: 100, brightness: 100, contrast: 100, saturate: 100, fadeInSec: 0.05, fadeOutSec: 0.1, scale: 100, xOffset: 0, yOffset: -180 });
+        clips.push({ id: 'vc_' + clipSeq, track: 'text', name: `⏱️ ${n}`, startSec: playheadSec + idx * 0.85, durationSec: 0.8, inOffsetSec: 0, mediaType: 'text', text: n, textColor: '#38bdf8', hiColor: '#facc15', fontSize: 92, subtitleStyle: 'neon', volume: 100, speed: 1, opacity: 100, brightness: 100, contrast: 100, saturate: 100, fadeInSec: 0.05, fadeOutSec: 0.1, scale: 100, xOffset: 0, yOffset: Math.round(-180 * refScale()) });
       });
       const ding = generateSynthSfxSamples('ding');
-      addSynthAudioToTimeline('SFX 🔔 Ding', ding, ding.length / 44100);
+      addSynthAudioToTimeline('SFX 🔔 Ding', ding, ding.length / 44100, false);
       renderTimeline(); renderFrame();
     });
   }
@@ -621,86 +690,218 @@ export function mountVideoEditor(
     });
   });
 
+  /** Offsets and strengths are written for a 720p picture. */
+  function refScale() { return Math.min(projW, projH) / 720; }
+
   function serializeClipsList(): SerializedVideoClip[] {
-    return clips.map(({ videoEl: _v, imgEl: _i, audioEl: _a, mediaUrl: _u, peaks: _p, ...rest }) => rest);
+    return clips.map(({ videoEl: _v, imgEl: _i, audioEl: _a, mediaUrl: _u, peaks: _p, problem: _pb, fullUrl: _f, ...rest }) => rest);
   }
 
-  function pushUndo() {
-    undoStack.push(JSON.stringify(serializeClipsList()));
+  const snapshot = () => JSON.stringify({ w: projW, h: projH, clips: serializeClipsList() });
+
+  function pushUndo(state = snapshot()) {
+    undoStack.push(state);
     if (undoStack.length > 35) undoStack.shift();
     redoStack = [];
+    lastEditKey = '';
     $<HTMLButtonElement>('#veUndoBtn').disabled = false; $<HTMLButtonElement>('#veRedoBtn').disabled = true;
-    scheduleAutosave();
+    markChanged();
   }
+
+  // Inspector edits: a whole slider move or word typed is a single undo step.
+  let editControl = '', lastEditKey = '', lastEditMs = 0;
+  function pushUndoForEdit(clipId: string) {
+    const key = `${clipId}/${editControl}`, now = Date.now();
+    if (key !== lastEditKey || now - lastEditMs > 1000) { pushUndo(); lastEditKey = key; } else markChanged();
+    lastEditMs = now;
+  }
+
+  function markChanged() { revision++; scheduleAutosave(); }
 
   let autosaveTimer: any = null;
+  let autosavePending = false;
   function scheduleAutosave() {
     clearTimeout(autosaveTimer);
-    autosaveTimer = setTimeout(async () => {
-      if (!clips.length) return;
-      try { await rustApi.storeSet(AUTOSAVE_VID_KEY, serializeVidProject(buildProjectDto())); } catch { /* ignore */ }
-    }, 3000);
+    autosavePending = true;
+    autosaveTimer = setTimeout(() => { void flushAutosave(); }, 3000);
   }
-
-  function buildProjectDto(): ToolityyVidProject {
-    return { format: 'toolityy-vid', version: 1, id: 'vid_' + Date.now(), name: projName, width: projW, height: projH, fps: projFps, savedAt: new Date().toISOString(), playheadSec, clips: serializeClipsList() };
-  }
-
-  async function hydrateClipElements(clip: TimelineClip) {
-    if (!clip.sourcePath || clip.mediaType === 'text' || clip.mediaType === 'censor') return;
-    if (clip.mediaUrl && (clip.videoEl || clip.imgEl || clip.audioEl)) return;
+  async function flushAutosave() {
+    clearTimeout(autosaveTimer);
+    if (!autosavePending || !clips.length) return;
+    autosavePending = false;
     try {
-      if (clip.mediaType === 'image') {
-        const f = await rustApi.readFileDirect(clip.sourcePath);
-        const bin = Uint8Array.from(atob(f.base64), (c) => c.charCodeAt(0));
-        const url = URL.createObjectURL(new Blob([bin], { type: extToMime(f.name) }));
-        const im = new Image(); im.src = url; await new Promise<void>((res) => { im.onload = () => res(); im.onerror = () => res(); });
-        clip.imgEl = im; clip.mediaUrl = url;
-      } else {
-        const url = await rustApi.mediaStreamUrl(clip.sourcePath);
-        clip.mediaUrl = url;
-        if (clip.mediaType === 'video') {
-          const vid = document.createElement('video'); vid.crossOrigin = 'anonymous'; vid.src = url; vid.preload = 'auto';
-          await new Promise<void>((res) => { vid.onloadedmetadata = () => res(); vid.onerror = () => res(); });
-          clip.videoEl = vid;
-        } else {
-          const aud = document.createElement('audio'); aud.crossOrigin = 'anonymous'; aud.src = url;
-          await new Promise<void>((res) => { aud.onloadedmetadata = () => res(); aud.onerror = () => res(); });
-          clip.audioEl = aud;
-        }
-        rustApi.videoExtractPeaks(clip.sourcePath, 80).then((p) => { clip.peaks = p; renderTimeline(); }).catch(() => {});
-      }
+      await recoverReady;
+      if (recoverRaw) { const old = recoverRaw; recoverPrevRaw = old; recoverRaw = ''; await rustApi.storeSet(AUTOSAVE_PREV_KEY, old); }
+      await rustApi.storeSet(AUTOSAVE_VID_KEY, serializeVidProject(await buildProjectDto()));
     } catch { /* ignore */ }
+  }
+  window.addEventListener('pagehide', () => { void flushAutosave(); });
+
+  async function embeddedDataUrl(id: string): Promise<string | undefined> {
+    const blob = embedded.get(id);
+    if (!blob) return undefined;
+    let url = embeddedUrls.get(blob);
+    if (!url) { url = await blobToDataUrl(blob); embeddedUrls.set(blob, url); }
+    return url;
+  }
+
+  async function buildProjectDto(): Promise<ToolityyVidProject> {
+    const list = serializeClipsList();
+    for (const c of list) { const url = await embeddedDataUrl(c.id); if (url) c.embeddedMedia = url; }
+    return {
+      format: 'toolityy-vid', version: 1, id: 'vid_' + Date.now(), name: projName, width: projW, height: projH, fps: projFps,
+      savedAt: new Date().toISOString(), playheadSec, clips: list, markers: manualMarkers, beatMarkers, trackState
+    };
+  }
+
+  /** Every element is created here: without CORS the canvas and the audio mix would be locked by the browser. */
+  function makeMediaEl(kind: 'video' | 'audio', url: string): HTMLVideoElement | HTMLAudioElement {
+    const el = document.createElement(kind);
+    if (!/^(blob|data):/.test(url)) el.crossOrigin = 'anonymous';
+    el.preload = 'auto';
+    el.src = url;
+    // While paused nothing else redraws the picture once the requested image has arrived.
+    if (kind === 'video') for (const evName of ['loadeddata', 'seeked']) el.addEventListener(evName, () => { if (!isPlaying) renderFrame(); });
+    return el;
+  }
+
+  function waitMedia(el: HTMLMediaElement): Promise<boolean> {
+    return new Promise((res) => {
+      if (el.readyState >= 1) return res(true);
+      const timer = setTimeout(() => done(false), 20000);
+      const done = (ok: boolean) => { clearTimeout(timer); el.removeEventListener('loadedmetadata', onOk); el.removeEventListener('error', onErr); res(ok); };
+      const onOk = () => done(true), onErr = () => done(false);
+      el.addEventListener('loadedmetadata', onOk); el.addEventListener('error', onErr);
+    });
+  }
+
+  /** Microphone recordings carry no duration: jumping to the end makes the browser compute it. */
+  async function fixUnknownDuration(el: HTMLMediaElement) {
+    if (el.duration !== Infinity) return;
+    await new Promise<void>((res) => {
+      const timer = setTimeout(res, 3000);
+      el.addEventListener('durationchange', () => { if (Number.isFinite(el.duration)) { clearTimeout(timer); res(); } });
+      el.currentTime = 1e7;
+    });
+    el.currentTime = 0;
+  }
+
+  /** Path that the player can read: the file itself, or a converted copy (AVI, HEVC, AC3 sound…). */
+  function playablePath(path: string, force = false): Promise<string> {
+    const key = (force ? '!' : '') + path;
+    let p = playablePaths.get(key);
+    if (!p) {
+      p = (async () => {
+        const info = await rustApi.mediaProbe(path).catch(() => null);
+        if (!info?.ffmpegReady || (!force && info.recommendedMode === 'direct')) return path;
+        showToast(`Conversion de « ${baseName(path)} » pour la lecture…`);
+        return rustApi.mediaTranscodeCompatible(path, force || info.recommendedMode === 'full').catch(() => path);
+      })();
+      playablePaths.set(key, p);
+      void p.then((r) => { if (r === path) playablePaths.delete(key); });
+    }
+    return p;
+  }
+
+  async function hydrateClipElements(clip: TimelineClip): Promise<void> {
+    if (clip.mediaType === 'text' || clip.mediaType === 'censor' || clip.videoEl || clip.imgEl || clip.audioEl) return;
+    clip.problem = undefined;
+    try {
+      let blob = embedded.get(clip.id);
+      if (!blob && !clip.sourcePath) {
+        blob = regeneratePreset(clip.name) || undefined;
+        if (!blob) { clip.problem = 'absent'; return; }
+        embedded.set(clip.id, blob);
+      }
+      if (clip.mediaType === 'image') {
+        if (!blob) {
+          const f = await rustApi.readFileDirect(clip.sourcePath!);
+          blob = new Blob([Uint8Array.from(atob(f.base64), (c) => c.charCodeAt(0))], { type: extToMime(f.name) });
+        }
+        const url = URL.createObjectURL(blob), im = new Image();
+        im.src = url;
+        const ok = await new Promise<boolean>((res) => { im.onload = () => res(true); im.onerror = () => res(false); });
+        if (!ok) { URL.revokeObjectURL(url); clip.problem = 'unreadable'; return; }
+        clip.imgEl = im; clip.mediaUrl = url;
+        return;
+      }
+      const kind = clip.mediaType === 'video' ? 'video' : 'audio';
+      const open = async (url: string) => {
+        const el = makeMediaEl(kind, url);
+        if (!(await waitMedia(el)) || (kind === 'video' && !(el as HTMLVideoElement).videoWidth)) { el.removeAttribute('src'); return false; }
+        await fixUnknownDuration(el);
+        if (kind === 'video') clip.videoEl = el as HTMLVideoElement; else clip.audioEl = el;
+        clip.mediaUrl = url;
+        return true;
+      };
+      if (blob) {
+        if (!(await open(URL.createObjectURL(blob)))) clip.problem = 'unreadable';
+        return;
+      }
+      const src = clip.sourcePath!, play = await playablePath(src);
+      let ok = await open(await rustApi.mediaStreamUrl(play));
+      if (!ok) {
+        await rustApi.readFileDirect(src); // throws when the file is gone
+        const converted = await playablePath(src, true);
+        ok = converted !== src && (await open(await rustApi.mediaStreamUrl(converted)));
+        if (!ok) { clip.problem = 'unreadable'; return; }
+      }
+      let peaks = peaksByPath.get(src);
+      if (!peaks) { peaks = rustApi.videoExtractPeaks(src, 80); peaksByPath.set(src, peaks); }
+      peaks.then((p) => { clip.peaks = p; renderTimeline(); }).catch(() => {});
+    } catch { clip.problem = 'absent'; }
+  }
+
+  /** Gives a copied clip its own player: two clips sharing one would stop each other. */
+  function cloneMedia(from: TimelineClip, copy: TimelineClip) {
+    if (from.videoEl && from.mediaUrl) copy.videoEl = makeMediaEl('video', from.mediaUrl) as HTMLVideoElement;
+    if (from.audioEl && from.mediaUrl) copy.audioEl = makeMediaEl('audio', from.mediaUrl) as HTMLAudioElement;
+    const blob = embedded.get(from.id);
+    if (blob) embedded.set(copy.id, blob);
   }
 
   async function restoreSerializedState(jsonStr: string) {
-    const arr = JSON.parse(jsonStr) as SerializedVideoClip[];
-    const prevMap = new Map(clips.map((c) => [c.id, c]));
-    clips = arr.map((s) => {
+    const st = JSON.parse(jsonStr) as { w: number; h: number; clips: SerializedVideoClip[] };
+    const prev = clips, prevMap = new Map(prev.map((c) => [c.id, c]));
+    projW = st.w; projH = st.h; syncFormatUi();
+    const next: TimelineClip[] = st.clips.map((s) => {
       const old = prevMap.get(s.id);
-      return { ...s, mediaUrl: old?.mediaUrl, videoEl: old?.videoEl, imgEl: old?.imgEl, audioEl: old?.audioEl, peaks: old?.peaks };
+      if (!old || old.sourcePath !== s.sourcePath) return { ...s };
+      return { ...s, mediaUrl: old.mediaUrl, videoEl: old.videoEl, imgEl: old.imgEl, audioEl: old.audioEl, peaks: old.peaks, problem: old.problem, fullUrl: old.fullUrl };
     });
-    for (const c of clips) if (!c.videoEl && !c.imgEl && !c.audioEl && c.sourcePath) await hydrateClipElements(c);
+    clips = next;
+    for (const c of prev) releaseClipMedia(c);
     if (!clips.some((c) => c.id === selectedClipId)) selectedClipId = null;
-    renderTimeline(); syncInspector(); renderFrame();
+    lastEditKey = '';
+    markChanged();
+    renderTimeline(); syncInspector(); syncMediaPlayback(); renderFrame();
+    for (const c of next) if (!c.problem) await hydrateClipElements(c);
+    renderTimeline(); syncInspector(); syncMediaPlayback(); renderFrame();
   }
 
   async function doUndo() {
-    if (!undoStack.length) return;
-    redoStack.push(JSON.stringify(serializeClipsList()));
-    await restoreSerializedState(undoStack.pop()!);
+    if (!undoStack.length || isExporting) return;
+    redoStack.push(snapshot());
+    const st = undoStack.pop()!;
     $<HTMLButtonElement>('#veUndoBtn').disabled = undoStack.length === 0; $<HTMLButtonElement>('#veRedoBtn').disabled = false;
+    await restoreSerializedState(st);
   }
   async function doRedo() {
-    if (!redoStack.length) return;
-    undoStack.push(JSON.stringify(serializeClipsList()));
-    await restoreSerializedState(redoStack.pop()!);
+    if (!redoStack.length || isExporting) return;
+    undoStack.push(snapshot());
+    const st = redoStack.pop()!;
     $<HTMLButtonElement>('#veUndoBtn').disabled = false; $<HTMLButtonElement>('#veRedoBtn').disabled = redoStack.length === 0;
+    await restoreSerializedState(st);
+  }
+
+  /** Length of the source of a clip; Infinity when unknown or not applicable. */
+  function mediaDuration(c: TimelineClip): number {
+    const d = (c.videoEl || c.audioEl)?.duration;
+    return d && Number.isFinite(d) ? d : Infinity;
   }
 
   function getTotalDuration(): number {
-    if (!clips.length) return 10;
-    return Math.max(4, ...clips.map((c) => c.startSec + c.durationSec));
+    return clips.length ? getContentEnd(clips) : 10;
   }
 
   function updateTimecodeUi() {
@@ -722,6 +923,22 @@ export function mountVideoEditor(
       if (Math.abs(val - end) <= snapSec) return end;
     }
     return val;
+  }
+
+  /** Snaps the start of a moved clip, or its end when the start is not near anything. */
+  function snapMove(start: number, dur: number, id: string): number {
+    const s = snapTime(start, id);
+    if (s !== start) return s;
+    const e = snapTime(start + dur, id);
+    return e !== start + dur ? e - dur : start;
+  }
+
+  /** Part of the waveform that the clip really plays. */
+  function visiblePeaks(c: TimelineClip): number[] {
+    const p = c.peaks || [], d = mediaDuration(c);
+    if (!Number.isFinite(d) || !p.length) return p;
+    const a = Math.floor((c.inOffsetSec / d) * p.length), b = Math.ceil(((c.inOffsetSec + c.durationSec * c.speed) / d) * p.length);
+    return p.slice(Math.max(0, a), Math.max(a + 1, b));
   }
 
   function renderTimeline() {
@@ -757,19 +974,24 @@ export function mountVideoEditor(
         const wPx = Math.max(22, clip.durationSec * pxPerSec);
         el.style.cssText = `position:absolute;top:4px;bottom:4px;left:${clip.startSec * pxPerSec}px;width:${wPx}px;background:${bg};color:#fff;border:${selBorder};border-radius:6px;display:flex;align-items:center;font-size:0.72rem;font-weight:600;cursor:grab;overflow:hidden;box-shadow:0 2px 6px rgba(0,0,0,0.25)`;
 
-        if (clip.peaks?.length) {
-          const bars = clip.peaks.map((p, i) => `<rect x="${(i / clip.peaks!.length) * 100}%" y="${Math.round((1 - p) * 100)}%" width="1%" height="${Math.max(4, Math.round(p * 100))}%" fill="rgba(255,255,255,0.28)"/>`).join('');
+        const peaks = visiblePeaks(clip);
+        if (peaks.length) {
+          const bars = peaks.map((p, i) => `<rect x="${(i / peaks.length) * 100}%" y="${Math.round((1 - p) * 100)}%" width="1%" height="${Math.max(4, Math.round(p * 100))}%" fill="rgba(255,255,255,0.28)"/>`).join('');
           el.innerHTML += `<svg viewBox="0 0 100 100" preserveAspectRatio="none" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none">${bars}</svg>`;
         }
         if (clip.keyframes?.length) {
-          clip.keyframes.forEach((kf) => {
+          clip.keyframes.filter((kf) => kf.timeOffsetSec >= 0 && kf.timeOffsetSec <= clip.durationSec).forEach((kf) => {
             const pct = Math.max(0, Math.min(98, (kf.timeOffsetSec / Math.max(0.1, clip.durationSec)) * 100));
             el.innerHTML += `<span style="position:absolute;left:${pct}%;bottom:2px;font-size:9px;color:#facc15;pointer-events:none">◆</span>`;
           });
         }
         const labelSpan = document.createElement('span');
         labelSpan.style.cssText = 'position:relative;z-index:2;padding:0 10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;pointer-events:none';
-        labelSpan.textContent = (clip.transitionIn && clip.transitionIn !== 'none' ? '✨ ' : '') + clip.name;
+        if (clip.problem) {
+          el.style.background = '#7f1d1d';
+          el.title = clip.problem === 'absent' ? `Fichier introuvable : ${clip.sourcePath || clip.name}` : `Format illisible : ${clip.sourcePath || clip.name}`;
+        }
+        labelSpan.textContent = (clip.problem ? '⚠️ ' : '') + (clip.transitionIn && clip.transitionIn !== 'none' ? '✨ ' : '') + clip.name;
         el.appendChild(labelSpan);
 
         const leftHandle = document.createElement('div'); leftHandle.style.cssText = 'position:absolute;left:0;top:0;bottom:0;width:7px;cursor:ew-resize;background:rgba(255,255,255,0.22);z-index:3';
@@ -781,21 +1003,22 @@ export function mountVideoEditor(
           ev.stopPropagation(); selectedClipId = clip.id; syncInspector(); renderTimeline();
           if (trackState[tk].locked) return showToast('🔒 Cette piste est verrouillée.');
           if (ev.target === leftHandle) dragMode = 'trimL'; else if (ev.target === rightHandle) dragMode = 'trimR'; else dragMode = 'move';
-          pushUndo();
-          const startX = ev.clientX, origStart = clip.startSec, origDur = clip.durationSec, origIn = clip.inOffsetSec;
+          const before = snapshot();
+          let changed = false;
+          const startX = ev.clientX, orig = { ...clip }, origStart = clip.startSec, origDur = clip.durationSec;
+          const maxDur = maxClipDuration(orig, mediaDuration(clip));
           const onMove = (mEv: MouseEvent) => {
             const dx = (mEv.clientX - startX) / pxPerSec;
-            if (dragMode === 'move') clip.startSec = Math.max(0, snapTime(Math.round((origStart + dx) * 20) / 20, clip.id));
+            if (!changed && Math.abs(mEv.clientX - startX) < 2) return;
+            if (!changed) { changed = true; pushUndo(before); }
+            if (dragMode === 'move') clip.startSec = Math.max(0, snapMove(Math.round((origStart + dx) * 20) / 20, origDur, clip.id));
             else if (dragMode === 'trimR') {
               const rawEnd = snapTime(Math.max(origStart + 0.2, Math.round((origStart + origDur + dx) * 20) / 20), clip.id);
-              clip.durationSec = Math.max(0.2, rawEnd - clip.startSec);
+              clip.durationSec = Math.min(maxDur, Math.max(0.2, rawEnd - clip.startSec));
             } else if (dragMode === 'trimL') {
-              const clampedDx = Math.min(origDur - 0.2, Math.max(-origStart, dx));
-              clip.startSec = Math.round((origStart + clampedDx) * 20) / 20;
-              clip.durationSec = Math.round((origDur - clampedDx) * 20) / 20;
-              clip.inOffsetSec = Math.max(0, origIn + clampedDx * clip.speed);
+              Object.assign(clip, trimClipStart(orig, snapTime(Math.round((origStart + dx) * 20) / 20, clip.id)));
             }
-            renderTimeline(); syncInspector(); renderFrame();
+            renderTimeline(); syncInspector(); syncMediaPlayback(); renderFrame();
           };
           const onUp = () => { dragMode = null; window.removeEventListener('mousemove', onMove); window.removeEventListener('mouseup', onUp); };
           window.addEventListener('mousemove', onMove); window.addEventListener('mouseup', onUp);
@@ -811,8 +1034,9 @@ export function mountVideoEditor(
     if (!c) { $('#veNoClip').style.display = 'block'; $('#veInspector').style.display = 'none'; return; }
     $('#veNoClip').style.display = 'none'; $('#veInspector').style.display = 'flex';
     $('#veClipTitle').textContent = c.name;
-    $('#veProxyBtn').style.display = c.mediaType === 'video' ? 'inline-flex' : 'none';
-    $<HTMLInputElement>('#veClipStart').value = String(c.startSec); $<HTMLInputElement>('#veClipDur').value = String(c.durationSec);
+    $('#veRelinkBtn').style.display = c.problem && c.sourcePath ? 'inline-flex' : 'none';
+    $('#veProxyBtn').style.display = c.mediaType === 'video' && !c.problem ? 'inline-flex' : 'none';
+    $<HTMLInputElement>('#veClipStart').value = String(Math.round(c.startSec * 1000) / 1000); $<HTMLInputElement>('#veClipDur').value = String(Math.round(c.durationSec * 1000) / 1000);
     $<HTMLSelectElement>('#veTransIn').value = c.transitionIn || 'none'; $<HTMLInputElement>('#veTransDur').value = String(c.transitionDurSec ?? 0.5);
     $<HTMLSelectElement>('#veMaskSel').value = c.maskKind || 'none';
     $<HTMLSelectElement>('#veBlendSel').value = (c.blendMode as string) || 'source-over';
@@ -830,11 +1054,12 @@ export function mountVideoEditor(
     $<HTMLInputElement>('#veClipVig').value = String(c.vignette || 0);
     $<HTMLInputElement>('#veChromaEn').checked = Boolean(c.chromaKey?.enabled); $<HTMLInputElement>('#veChromaCol').value = c.chromaKey?.color || '#00ff00'; $<HTMLInputElement>('#veChromaTol').value = String(c.chromaKey?.tolerance ?? 42);
     $<HTMLInputElement>('#veClipVol').value = String(c.volume); $('#veClipVolVal').textContent = `${c.volume}%`;
-    $<HTMLInputElement>('#veClipSpd').value = String(c.speed); $('#veClipSpdVal').textContent = `${c.speed}x`;
+    $<HTMLInputElement>('#veClipSpd').value = String(c.speed); $('#veClipSpdVal').textContent = `${Math.round(c.speed * 100) / 100}x`;
     $<HTMLSelectElement>('#veSpeedRampSel').value = c.speedRamp || 'flat';
     $<HTMLSelectElement>('#veAudioEqSel').value = c.audioEq || 'normal';
     $<HTMLInputElement>('#veClipFadeIn').value = String(c.fadeInSec); $<HTMLInputElement>('#veClipFadeOut').value = String(c.fadeOutSec);
-    $('#veKfList').textContent = c.keyframes?.length ? `${c.keyframes.length} image(s) clé : ${c.keyframes.map((k) => `${k.timeOffsetSec.toFixed(1)}s`).join(', ')}` : 'Aucune image clé';
+    const kfs = (c.keyframes || []).filter((k) => k.timeOffsetSec >= 0 && k.timeOffsetSec <= c.durationSec).sort((a, b) => a.timeOffsetSec - b.timeOffsetSec);
+    $('#veKfList').textContent = kfs.length ? `${kfs.length} image(s) clé : ${kfs.map((k) => `${k.timeOffsetSec.toFixed(1)}s`).join(', ')}` : 'Aucune image clé';
 
     const cp = $('#veCensorProps');
     if (c.mediaType === 'censor') {
@@ -856,34 +1081,50 @@ export function mountVideoEditor(
     } else tp.style.display = 'none';
   }
 
-  function drawStyledSubtitle(c: TimelineClip, localT: number, yPos: number) {
-    const txt = c.text || ''; if (!txt) return;
-    const sz = Math.round((c.fontSize || 54) * (projH / 720)), style = (c.subtitleStyle || 'karaoke') as SubtitleStyleKind;
-    ctx.font = `900 ${sz}px "Segoe UI", system-ui, sans-serif`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    const cx = projW / 2 + c.xOffset, cy = yPos + c.yOffset;
+  /** Draws around the current origin; `originY` is its position on the picture. */
+  function drawStyledSubtitle(c: TimelineClip, localT: number, originY: number) {
+    const txt = c.text || ''; if (!txt.trim()) return;
+    const baseSz = Math.round((c.fontSize || 54) * (projH / 720)), style = (c.subtitleStyle || 'karaoke') as SubtitleStyleKind;
+    const setFont = (px: number) => { ctx.font = `900 ${px}px "Segoe UI", system-ui, sans-serif`; };
+    setFont(baseSz); ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    const { size: sz, lines } = layoutSubtitle(txt, baseSz, projW * 0.94, 3, (t) => ctx.measureText(t).width);
+    setFont(sz);
+    // The last line stays where a single line would be; the block moves down only if it would leave the top.
+    const lineH = sz * 1.3, top = Math.max(-(lines.length - 1) * lineH, Math.min(0, sz * 0.7 - originY));
+    const lineY = (i: number) => top + i * lineH;
     if (style === 'karaoke') {
-      const words = txt.split(/\s+/).filter(Boolean);
-      const activeIdx = Math.min(words.length - 1, Math.floor((localT / Math.max(0.2, c.durationSec)) * words.length));
-      const fullW = ctx.measureText(txt).width; let curX = cx - fullW / 2; ctx.textAlign = 'left';
-      for (let i = 0; i < words.length; i++) {
-        const wStr = words[i] + (i < words.length - 1 ? ' ' : ''), ww = ctx.measureText(wStr).width;
-        if (i === activeIdx) { ctx.fillStyle = c.hiColor || '#facc15'; ctx.fillRect(curX - 4, cy - sz * 0.62, ww + 6, sz * 1.24); ctx.fillStyle = '#0f172a'; }
-        else { ctx.strokeStyle = '#000000'; ctx.lineWidth = Math.max(4, sz / 7); ctx.lineJoin = 'round'; ctx.strokeText(wStr, curX, cy); ctx.fillStyle = c.textColor || '#ffffff'; }
-        ctx.fillText(wStr, curX, cy); curX += ww;
-      }
-    } else if (style === 'pill') {
-      const w = ctx.measureText(txt).width + sz * 0.9, h = sz * 1.5;
-      ctx.fillStyle = c.hiColor && c.hiColor !== '#facc15' ? c.hiColor : 'rgba(15,23,42,0.86)';
-      ctx.beginPath(); ctx.roundRect(cx - w / 2, cy - h / 2, w, h, h / 2); ctx.fill();
-      ctx.fillStyle = c.textColor || '#ffffff'; ctx.fillText(txt, cx, cy);
-    } else if (style === 'neon') {
-      ctx.shadowColor = c.textColor || '#38bdf8'; ctx.shadowBlur = Math.round(sz * 0.45); ctx.fillStyle = '#ffffff'; ctx.fillText(txt, cx, cy);
-    } else if (style === 'outline') {
-      ctx.strokeStyle = '#000000'; ctx.lineWidth = Math.max(6, sz / 5); ctx.lineJoin = 'round'; ctx.strokeText(txt, cx, cy);
-      ctx.fillStyle = c.textColor || '#facc15'; ctx.fillText(txt, cx, cy);
-    } else {
-      ctx.shadowColor = 'rgba(0,0,0,0.85)'; ctx.shadowBlur = 10; ctx.fillStyle = c.textColor || '#ffffff'; ctx.fillText(txt, cx, cy);
+      const count = lines.reduce((n, l) => n + l.length, 0);
+      const activeIdx = Math.min(count - 1, Math.floor((localT / Math.max(0.2, c.durationSec)) * count));
+      ctx.textAlign = 'left';
+      let n = 0;
+      lines.forEach((words, li) => {
+        const y = lineY(li);
+        let curX = -ctx.measureText(words.join(' ')).width / 2;
+        for (let i = 0; i < words.length; i++, n++) {
+          const wStr = words[i] + (i < words.length - 1 ? ' ' : ''), ww = ctx.measureText(wStr).width;
+          if (n === activeIdx) { ctx.fillStyle = c.hiColor || '#facc15'; ctx.fillRect(curX - 4, y - sz * 0.62, ww + 6, sz * 1.24); ctx.fillStyle = '#0f172a'; }
+          else { ctx.strokeStyle = '#000000'; ctx.lineWidth = Math.max(4, sz / 7); ctx.lineJoin = 'round'; ctx.strokeText(wStr, curX, y); ctx.fillStyle = c.textColor || '#ffffff'; }
+          ctx.fillText(wStr, curX, y); curX += ww;
+        }
+      });
+      return;
     }
+    const rows = lines.map((words) => words.join(' '));
+    if (style === 'pill') {
+      const w = Math.max(...rows.map((r) => ctx.measureText(r).width)) + sz * 0.9, h = sz * 1.5 + (rows.length - 1) * lineH;
+      ctx.fillStyle = c.hiColor && c.hiColor !== '#facc15' ? c.hiColor : 'rgba(15,23,42,0.86)';
+      ctx.beginPath(); ctx.roundRect(-w / 2, lineY(0) - sz * 0.75, w, h, sz * 0.75); ctx.fill();
+      ctx.fillStyle = c.textColor || '#ffffff';
+    } else if (style === 'neon') {
+      ctx.shadowColor = c.textColor || '#38bdf8'; ctx.shadowBlur = Math.round(sz * 0.45); ctx.fillStyle = '#ffffff';
+    } else if (style === 'outline') {
+      ctx.strokeStyle = '#000000'; ctx.lineWidth = Math.max(6, sz / 5); ctx.lineJoin = 'round';
+      rows.forEach((r, i) => ctx.strokeText(r, 0, lineY(i)));
+      ctx.fillStyle = c.textColor || '#facc15';
+    } else {
+      ctx.shadowColor = 'rgba(0,0,0,0.85)'; ctx.shadowBlur = 10; ctx.fillStyle = c.textColor || '#ffffff';
+    }
+    rows.forEach((r, i) => ctx.fillText(r, 0, lineY(i)));
   }
 
   function drawCensorBox(c: TimelineClip, kf: { x: number; y: number }) {
@@ -894,44 +1135,68 @@ export function mountVideoEditor(
     ctx.save();
     if (c.censorMode === 'black') {
       ctx.fillStyle = '#000000'; ctx.fillRect(x0, y0, bw, bh);
-    } else if (c.censorMode === 'blur') {
-      censorCanvas.width = bw; censorCanvas.height = bh;
-      censorCtx.clearRect(0, 0, bw, bh);
-      censorCtx.filter = `blur(${Math.max(4, c.censorStrength ?? 16)}px)`;
-      censorCtx.drawImage(canvas, x0, y0, bw, bh, 0, 0, bw, bh);
-      ctx.drawImage(censorCanvas, x0, y0, bw, bh);
     } else {
-      const px = Math.max(4, Math.round((c.censorStrength ?? 16) * 1.1));
+      // Always a mosaic first: a blur alone is transparent on its edges and lets the original show through.
+      const strength = (c.censorStrength ?? 16) * refScale();
+      const px = Math.max(4, Math.round(strength * 1.1));
       const sw = Math.max(2, Math.round(bw / px)), sh = Math.max(2, Math.round(bh / px));
+      const blur = c.censorMode === 'blur';
       censorCanvas.width = sw; censorCanvas.height = sh;
-      censorCtx.imageSmoothingEnabled = false;
+      censorCtx.imageSmoothingEnabled = blur; censorCtx.imageSmoothingQuality = 'high';
       censorCtx.drawImage(canvas, x0, y0, bw, bh, 0, 0, sw, sh);
-      ctx.imageSmoothingEnabled = false;
+      ctx.imageSmoothingEnabled = blur;
       ctx.drawImage(censorCanvas, 0, 0, sw, sh, x0, y0, bw, bh);
       ctx.imageSmoothingEnabled = true;
+      if (blur) {
+        censorCanvas.width = bw; censorCanvas.height = bh;
+        censorCtx.filter = `blur(${Math.max(4, strength)}px)`;
+        censorCtx.drawImage(canvas, x0, y0, bw, bh, 0, 0, bw, bh);
+        censorCtx.filter = 'none';
+        ctx.drawImage(censorCanvas, x0, y0, bw, bh);
+      }
     }
-    if (c.id === selectedClipId && !isExporting) {
+    if (c.id === selectedClipId && !isExporting && !cleanFrame) {
       ctx.strokeStyle = '#ec4899'; ctx.lineWidth = 2; ctx.setLineDash([6, 4]); ctx.strokeRect(x0, y0, bw, bh);
     }
     ctx.restore();
+  }
+
+  const isInside = (c: TimelineClip) => playheadSec >= c.startSec && playheadSec < c.startSec + c.durationSec;
+
+  /** Clips whose last image stays under the transition of the clip that follows them. */
+  function heldClips(): Map<TimelineClip, TimelineClip> {
+    const held = new Map<TimelineClip, TimelineClip>();
+    for (const c of clips) {
+      if (!c.transitionIn || !['crossfade', 'slideLeft', 'slideRight', 'zoomIn', 'wipeRight'].includes(c.transitionIn) || c.mediaType === 'text' || !isInside(c)) continue;
+      if (playheadSec - c.startSec >= (c.transitionDurSec ?? 0.5)) continue;
+      const prev = clips.find((p) => p !== c && p.track === c.track && (p.mediaType === 'video' || p.mediaType === 'image')
+        && Math.abs(p.startSec + p.durationSec - c.startSec) < 0.05 && !isInside(p));
+      if (prev) held.set(c, prev);
+    }
+    return held;
+  }
+
+  /** Picture without the editing marks, for a file. */
+  function renderCleanFrame() {
+    cleanFrame = true;
+    try { renderFrame(); } finally { cleanFrame = false; }
   }
 
   function renderFrame() {
     canvas.width = projW; canvas.height = projH;
     ctx.fillStyle = '#000000'; ctx.fillRect(0, 0, projW, projH);
 
-    const active = clips.filter((c) => playheadSec >= c.startSec && playheadSec <= c.startSec + c.durationSec);
+    const active = clips.filter(isInside), held = heldClips();
     for (const tk of ['video1', 'video2', 'text'] as TrackKind[]) {
       if (trackState[tk].hidden) continue;
-      for (const c of active.filter((x) => x.track === tk)) {
-        const localT = playheadSec - c.startSec;
+      const queue = active.filter((x) => x.track === tk).flatMap((x) => (held.has(x) ? [held.get(x)!, x] : [x]));
+      for (const c of queue) {
+        const localT = Math.min(playheadSec - c.startSec, Math.max(0, c.durationSec - 0.001));
         const kf = evaluateKeyframes(c.keyframes, localT, { x: c.xOffset, y: c.yOffset, scale: c.scale, rotation: c.rotationDeg || 0, opacity: c.opacity });
         const tr = computeTransitionState(c.transitionIn, localT, c.transitionDurSec ?? 0.5, projW);
         const effVfxKind = hoverVfxKind || c.vfxKind;
         const vfx = computeVfxFrame(effVfxKind, playheadSec);
-        let alpha = (kf.opacity / 100) * tr.alphaMul;
-        if (c.fadeInSec > 0 && localT < c.fadeInSec) alpha *= localT / c.fadeInSec;
-        if (c.fadeOutSec > 0 && c.durationSec - localT < c.fadeOutSec) alpha *= Math.max(0, (c.durationSec - localT) / c.fadeOutSec);
+        const alpha = (kf.opacity / 100) * tr.alphaMul * fadeLevel(c, localT);
 
         const lut = hoverLutCss !== null ? hoverLutCss : (VIDEO_LUTS.find((l) => l.id === c.lutPreset)?.filterCss || '');
         const tempSep = (c.temperature || 0) > 0 ? Math.min(40, (c.temperature || 0) * 0.8) : 0;
@@ -946,7 +1211,7 @@ export function mountVideoEditor(
 
           if (c.autoBlurBg) {
             const bgScale = Math.max(projW / sw, projH / sh) * 1.08;
-            ctx.save(); ctx.filter = 'blur(26px) brightness(72%)';
+            ctx.save(); ctx.globalAlpha = Math.max(0, Math.min(1, alpha)); ctx.filter = 'blur(26px) brightness(72%)';
             ctx.drawImage(srcEl, (projW - sw * bgScale) / 2, (projH - sh * bgScale) / 2, sw * bgScale, sh * bgScale);
             ctx.restore();
           }
@@ -964,7 +1229,9 @@ export function mountVideoEditor(
           applyVideoMaskClip(ctx, c.maskKind, dw, dh);
 
           if (c.chromaKey?.enabled) {
-            const cw = Math.min(640, sw), ch = Math.min(360, sh);
+            // Same proportions as the source; more pixels for a file than for the live preview.
+            const k = Math.min(1, Math.sqrt((isExporting || cleanFrame ? 1280 * 720 : 640 * 360) / (sw * sh)));
+            const cw = Math.max(1, Math.round(sw * k)), ch = Math.max(1, Math.round(sh * k));
             chromaCanvas.width = cw; chromaCanvas.height = ch; chromaCtx.drawImage(srcEl, 0, 0, cw, ch);
             const img = chromaCtx.getImageData(0, 0, cw, ch);
             applyChromaKeyBuffer(img.data, c.chromaKey.color, c.chromaKey.tolerance);
@@ -982,7 +1249,13 @@ export function mountVideoEditor(
           }
         } else if (c.mediaType === 'text') {
           ctx.save(); ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
-          drawStyledSubtitle(c, localT, projH * 0.84);
+          const cy = projH * 0.84 + kf.y;
+          if (tr.wipeProgress < 1) { ctx.beginPath(); ctx.rect(0, 0, projW * tr.wipeProgress, projH); ctx.clip(); }
+          ctx.translate(projW / 2 + kf.x + tr.offsetX + tr.glitchShift, cy);
+          if (kf.rotation) ctx.rotate((kf.rotation * Math.PI) / 180);
+          const zoom = (kf.scale / 100) * tr.scaleMul;
+          if (zoom !== 1) ctx.scale(zoom, zoom);
+          drawStyledSubtitle(c, localT, cy);
           ctx.restore();
         }
 
@@ -1029,7 +1302,7 @@ export function mountVideoEditor(
       }
     }
 
-    if (!isExporting && (centerGuides.x || centerGuides.y)) {
+    if (!isExporting && !cleanFrame && (centerGuides.x || centerGuides.y)) {
       ctx.save(); ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 2; ctx.setLineDash([8, 6]);
       if (centerGuides.x) { ctx.beginPath(); ctx.moveTo(projW / 2, 0); ctx.lineTo(projW / 2, projH); ctx.stroke(); }
       if (centerGuides.y) { ctx.beginPath(); ctx.moveTo(0, projH / 2); ctx.lineTo(projW, projH / 2); ctx.stroke(); }
@@ -1037,20 +1310,98 @@ export function mountVideoEditor(
     }
   }
 
-  function syncMediaPlayback() {
+  // ---- Sound: the preview and the export use the same mixer, so the file sounds like what was heard.
+  interface AudioChain { source: MediaElementAudioSourceNode; gain: GainNode; eq: AudioEqKind | null; nodes: AudioNode[] }
+  let audioCtx: AudioContext | null = null;
+  let audioMaster: GainNode | null = null;
+  const audioChains = new WeakMap<HTMLMediaElement, AudioChain>();
+
+  async function resumeAudio() {
+    try {
+      if (!audioCtx) {
+        audioCtx = new AudioContext();
+        audioMaster = audioCtx.createGain();
+        audioMaster.connect(audioCtx.destination);
+      }
+      if (audioCtx.state !== 'running') await Promise.race([audioCtx.resume(), new Promise((r) => setTimeout(r, 1500))]);
+    } catch { audioCtx = null; audioMaster = null; }
+  }
+
+  function applyEq(ch: AudioChain, kind: AudioEqKind) {
+    const ac = audioCtx!;
+    ch.source.disconnect(); ch.nodes.forEach((n) => n.disconnect());
+    const biquad = (type: BiquadFilterType, freq: number, gain = 0, q = 0.8) => {
+      const n = ac.createBiquadFilter(); n.type = type; n.frequency.value = freq; n.gain.value = gain; n.Q.value = q; return n;
+    };
+    let nodes: AudioNode[] = [];
+    if (kind === 'podcast') {
+      const comp = ac.createDynamicsCompressor(); comp.threshold.value = -22; comp.ratio.value = 3;
+      nodes = [biquad('highpass', 85), biquad('peaking', 3200, 4), comp];
+    } else if (kind === 'bass') nodes = [biquad('lowshelf', 130, 8)];
+    else if (kind === 'phone') nodes = [biquad('highpass', 400), biquad('lowpass', 3200)];
+    else if (kind === 'denoise') nodes = [biquad('highpass', 110), biquad('lowpass', 8500)];
+    [ch.source as AudioNode, ...nodes, ch.gain].reduce((a, b) => a.connect(b));
+    if (kind === 'echo') {
+      const delay = ac.createDelay(1), back = ac.createGain(), wet = ac.createGain();
+      delay.delayTime.value = 0.26; back.gain.value = 0.42; wet.gain.value = 0.45;
+      ch.source.connect(delay); delay.connect(back); back.connect(delay); delay.connect(wet); wet.connect(ch.gain);
+      nodes = [delay, back, wet];
+    }
+    ch.nodes = nodes; ch.eq = kind;
+  }
+
+  function chainFor(el: HTMLMediaElement): AudioChain | null {
+    let ch = audioChains.get(el);
+    if (!ch && audioCtx?.state === 'running' && audioMaster) {
+      const gain = audioCtx.createGain(); gain.connect(audioMaster);
+      ch = { source: audioCtx.createMediaElementSource(el), gain, eq: null, nodes: [] };
+      audioChains.set(el, ch);
+    }
+    return ch || null;
+  }
+
+  function setClipSound(el: HTMLMediaElement, c: TimelineClip, localT: number) {
+    const level = trackState[c.track].muted ? 0 : (Math.max(0, c.volume) / 100) * fadeLevel(c, localT);
+    const ch = chainFor(el);
+    if (!ch) { el.volume = Math.max(0, Math.min(1, level)); return; }
+    if (ch.eq !== (c.audioEq || 'normal')) applyEq(ch, c.audioEq || 'normal');
+    el.volume = 1;
+    ch.gain.gain.value = Math.min(2, level);
+  }
+
+  /** The clip that drives each player: the one being shown, else the next one to come. */
+  function mediaOwners(): Map<HTMLMediaElement, TimelineClip> {
+    const held = new Set(heldClips().values()), owners = new Map<HTMLMediaElement, TimelineClip>();
+    const rank = (c: TimelineClip) => (isInside(c) ? -2 : held.has(c) ? -1 : c.startSec > playheadSec ? c.startSec - playheadSec : 1e9 + playheadSec - c.startSec);
     for (const c of clips) {
-      const inside = playheadSec >= c.startSec && playheadSec <= c.startSec + c.durationSec;
-      const localT = Math.max(0, playheadSec - c.startSec);
-      const targetTime = c.inOffsetSec + evaluateSpeedRamp(c.speed, c.speedRamp, localT, c.durationSec);
       const el = c.videoEl || c.audioEl; if (!el) continue;
-      el.volume = trackState[c.track].muted ? 0 : Math.max(0, Math.min(1, c.volume / 100));
-      el.playbackRate = Math.max(0.25, Math.min(4, c.speed));
-      if (isPlaying && inside) {
-        if (Math.abs(el.currentTime - targetTime) > 0.28) el.currentTime = targetTime;
+      const cur = owners.get(el);
+      if (!cur || rank(c) < rank(cur)) owners.set(el, c);
+    }
+    return owners;
+  }
+
+  function syncMediaPlayback() {
+    for (const [el, c] of mediaOwners()) {
+      const inside = isInside(c), localT = Math.max(0, Math.min(c.durationSec, playheadSec - c.startSec));
+      let target = c.inOffsetSec + evaluateSpeedRamp(c.speed, c.speedRamp, localT, c.durationSec);
+      const end = Number.isFinite(el.duration) ? el.duration - 0.04 : Infinity, atEnd = target >= end;
+      if (atEnd) target = Math.max(0, end);
+      if (isPlaying && inside) setClipSound(el, c, localT);
+      const rate = speedRampRate(c.speed, c.speedRamp, localT, c.durationSec);
+      if (Math.abs(el.playbackRate - rate) > 0.01) el.playbackRate = rate;
+      if (isPlaying && inside && !atEnd) {
+        if (Math.abs(el.currentTime - target) > 0.28) el.currentTime = target;
         if (el.paused) el.play().catch(() => {});
+      } else if (isPlaying && inside && !el.paused) {
+        /* last instants of the source: let it finish; play() on a finished media would restart it */
       } else {
         if (!el.paused) el.pause();
-        if (inside && Math.abs(el.currentTime - targetTime) > 0.08) el.currentTime = targetTime;
+        // A paused player still empties its buffer over the first instants of the next clip.
+        const ch = audioChains.get(el);
+        if (ch) ch.gain.gain.value = 0;
+        // Also places the clips to come on their first image, so that a cut does not start with a black picture.
+        if (Math.abs(el.currentTime - target) > (isPlaying ? 0.08 : 0.015)) el.currentTime = target;
       }
     }
   }
@@ -1058,30 +1409,59 @@ export function mountVideoEditor(
   function loop(now: number) {
     if (!isPlaying) return;
     if (!lastTickMs) lastTickMs = now;
-    playheadSec += (now - lastTickMs) / 1000; lastTickMs = now;
-    if (playheadSec >= getTotalDuration()) { stopPlayback(false); return; }
+    playheadSec += Math.max(0, now - lastTickMs) / 1000; lastTickMs = now;
+    if (playheadSec >= getTotalDuration()) {
+      if (onExportEnd) onExportEnd(); else stopPlayback(false);
+      return;
+    }
     syncMediaPlayback(); renderFrame(); updateTimecodeUi();
     rafId = requestAnimationFrame(loop);
   }
-  function startPlayback() { if (!clips.length) return; stopSoundPreview(); isPlaying = true; lastTickMs = 0; $('#vePlayBtn').textContent = '⏸ Pause'; syncMediaPlayback(); rafId = requestAnimationFrame(loop); }
-  function stopPlayback(resetTime = false) { isPlaying = false; cancelAnimationFrame(rafId); $('#vePlayBtn').textContent = '▶️ Lecture'; if (resetTime) playheadSec = 0; syncMediaPlayback(); renderFrame(); updateTimecodeUi(); }
+  function startPlayback() {
+    if (!clips.length || isPlaying) return;
+    stopSoundPreview(); void resumeAudio();
+    if (playheadSec >= getTotalDuration() - 0.05) playheadSec = 0;
+    isPlaying = true; lastTickMs = 0; $('#vePlayBtn').textContent = '⏸ Pause'; syncMediaPlayback(); rafId = requestAnimationFrame(loop);
+  }
+  function stopPlayback(resetTime = false) {
+    isPlaying = false; cancelAnimationFrame(rafId); $('#vePlayBtn').textContent = '▶️ Lecture';
+    playheadSec = resetTime ? 0 : Math.min(playheadSec, Math.max(0, getTotalDuration() - 0.01));
+    syncMediaPlayback(); renderFrame(); updateTimecodeUi();
+  }
+  function setPlayhead(sec: number) { playheadSec = Math.max(0, sec); syncMediaPlayback(); renderFrame(); updateTimecodeUi(); }
+
+  /** Position, scale, rotation or opacity; on an animated clip the value goes into the keyframe under the cursor. */
+  function setTransform(c: TimelineClip, patch: { x?: number; y?: number; scale?: number; rotation?: number; opacity?: number }) {
+    const t = playheadSec - c.startSec;
+    if (c.keyframes?.length && t >= 0 && t <= c.durationSec) c.keyframes = upsertKeyframe(c.keyframes, t, patch, transformOf(c));
+    if (patch.x !== undefined) c.xOffset = patch.x;
+    if (patch.y !== undefined) c.yOffset = patch.y;
+    if (patch.scale !== undefined) c.scale = patch.scale;
+    if (patch.rotation !== undefined) c.rotationDeg = patch.rotation;
+    if (patch.opacity !== undefined) c.opacity = patch.opacity;
+  }
+  const transformOf = (c: TimelineClip) => ({ x: c.xOffset, y: c.yOffset, scale: c.scale, rotation: c.rotationDeg || 0, opacity: c.opacity });
 
   // Direct Canvas Dragging for Text, V2 Overlays & Censor Boxes with center snap guides!
   canvas.addEventListener('mousedown', (ev) => {
     const c = clips.find((x) => x.id === selectedClipId && (x.mediaType === 'text' || x.mediaType === 'censor' || x.track === 'video2'));
     if (!c || trackState[c.track].locked) return;
-    pushUndo();
+    const before = snapshot();
+    let changed = false;
     const r = canvas.getBoundingClientRect();
     const sx = projW / Math.max(1, r.width), sy = projH / Math.max(1, r.height);
-    const startX = ev.clientX, startY = ev.clientY, origX = c.xOffset, origY = c.yOffset;
+    const startX = ev.clientX, startY = ev.clientY;
+    const { x: origX, y: origY } = evaluateKeyframes(c.keyframes, playheadSec - c.startSec, transformOf(c));
     const onMove = (me: MouseEvent) => {
+      if (!changed && Math.hypot(me.clientX - startX, me.clientY - startY) < 2) return;
+      if (!changed) { changed = true; pushUndo(before); }
       let nx = Math.round(origX + (me.clientX - startX) * sx);
       let ny = Math.round(origY + (me.clientY - startY) * sy);
       centerGuides.x = Math.abs(nx) < 16;
       centerGuides.y = Math.abs(ny) < 16;
       if (centerGuides.x) nx = 0;
       if (centerGuides.y) ny = 0;
-      c.xOffset = nx; c.yOffset = ny;
+      setTransform(c, { x: nx, y: ny });
       renderFrame();
     };
     const onUp = () => {
@@ -1094,16 +1474,15 @@ export function mountVideoEditor(
   });
 
   async function addMediaPath(path: string) {
-    const f = await rustApi.readFileDirect(path), mime = extToMime(f.name);
-    pushUndo();
-    const endV1 = clips.filter((c) => c.track === 'video1').reduce((m, c) => Math.max(m, c.startSec + c.durationSec), 0);
-    const endA1 = clips.filter((c) => c.track === 'audio').reduce((m, c) => Math.max(m, c.startSec + c.durationSec), 0);
+    if (isExporting) return showToast('Attendez la fin de l’exportation.');
+    let f: { name: string };
+    try { f = await rustApi.readFileDirect(path); } catch (e) { return showToast(`« ${baseName(path)} » impossible à ouvrir : ${errText(e)}`); }
+    const mime = extToMime(f.name);
     clipSeq++;
     const mediaType: 'video' | 'image' | 'audio' = mime.startsWith('image/') ? 'image' : mime.startsWith('audio/') ? 'audio' : 'video';
-    const track: TrackKind = mediaType === 'image' ? (clips.some((c) => c.track === 'video1') ? 'video2' : 'video1') : mediaType === 'audio' ? 'audio' : 'video1';
     const clip: TimelineClip = {
-      id: 'vc_' + clipSeq, track, name: `${mediaType === 'image' ? '🖼️' : mediaType === 'audio' ? '🎵' : '🎬'} ${f.name}`,
-      sourcePath: path, mediaType, startSec: mediaType === 'audio' ? endA1 : endV1, durationSec: 6, inOffsetSec: 0,
+      id: 'vc_' + clipSeq, track: 'video1', name: `${mediaType === 'image' ? '🖼️' : mediaType === 'audio' ? '🎵' : '🎬'} ${f.name}`,
+      sourcePath: path, mediaType, startSec: 0, durationSec: 6, inOffsetSec: 0,
       volume: 100, speed: 1, speedRamp: 'flat', audioEq: 'normal', opacity: 100, brightness: 100, contrast: 100, saturate: 100,
       temperature: 0, hueDeg: 0, blurPx: 0, vignette: 0, fadeInSec: 0, fadeOutSec: 0,
       scale: 100, xOffset: 0, yOffset: 0, rotationDeg: 0, lutPreset: 'none', blendMode: 'source-over',
@@ -1111,23 +1490,116 @@ export function mountVideoEditor(
       chromaKey: { enabled: false, color: '#00ff00', tolerance: 42 }, keyframes: []
     };
     await hydrateClipElements(clip);
-    if (clip.videoEl && Number.isFinite(clip.videoEl.duration) && clip.videoEl.duration > 0) clip.durationSec = Math.round(clip.videoEl.duration * 10) / 10;
-    else if (clip.audioEl && Number.isFinite(clip.audioEl.duration) && clip.audioEl.duration > 0) clip.durationSec = Math.round(clip.audioEl.duration * 10) / 10;
+    if (clip.problem) return showToast(`« ${f.name} » n’a pas été ajouté : format illisible ou fichier endommagé.`);
+    const d = mediaDuration(clip);
+    if (Number.isFinite(d)) clip.durationSec = Math.max(0.05, Math.floor(d * 1000) / 1000);
+    pushUndo();
+    // Placed after the wait: other clips may have been added meanwhile.
+    clip.track = mediaType === 'image' ? (clips.some((c) => c.track === 'video1') ? 'video2' : 'video1') : mediaType === 'audio' ? 'audio' : 'video1';
+    clip.startSec = getContentEnd(clips.filter((c) => c.track === (mediaType === 'audio' ? 'audio' : 'video1')));
     clips.push(clip); selectedClipId = clip.id;
-    renderTimeline(); syncInspector(); renderFrame(); showToast(`Ajouté : ${f.name}`);
+    renderTimeline(); syncInspector(); syncMediaPlayback(); renderFrame(); showToast(`Ajouté : ${f.name}`);
+  }
+
+  function syncFormatUi() {
+    const pick = (sel: HTMLSelectElement, value: string, label: string) => {
+      if (![...sel.options].some((o) => o.value === value)) sel.add(new Option(label, value));
+      sel.value = value;
+    };
+    pick($<HTMLSelectElement>('#veResSel'), `${projW}x${projH}`, `${projW} × ${projH}`);
+    pick($<HTMLSelectElement>('#veFpsSel'), String(projFps), `${projFps}fps`);
+  }
+
+  function syncTrackUi() {
+    for (const tk of Object.keys(trackState) as TrackKind[]) {
+      root.querySelector(`[data-thide="${tk}"]`)!.textContent = trackState[tk].hidden ? '🚫' : '👁';
+      root.querySelector(`[data-tmute="${tk}"]`)!.textContent = trackState[tk].muted ? '🔇' : '🔊';
+      root.querySelector(`[data-tlock="${tk}"]`)!.textContent = trackState[tk].locked ? '🔒' : '🔓';
+    }
+  }
+
+  // The desktop app replaces window.confirm with an asynchronous dialog.
+  const confirmReplace = async () => !isDirty() || await confirm('Le montage en cours a des modifications non enregistrées. Le remplacer et les perdre ?');
+
+  /** Second place to look for a moved file: next to `nearPath`, under the same name. */
+  const sameFolder = (nearPath: string, file: string) => nearPath.slice(0, nearPath.length - baseName(nearPath).length) + baseName(file);
+
+  async function hydrateOrFind(c: TimelineClip, nearPath: string | null) {
+    await hydrateClipElements(c);
+    if (c.problem !== 'absent' || !c.sourcePath || !nearPath) return;
+    const old = c.sourcePath, other = sameFolder(nearPath, old);
+    if (other === old) return;
+    c.sourcePath = other;
+    await hydrateClipElements(c);
+    if (c.problem) { c.sourcePath = old; c.problem = 'absent'; }
+  }
+
+  async function loadProject(proj: ToolityyVidProject, path: string | null) {
+    stopPlayback(false);
+    const old = clips;
+    clips = [];
+    old.forEach(releaseClipMedia);
+    embedded.clear();
+    undoStack = []; redoStack = [];
+    $<HTMLButtonElement>('#veUndoBtn').disabled = true; $<HTMLButtonElement>('#veRedoBtn').disabled = true;
+    projName = proj.name; projW = proj.width; projH = proj.height; projFps = proj.fps; playheadSec = proj.playheadSec; projPath = path;
+    manualMarkers = proj.markers || []; beatMarkers = proj.beatMarkers || [];
+    for (const tk of Object.keys(trackState) as TrackKind[]) {
+      const t = proj.trackState?.[tk];
+      trackState[tk] = { hidden: Boolean(t?.hidden), muted: Boolean(t?.muted), locked: Boolean(t?.locked) };
+    }
+    clipSeq = proj.clips.reduce((m, c) => Math.max(m, Number(/^vc_(\d+)$/.exec(c.id)?.[1] || 0)), proj.clips.length + 1);
+    const seen = new Set<string>();
+    const mine: TimelineClip[] = proj.clips.map(({ embeddedMedia, ...c }) => {
+      const id = seen.has(c.id) ? 'vc_' + ++clipSeq : c.id;
+      seen.add(id);
+      if (embeddedMedia) { try { embedded.set(id, dataUrlToBlob(embeddedMedia)); } catch { /* shown as missing below */ } }
+      return { ...c, id };
+    });
+    clips = mine;
+    selectedClipId = clips[0]?.id || null;
+    clearTimeout(autosaveTimer); autosavePending = false;
+    savedRevision = ++revision;
+    syncFormatUi(); syncTrackUi(); renderTimeline(); syncInspector(); renderFrame();
+    for (const c of mine) await hydrateOrFind(c, path);
+    renderTimeline(); syncInspector(); syncMediaPlayback(); renderFrame();
+    const bad = [...new Set(mine.filter((c) => c.problem).map((c) => baseName(c.sourcePath || c.name)))];
+    if (bad.length) showToast(`Projet « ${proj.name} » chargé, mais ${bad.length} média(s) introuvable(s) ou illisible(s) : ${bad.slice(0, 3).join(', ')}${bad.length > 3 ? '…' : ''}. Sélectionnez le clip ⚠️ puis « Relier… ».`);
+    else showToast(`Projet « ${proj.name} » chargé !`);
   }
 
   async function openProjectPath(path: string) {
-    const raw = await rustApi.readTextFile(path), proj = parseVidProject(raw);
-    projName = proj.name; projW = proj.width; projH = proj.height; projFps = proj.fps; playheadSec = proj.playheadSec;
-    clips = proj.clips.map((c) => ({ ...c })); clipSeq = clips.length + 1;
-    for (const c of clips) await hydrateClipElements(c);
-    selectedClipId = clips[0]?.id || null; renderTimeline(); syncInspector(); renderFrame(); showToast(`Projet « ${proj.name} » chargé !`);
+    if (isExporting) return showToast('Attendez la fin de l’exportation.');
+    let proj: ToolityyVidProject;
+    try { proj = parseVidProject(await rustApi.readTextFile(path)); }
+    catch (e) { return showToast('Projet impossible à ouvrir : ' + (e instanceof SyntaxError ? 'fichier endommagé.' : errText(e))); }
+    if (!(await confirmReplace()) || isExporting) return;
+    await loadProject(proj, path);
   }
 
-  const pickMediaAndAdd = async () => { const picked = await rustApi.pickFile([{ name: 'Vidéos & Images', extensions: ['mp4', 'webm', 'mov', 'mkv', 'avi', 'png', 'jpg', 'jpeg', 'webp'] }], true); for (const p of picked) await addMediaPath(p); };
+  async function saveProject(saveAs = false): Promise<void> {
+    if (!clips.length) return showToast('Le montage est vide.');
+    const ext = '.toolityy-vid';
+    if (!isTauriRuntime()) return downloadBlob(new Blob([serializeVidProject(await buildProjectDto())], { type: 'application/json' }), safeFileName(projName) + ext);
+    let path = saveAs ? null : projPath;
+    if (!path) {
+      path = await rustApi.saveFilePath(safeFileName(projName) + ext, [{ name: 'Projet Vidéo Toolityy', extensions: ['toolityy-vid'] }]);
+      if (!path) return showToast('Enregistrement annulé.');
+      if (!path.toLowerCase().endsWith(ext)) path += ext;
+    }
+    const oldName = projName, rev = revision;
+    projName = baseName(path).slice(0, -ext.length) || projName;
+    try {
+      const url = await blobToDataUrl(new Blob([serializeVidProject(await buildProjectDto())], { type: 'application/json' }));
+      await rustApi.writeBase64File(path, url.slice(url.indexOf(',') + 1));
+    } catch (e) { projName = oldName; return showToast('Projet NON enregistré : ' + errText(e)); }
+    projPath = path; savedRevision = rev;
+    showToast(`💼 Projet enregistré : ${baseName(path)}`);
+  }
+
+  const pickMediaAndAdd = run(async () => { const picked = await rustApi.pickFile([{ name: 'Vidéos & Images', extensions: ['mp4', 'webm', 'mov', 'mkv', 'avi', 'png', 'jpg', 'jpeg', 'webp'] }], true); for (const p of picked) await addMediaPath(p); });
   $('#veAddVideoBtn').addEventListener('click', pickMediaAndAdd); $('#veEmptyAddBtn').addEventListener('click', pickMediaAndAdd);
-  $('#veAddAudioBtn').addEventListener('click', async () => { const picked = await rustApi.pickFile([{ name: 'Audio', extensions: ['mp3', 'wav', 'ogg', 'm4a', 'flac'] }], true); for (const p of picked) await addMediaPath(p); });
+  $('#veAddAudioBtn').addEventListener('click', run(async () => { const picked = await rustApi.pickFile([{ name: 'Audio', extensions: ['mp3', 'wav', 'ogg', 'm4a', 'flac'] }], true); for (const p of picked) await addMediaPath(p); }));
   $('#veAddTextBtn').addEventListener('click', () => {
     const txt = prompt('Texte du titre / sous-titre :', 'MON TITRE'); if (!txt || !txt.trim()) return;
     pushUndo(); clipSeq++;
@@ -1140,31 +1612,33 @@ export function mountVideoEditor(
     if (!target || !target.sourcePath) return showToast('Ajoutez d’abord une vidéo ou un audio.');
     showToast('Détection des phrases parlées en cours…');
     try {
-      const segs = await rustApi.videoDetectSpeech(target.sourcePath);
+      const segs = mapSourceSegments(target, await rustApi.videoDetectSpeech(target.sourcePath));
       if (!segs.length) return showToast('Aucun segment parlé détecté.');
       pushUndo();
       for (let i = 0; i < segs.length; i++) {
         clipSeq++;
         clips.push({
           id: 'vc_' + clipSeq, track: 'text', name: `💬 Sub #${i + 1}`,
-          startSec: target.startSec + segs[i].start_sec, durationSec: Math.max(0.4, segs[i].end_sec - segs[i].start_sec), inOffsetSec: 0,
+          startSec: segs[i].startSec, durationSec: Math.max(0.2, segs[i].durationSec), inOffsetSec: 0,
           mediaType: 'text', text: `Phrase ${i + 1}`, textColor: '#ffffff', hiColor: '#facc15', fontSize: 48, subtitleStyle: 'karaoke',
           volume: 100, speed: 1, opacity: 100, brightness: 100, contrast: 100, saturate: 100, fadeInSec: 0.1, fadeOutSec: 0.1, scale: 100, xOffset: 0, yOffset: 0
         });
       }
-      renderTimeline(); renderFrame(); showToast(`${segs.length} sous-titres synchronisés créés !`);
-    } catch (e: any) { showToast('Erreur : ' + (e?.message || e)); }
+      renderTimeline(); renderFrame(); showToast(`${segs.length} passages repérés : complétez leur texte avec « 💬 Éditer subs ».`);
+    } catch (e: any) { showToast('Erreur : ' + errText(e)); }
   });
 
   $('#veEditSubsBtn').addEventListener('click', () => {
     const subs = clips.filter((c) => c.mediaType === 'text').sort((a, b) => a.startSec - b.startSec);
     if (!subs.length) return showToast('Aucun sous-titre ou titre sur la timeline.');
     const list = $('#veSubList'); list.innerHTML = '';
+    let recorded = false;
     subs.forEach((s) => {
       const row = document.createElement('div');
       row.style.cssText = 'display:grid;grid-template-columns:86px 1fr;gap:6px;align-items:center';
-      row.innerHTML = `<span class="t-mono" style="font-size:0.72rem">${fmtTimecode(s.startSec)}</span><input type="text" class="t-input" value="${esc(s.text || '')}" />`;
+      row.innerHTML = `<span class="t-mono" style="font-size:0.72rem">${fmtTimecode(s.startSec)}</span><input type="text" class="t-input" value="${esc((s.text || '').replace(/\n/g, ' '))}" />`;
       row.querySelector('input')!.addEventListener('input', (ev) => {
+        if (!recorded) { recorded = true; pushUndo(); } else markChanged();
         s.text = (ev.target as HTMLInputElement).value;
         s.name = `💬 ${s.text.slice(0, 14)}`;
       });
@@ -1180,37 +1654,49 @@ export function mountVideoEditor(
     if (!target || !target.sourcePath) return showToast('Sélectionnez un clip vidéo ou audio.');
     showToast('Suppression automatique des silences…');
     try {
-      const segs = await rustApi.videoDetectSpeech(target.sourcePath);
-      if (segs.length <= 1) return showToast('Aucun silence significatif détecté.');
+      const segs = mapSourceSegments(target, await rustApi.videoDetectSpeech(target.sourcePath));
+      const kept = segs.reduce((n, x) => n + x.durationSec, 0);
+      if (!segs.length || kept > target.durationSec - 0.3) return showToast('Aucun silence significatif détecté.');
+      if (!clips.includes(target)) return;
       pushUndo();
+      // Two players taking turns are enough, however many pieces there are.
+      const spare: TimelineClip = { ...target };
+      cloneMedia(target, spare);
       let cursor = target.startSec;
-      const newClips: TimelineClip[] = [];
-      segs.forEach((s, i) => {
-        const dur = Math.max(0.25, s.end_sec - s.start_sec);
+      const newClips: TimelineClip[] = segs.map((x, i) => {
         clipSeq++;
-        newClips.push({ ...target, id: 'vc_' + clipSeq, name: `${target.name} #${i + 1}`, startSec: Math.round(cursor * 100) / 100, durationSec: Math.round(dur * 100) / 100, inOffsetSec: target.inOffsetSec + s.start_sec * target.speed });
-        cursor += dur;
+        const src = i % 2 ? spare : target, last = i === segs.length - 1;
+        const piece: TimelineClip = {
+          ...target, videoEl: src.videoEl, audioEl: src.audioEl, id: 'vc_' + clipSeq, name: `${target.name} #${i + 1}`,
+          startSec: cursor, durationSec: x.durationSec, inOffsetSec: x.inOffsetSec, speedRamp: 'flat',
+          keyframes: target.keyframes?.map((k) => ({ ...k, timeOffsetSec: k.timeOffsetSec - (x.startSec - target.startSec) })),
+          fadeInSec: i ? 0 : target.fadeInSec, fadeOutSec: last ? target.fadeOutSec : 0, transitionIn: i ? 'none' : target.transitionIn
+        };
+        cursor = piece.startSec + piece.durationSec;
+        return piece;
       });
       clips = clips.filter((x) => x.id !== target.id).concat(newClips);
       selectedClipId = newClips[0]?.id || null;
-      renderTimeline(); syncInspector(); renderFrame();
-      showToast(`${segs.length} séquences dynamiques conservées sans silences !`);
-    } catch (e: any) { showToast('Erreur : ' + (e?.message || e)); }
+      renderTimeline(); syncInspector(); syncMediaPlayback(); renderFrame();
+      showToast(`${segs.length} séquence(s) conservée(s) sans silences !`);
+    } catch (e: any) { showToast('Erreur : ' + errText(e)); }
   });
 
   $('#veBeatsBtn').addEventListener('click', async () => {
     const target = clips.find((c) => c.id === selectedClipId && (c.peaks?.length || c.sourcePath)) || clips.find((c) => c.peaks?.length || c.sourcePath);
     if (!target) return showToast('Sélectionnez un clip audio ou vidéo.');
-    const peaks = target.peaks?.length ? target.peaks : (target.sourcePath ? await rustApi.videoExtractPeaks(target.sourcePath, 180).catch(() => []) : []);
+    const peaks = target.sourcePath ? await rustApi.videoExtractPeaks(target.sourcePath, 400).catch(() => []) : target.peaks || [];
     if (!peaks.length) return showToast('Aucune piste audio analysable.');
-    beatMarkers = detectBeatsFromPeaks(peaks, target.durationSec).map((t) => target.startSec + t);
-    renderTimeline();
-    showToast(`${beatMarkers.length} repères de rythme (jaunes) ajoutés !`);
+    const srcDur = Number.isFinite(mediaDuration(target)) ? mediaDuration(target) : target.durationSec;
+    const beats = detectBeatsFromPeaks(peaks, srcDur).map((t) => ({ start_sec: t, end_sec: t + 0.06 }));
+    beatMarkers = mapSourceSegments(target, beats).map((b) => Math.round(b.startSec * 100) / 100);
+    markChanged(); renderTimeline();
+    showToast(`${beatMarkers.length} repères de rythme (jaunes) ajoutés${srcDur / peaks.length > 0.15 ? ' — approximatifs sur un son aussi long' : ''} !`);
   });
 
   $('#veMarkerBtn').addEventListener('click', () => {
     const t = Math.round(playheadSec * 100) / 100;
-    if (!manualMarkers.includes(t)) manualMarkers.push(t);
+    if (!manualMarkers.includes(t)) { manualMarkers = [...manualMarkers, t]; markChanged(); }
     renderTimeline(); showToast(`🔖 Repère posé à ${fmtTimecode(t)}`);
   });
 
@@ -1221,27 +1707,31 @@ export function mountVideoEditor(
       const chunks: BlobPart[] = []; micRec = new MediaRecorder(micStream); const startAt = playheadSec, t0 = Date.now();
       micRec.ondataavailable = (ev) => { if (ev.data.size > 0) chunks.push(ev.data); };
       micRec.onstop = () => {
-        micStream?.getTracks().forEach((t) => t.stop());
-        const blob = new Blob(chunks, { type: 'audio/webm' }), url = URL.createObjectURL(blob), aud = document.createElement('audio'); aud.src = url;
+        micStream?.getTracks().forEach((t) => t.stop()); micStream = null;
+        $('#veRecMicBtn').textContent = '🔴 Micro';
+        if (!chunks.length) return showToast('Aucun son enregistré.');
+        const blob = new Blob(chunks, { type: 'audio/webm' });
         pushUndo(); clipSeq++;
         const dur = Math.max(0.5, Math.round(((Date.now() - t0) / 1000) * 10) / 10);
-        const c: TimelineClip = { id: 'vc_' + clipSeq, track: 'audio', name: '🎙️ Voix-off', startSec: startAt, durationSec: dur, inOffsetSec: 0, mediaType: 'audio', mediaUrl: url, audioEl: aud, volume: 100, speed: 1, audioEq: 'podcast', opacity: 100, brightness: 100, contrast: 100, saturate: 100, fadeInSec: 0.1, fadeOutSec: 0.1, scale: 100, xOffset: 0, yOffset: 0 };
+        const c: TimelineClip = { id: 'vc_' + clipSeq, track: 'audio', name: '🎙️ Voix-off', startSec: startAt, durationSec: dur, inOffsetSec: 0, mediaType: 'audio', volume: 100, speed: 1, audioEq: 'podcast', opacity: 100, brightness: 100, contrast: 100, saturate: 100, fadeInSec: 0.1, fadeOutSec: 0.1, scale: 100, xOffset: 0, yOffset: 0 };
+        embedded.set(c.id, blob);
         clips.push(c); selectedClipId = c.id; renderTimeline(); syncInspector(); showToast('Voix-off ajoutée !');
+        void hydrateClipElements(c).then(() => { c.durationSec = Math.min(c.durationSec, maxClipDuration(c, mediaDuration(c))); renderTimeline(); syncInspector(); });
       };
       micRec.start(); $('#veRecMicBtn').textContent = '⏹ Stop'; if (!isPlaying) startPlayback();
-    } catch { showToast('Micro indisponible ou refusé.'); }
+    } catch { micStream?.getTracks().forEach((t) => t.stop()); micStream = null; micRec = null; showToast('Micro indisponible ou refusé.'); }
   });
 
   root.querySelectorAll<HTMLButtonElement>('.ve-thide').forEach((b) => b.addEventListener('click', () => {
-    const tk = b.dataset.thide as TrackKind; trackState[tk].hidden = !trackState[tk].hidden;
+    const tk = b.dataset.thide as TrackKind; trackState[tk].hidden = !trackState[tk].hidden; markChanged();
     b.textContent = trackState[tk].hidden ? '🚫' : '👁'; renderTimeline(); renderFrame();
   }));
   root.querySelectorAll<HTMLButtonElement>('.ve-tmute').forEach((b) => b.addEventListener('click', () => {
-    const tk = b.dataset.tmute as TrackKind; trackState[tk].muted = !trackState[tk].muted;
+    const tk = b.dataset.tmute as TrackKind; trackState[tk].muted = !trackState[tk].muted; markChanged();
     b.textContent = trackState[tk].muted ? '🔇' : '🔊'; syncMediaPlayback();
   }));
   root.querySelectorAll<HTMLButtonElement>('.ve-tlock').forEach((b) => b.addEventListener('click', () => {
-    const tk = b.dataset.tlock as TrackKind; trackState[tk].locked = !trackState[tk].locked;
+    const tk = b.dataset.tlock as TrackKind; trackState[tk].locked = !trackState[tk].locked; markChanged();
     b.textContent = trackState[tk].locked ? '🔒' : '🔓';
   }));
 
@@ -1253,36 +1743,57 @@ export function mountVideoEditor(
   $('#veSplitBtn').addEventListener('click', () => {
     const c = clips.find((x) => x.id === selectedClipId);
     if (!c || playheadSec <= c.startSec + 0.1 || playheadSec >= c.startSec + c.durationSec - 0.1) return showToast('Placez le curseur rouge sur le clip.');
-    pushUndo(); const splitAt = playheadSec - c.startSec, origDur = c.durationSec; c.durationSec = Math.round(splitAt * 10) / 10; clipSeq++;
-    clips.push({ ...c, id: 'vc_' + clipSeq, name: c.name + ' (2)', startSec: playheadSec, durationSec: Math.round((origDur - splitAt) * 10) / 10, inOffsetSec: c.inOffsetSec + splitAt * c.speed });
-    renderTimeline(); syncInspector();
+    if (trackState[c.track].locked) return showToast('🔒 Cette piste est verrouillée.');
+    pushUndo(); clipSeq++;
+    const ramped = Boolean(c.speedRamp && c.speedRamp !== 'flat');
+    const { first, second } = splitClip(c, playheadSec - c.startSec);
+    const tail: TimelineClip = { ...c, ...second, id: 'vc_' + clipSeq, name: c.name + ' (2)' };
+    cloneMedia(c, tail);
+    Object.assign(c, first);
+    clips.push(tail);
+    renderTimeline(); syncInspector(); syncMediaPlayback(); renderFrame();
+    if (ramped) showToast('Clip scindé : la courbe de vitesse devient une vitesse constante dans chaque partie.');
   });
   $('#veDupBtn').addEventListener('click', () => {
     const c = clips.find((x) => x.id === selectedClipId); if (!c) return;
     pushUndo(); clipSeq++;
-    const copy: TimelineClip = { ...c, id: 'vc_' + clipSeq, name: c.name + ' (copie)', startSec: c.startSec + c.durationSec };
-    clips.push(copy); selectedClipId = copy.id; renderTimeline(); syncInspector();
+    const mates = clips.filter((x) => x.track === c.track), at = c.startSec + c.durationSec;
+    const free = !mates.some((x) => x !== c && x.startSec < at + c.durationSec - 0.01 && x.startSec + x.durationSec > at + 0.01);
+    const copy: TimelineClip = { ...c, id: 'vc_' + clipSeq, name: c.name + ' (copie)', startSec: free ? at : getContentEnd(mates) };
+    cloneMedia(c, copy);
+    clips.push(copy); selectedClipId = copy.id; renderTimeline(); syncInspector(); syncMediaPlayback();
   });
   $('#veDetachAudioBtn').addEventListener('click', () => {
-    const c = clips.find((x) => x.id === selectedClipId && x.mediaType === 'video'); if (!c) return showToast('Sélectionnez un clip vidéo.');
-    pushUndo(); clipSeq++; const aud = document.createElement('audio'); aud.src = c.mediaUrl || '';
-    const audioClip: TimelineClip = { id: 'vc_' + clipSeq, track: 'audio', name: `🔊 ${c.name}`, sourcePath: c.sourcePath, mediaType: 'audio', mediaUrl: c.mediaUrl, audioEl: aud, startSec: c.startSec, durationSec: c.durationSec, inOffsetSec: c.inOffsetSec, peaks: c.peaks, volume: c.volume, speed: c.speed, opacity: 100, brightness: 100, contrast: 100, saturate: 100, fadeInSec: 0, fadeOutSec: 0, scale: 100, xOffset: 0, yOffset: 0 };
-    c.volume = 0; clips.push(audioClip); selectedClipId = audioClip.id; renderTimeline(); syncInspector();
-  });
-  $('#veFreezeBtn').addEventListener('click', () => {
-    renderFrame(); const dataUrl = canvas.toDataURL('image/png'), im = new Image(); im.src = dataUrl;
+    const c = clips.find((x) => x.id === selectedClipId && x.mediaType === 'video'); if (!c || !c.mediaUrl) return showToast('Sélectionnez un clip vidéo.');
     pushUndo(); clipSeq++;
-    const c: TimelineClip = { id: 'vc_' + clipSeq, track: 'video2', name: '❄️ Arrêt image', mediaType: 'image', mediaUrl: dataUrl, imgEl: im, startSec: playheadSec, durationSec: 3, inOffsetSec: 0, volume: 100, speed: 1, opacity: 100, brightness: 100, contrast: 100, saturate: 100, fadeInSec: 0, fadeOutSec: 0, scale: 100, xOffset: 0, yOffset: 0 };
-    clips.push(c); selectedClipId = c.id; renderTimeline(); syncInspector();
+    const url = c.fullUrl || c.mediaUrl;
+    const audioClip: TimelineClip = { id: 'vc_' + clipSeq, track: 'audio', name: `🔊 ${c.name}`, sourcePath: c.sourcePath, mediaType: 'audio', mediaUrl: url, audioEl: makeMediaEl('audio', url) as HTMLAudioElement, startSec: c.startSec, durationSec: c.durationSec, inOffsetSec: c.inOffsetSec, peaks: c.peaks, volume: c.volume, speed: c.speed, speedRamp: c.speedRamp, audioEq: c.audioEq, opacity: 100, brightness: 100, contrast: 100, saturate: 100, fadeInSec: c.fadeInSec, fadeOutSec: c.fadeOutSec, scale: 100, xOffset: 0, yOffset: 0 };
+    c.volume = 0; clips.push(audioClip); selectedClipId = audioClip.id; renderTimeline(); syncInspector(); syncMediaPlayback();
   });
-  $('#veSnapFrameBtn').addEventListener('click', async () => {
+  $('#veFreezeBtn').addEventListener('click', run(async () => {
+    if (!clips.length) return;
+    renderCleanFrame();
+    const at = playheadSec, blob = dataUrlToBlob(canvas.toDataURL('image/jpeg', 0.95));
     renderFrame();
+    clipSeq++;
+    const c: TimelineClip = { id: 'vc_' + clipSeq, track: 'video2', name: '❄️ Arrêt image', mediaType: 'image', startSec: at, durationSec: 3, inOffsetSec: 0, volume: 100, speed: 1, opacity: 100, brightness: 100, contrast: 100, saturate: 100, fadeInSec: 0, fadeOutSec: 0, scale: 100, xOffset: 0, yOffset: 0 };
+    embedded.set(c.id, blob);
+    await hydrateClipElements(c);
+    if (c.problem) return showToast('Arrêt sur image impossible.');
+    pushUndo(); clips.push(c); selectedClipId = c.id; renderTimeline(); syncInspector(); renderFrame();
+  }));
+  $('#veSnapFrameBtn').addEventListener('click', async () => {
+    renderCleanFrame();
     const blob = await new Promise<Blob | null>((res) => canvas.toBlob(res, 'image/png'));
-    if (blob) await downloadBlob(blob, `${projName}-miniature.png`);
+    renderFrame();
+    if (blob) await downloadBlob(blob, `${safeFileName(projName)}-miniature.png`);
   });
+  /** Call it once `clip` is out of `clips`. */
   function releaseClipMedia(clip: TimelineClip) {
     for (const el of [clip.videoEl, clip.audioEl]) {
-      if (!el) continue;
+      if (!el || clips.some((c) => c.videoEl === el || c.audioEl === el)) continue;
+      const ch = audioChains.get(el);
+      if (ch) { ch.source.disconnect(); ch.nodes.forEach((n) => n.disconnect()); ch.gain.disconnect(); audioChains.delete(el); }
       try { el.pause(); el.removeAttribute('src'); el.load(); } catch { /* ignore */ }
     }
     // Blob URLs (synth audio, voice-over, imported images) are owned by the
@@ -1295,7 +1806,9 @@ export function mountVideoEditor(
   }
 
   $('#veDelClipBtn').addEventListener('click', () => {
-    if (!selectedClipId) return;
+    const sel = clips.find((c) => c.id === selectedClipId);
+    if (!sel) return;
+    if (trackState[sel.track].locked) return showToast('🔒 Cette piste est verrouillée.');
     pushUndo();
     const removed = clips.find((c) => c.id === selectedClipId);
     clips = clips.filter((c) => c.id !== selectedClipId);
@@ -1307,38 +1820,80 @@ export function mountVideoEditor(
   $('#veProxyBtn').addEventListener('click', async () => {
     const c = clips.find((x) => x.id === selectedClipId && x.sourcePath); if (!c || !c.sourcePath) return;
     showToast('Création du proxy 720p fluide…');
-    try { const proxyPath = await rustApi.videoGenerateProxy(c.sourcePath), url = await rustApi.mediaStreamUrl(proxyPath); if (c.videoEl) { c.videoEl.src = url; c.mediaUrl = url; } showToast('Proxy 720p activé !'); }
-    catch (e: any) { showToast('Proxy : ' + (e?.message || e)); }
+    try {
+      const url = await rustApi.mediaStreamUrl(await rustApi.videoGenerateProxy(c.sourcePath));
+      if (!c.videoEl || !clips.includes(c)) return;
+      if (!c.fullUrl) c.fullUrl = c.mediaUrl;
+      c.videoEl.src = url; c.mediaUrl = url;
+      await waitMedia(c.videoEl); syncMediaPlayback(); renderFrame();
+      showToast('Proxy 720p activé pour l’aperçu (l’export garde la qualité d’origine).');
+    } catch (e: any) { showToast('Proxy : ' + errText(e)); }
   });
 
-  $('#veSaveProjBtn').addEventListener('click', async () => { await downloadBlob(new Blob([serializeVidProject(buildProjectDto())], { type: 'application/json' }), `${projName}.toolityy-vid`); });
-  $('#veOpenProjBtn').addEventListener('click', async () => { const picked = await rustApi.pickFile([{ name: 'Projet Vidéo Toolityy', extensions: ['toolityy-vid'] }]); if (picked[0]) await openProjectPath(picked[0]); });
-  $('#veRecoverBtn').addEventListener('click', async () => {
-    const raw = await rustApi.storeGet<string>(AUTOSAVE_VID_KEY, '');
-    if (raw) { const p = parseVidProject(raw); projW = p.width; projH = p.height; projFps = p.fps; playheadSec = p.playheadSec; clips = p.clips.map((c) => ({ ...c })); clipSeq = clips.length + 1; for (const c of clips) await hydrateClipElements(c); renderTimeline(); syncInspector(); renderFrame(); showToast('Dernier projet restauré !'); }
-  });
+  $('#veRelinkBtn').addEventListener('click', run(async () => {
+    const c = clips.find((x) => x.id === selectedClipId && x.sourcePath && x.problem); if (!c) return;
+    const [picked] = await rustApi.pickFile([{ name: 'Média', extensions: [baseName(c.sourcePath!).split('.').pop() || '*', 'mp4', 'webm', 'mov', 'mkv', 'avi', 'png', 'jpg', 'jpeg', 'webp', 'mp3', 'wav', 'ogg', 'm4a', 'flac'] }]);
+    if (!picked) return;
+    pushUndo();
+    const old = c.sourcePath!;
+    let found = 0;
+    for (const x of clips.filter((y) => y.problem && y.sourcePath)) {
+      if (x.sourcePath === old) { x.sourcePath = picked; await hydrateClipElements(x); } else await hydrateOrFind(x, picked);
+      if (!x.problem) found++;
+    }
+    renderTimeline(); syncInspector(); syncMediaPlayback(); renderFrame();
+    showToast(found ? `${found} clip(s) relié(s).` : 'Ce fichier n’est pas lisible.');
+  }));
 
-  $('#veImpSrtBtn').addEventListener('click', async () => {
+  $('#veSaveProjBtn').addEventListener('click', (e) => run(() => saveProject(e.shiftKey))());
+  $('#veOpenProjBtn').addEventListener('click', run(async () => { const picked = await rustApi.pickFile([{ name: 'Projet Vidéo Toolityy', extensions: ['toolityy-vid'] }]); if (picked[0]) await openProjectPath(picked[0]); }));
+  const recover = async (raw: string) => {
+    if (!raw || !(await confirmReplace()) || isExporting) return;
+    await loadProject(parseVidProject(raw), null);
+    savedRevision = -1; // recovered but not saved by the user yet
+  };
+  $('#veRecoverBtn').addEventListener('click', run(async () => recover(recoverRaw || (await rustApi.storeGet<string>(AUTOSAVE_VID_KEY, '')))));
+  $('#veRecoverPrevBtn').addEventListener('click', run(async () => recover(recoverPrevRaw)));
+
+  $('#veImpSrtBtn').addEventListener('click', run(async () => {
     const picked = await rustApi.pickFile([{ name: 'Sous-titres', extensions: ['srt', 'vtt'] }]); if (!picked[0]) return;
     const cues = parseSrtContent(await rustApi.readTextFile(picked[0])); if (!cues.length) return showToast('Aucun sous-titre valide.');
     pushUndo();
     cues.forEach((q, i) => { clipSeq++; clips.push({ id: 'vc_' + clipSeq, track: 'text', name: `💬 ${q.text.slice(0, 14) || i + 1}`, startSec: q.startSec, durationSec: Math.max(0.3, q.endSec - q.startSec), inOffsetSec: 0, mediaType: 'text', text: q.text, textColor: '#ffffff', hiColor: '#facc15', fontSize: 50, subtitleStyle: 'karaoke', volume: 100, speed: 1, opacity: 100, brightness: 100, contrast: 100, saturate: 100, fadeInSec: 0, fadeOutSec: 0, scale: 100, xOffset: 0, yOffset: 0 }); });
     renderTimeline(); renderFrame(); showToast(`${cues.length} sous-titres importés !`);
-  });
+  }));
   $('#veExpSrtBtn').addEventListener('click', async () => {
     const textClips = clips.filter((c) => c.track === 'text' && c.text).sort((a, b) => a.startSec - b.startSec);
     if (!textClips.length) return showToast('Aucun sous-titre à exporter.');
     await downloadBlob(new Blob([exportSrtContent(textClips.map((c) => ({ startSec: c.startSec, endSec: c.startSec + c.durationSec, text: c.text! })))], { type: 'text/plain;charset=utf-8' }), 'sous-titres.srt');
   });
 
-  $('#veResSel').addEventListener('change', (e) => { const [w, h] = (e.target as HTMLSelectElement).value.split('x').map(Number); projW = w; projH = h; renderFrame(); });
-  $('#veFpsSel').addEventListener('change', (e) => { projFps = Number((e.target as HTMLSelectElement).value) || 30; });
+  $('#veResSel').addEventListener('change', (e) => {
+    const [w, h] = (e.target as HTMLSelectElement).value.split('x').map(Number);
+    if (!w || !h || (w === projW && h === projH)) return;
+    pushUndo();
+    // Offsets are in pixels of the picture: without this a title, or a mask over a face, would move away.
+    const main = clips.find((c) => c.track === 'video1' && (c.videoEl?.videoWidth || c.imgEl?.naturalWidth));
+    const k = offsetScaleForResize(projW, projH, w, h, main?.videoEl?.videoWidth || main?.imgEl?.naturalWidth, main?.videoEl?.videoHeight || main?.imgEl?.naturalHeight);
+    for (const c of clips) {
+      c.xOffset = Math.round(c.xOffset * k * 100) / 100; c.yOffset = Math.round(c.yOffset * k * 100) / 100;
+      c.keyframes = c.keyframes?.map((f) => ({ ...f, x: f.x === undefined ? undefined : f.x * k, y: f.y === undefined ? undefined : f.y * k }));
+    }
+    projW = w; projH = h; syncInspector(); renderFrame();
+  });
+  $('#veFpsSel').addEventListener('change', (e) => { projFps = Number((e.target as HTMLSelectElement).value) || 30; markChanged(); });
   $('#veZoom').addEventListener('input', (e) => { pxPerSec = Number((e.target as HTMLInputElement).value); renderTimeline(); });
-  $('#veRuler').addEventListener('mousedown', (e) => { const rect = $('#veRuler').getBoundingClientRect(); playheadSec = Math.round((Math.max(0, e.clientX - rect.left) / pxPerSec) * 20) / 20; syncMediaPlayback(); renderFrame(); updateTimecodeUi(); });
+  $('#veRuler').addEventListener('mousedown', (e) => {
+    const seek = (ev: MouseEvent) => setPlayhead(Math.round(((ev.clientX - $('#veRuler').getBoundingClientRect().left) / pxPerSec) * 20) / 20);
+    const onUp = () => { window.removeEventListener('mousemove', seek); window.removeEventListener('mouseup', onUp); };
+    window.addEventListener('mousemove', seek); window.addEventListener('mouseup', onUp);
+    seek(e);
+  });
 
-  const updSel = (fn: (c: TimelineClip) => void) => { const c = clips.find((x) => x.id === selectedClipId); if (!c) return; fn(c); renderTimeline(); renderFrame(); };
+  for (const evName of ['input', 'change', 'click']) $('#veInspector').addEventListener(evName, (e) => { editControl = (e.target as HTMLElement).id; }, true);
+  const updSel = (fn: (c: TimelineClip) => void) => { const c = clips.find((x) => x.id === selectedClipId); if (!c) return; pushUndoForEdit(c.id); fn(c); renderTimeline(); syncMediaPlayback(); renderFrame(); };
   $('#veClipStart').addEventListener('change', (e) => updSel((c) => { c.startSec = Math.max(0, Number((e.target as HTMLInputElement).value) || 0); }));
-  $('#veClipDur').addEventListener('change', (e) => updSel((c) => { c.durationSec = Math.max(0.2, Number((e.target as HTMLInputElement).value) || 1); }));
+  $('#veClipDur').addEventListener('change', (e) => { updSel((c) => { c.durationSec = Math.min(maxClipDuration(c, mediaDuration(c)), Math.max(0.2, Number((e.target as HTMLInputElement).value) || 1)); }); syncInspector(); });
   $('#veCensorMode').addEventListener('change', (e) => updSel((c) => { c.censorMode = (e.target as HTMLSelectElement).value as CensorModeKind; }));
   $('#veCensorStr').addEventListener('input', (e) => updSel((c) => { c.censorStrength = Number((e.target as HTMLInputElement).value); }));
   $('#veCensorW').addEventListener('input', (e) => updSel((c) => { c.censorW = Number((e.target as HTMLInputElement).value); }));
@@ -1356,11 +1911,10 @@ export function mountVideoEditor(
     const dur = (c.transitionDurSec ?? 0.5) + 0.35;
     const t0 = performance.now();
     const tick = (now: number) => {
-      if (isPlaying) return;
+      if (isPlaying || isExporting) return;
       const dt = (now - t0) / 1000;
       if (dt >= dur) return;
-      playheadSec = c.startSec + dt;
-      updateTimecodeUi(); renderFrame();
+      setPlayhead(c.startSec + dt);
       requestAnimationFrame(tick);
     };
     requestAnimationFrame(tick);
@@ -1373,13 +1927,13 @@ export function mountVideoEditor(
   $('#veVfxSel').addEventListener('change', (e) => updSel((c) => { c.vfxKind = (e.target as HTMLSelectElement).value as VideoVfxKind; }));
   $('#veAutoBlurBg').addEventListener('change', (e) => updSel((c) => { c.autoBlurBg = (e.target as HTMLInputElement).checked; }));
   $('#veLutSel').addEventListener('change', (e) => updSel((c) => { c.lutPreset = (e.target as HTMLSelectElement).value; }));
-  $('#veClipOp').addEventListener('input', (e) => updSel((c) => { c.opacity = Number((e.target as HTMLInputElement).value); $('#veClipOpVal').textContent = `${c.opacity}%`; }));
-  $('#veClipScale').addEventListener('input', (e) => updSel((c) => { c.scale = Number((e.target as HTMLInputElement).value); $('#veClipScaleVal').textContent = `${c.scale}%`; }));
-  $('#veClipX').addEventListener('change', (e) => updSel((c) => { c.xOffset = Number((e.target as HTMLInputElement).value) || 0; }));
-  $('#veClipY').addEventListener('change', (e) => updSel((c) => { c.yOffset = Number((e.target as HTMLInputElement).value) || 0; }));
+  $('#veClipOp').addEventListener('input', (e) => updSel((c) => { setTransform(c, { opacity: Number((e.target as HTMLInputElement).value) }); $('#veClipOpVal').textContent = `${c.opacity}%`; }));
+  $('#veClipScale').addEventListener('input', (e) => updSel((c) => { setTransform(c, { scale: Number((e.target as HTMLInputElement).value) }); $('#veClipScaleVal').textContent = `${c.scale}%`; }));
+  $('#veClipX').addEventListener('change', (e) => updSel((c) => { setTransform(c, { x: Number((e.target as HTMLInputElement).value) || 0 }); }));
+  $('#veClipY').addEventListener('change', (e) => updSel((c) => { setTransform(c, { y: Number((e.target as HTMLInputElement).value) || 0 }); }));
   $('#veMirrorHBtn').addEventListener('click', () => updSel((c) => { c.mirrorH = !c.mirrorH; }));
   $('#veMirrorVBtn').addEventListener('click', () => updSel((c) => { c.mirrorV = !c.mirrorV; }));
-  $('#veClipRot').addEventListener('input', (e) => updSel((c) => { c.rotationDeg = Number((e.target as HTMLInputElement).value); }));
+  $('#veClipRot').addEventListener('input', (e) => updSel((c) => { setTransform(c, { rotation: Number((e.target as HTMLInputElement).value) }); }));
   $('#veClipBri').addEventListener('input', (e) => updSel((c) => { c.brightness = Number((e.target as HTMLInputElement).value); }));
   $('#veClipCon').addEventListener('input', (e) => updSel((c) => { c.contrast = Number((e.target as HTMLInputElement).value); }));
   $('#veClipSat').addEventListener('input', (e) => updSel((c) => { c.saturate = Number((e.target as HTMLInputElement).value); }));
@@ -1391,7 +1945,21 @@ export function mountVideoEditor(
   $('#veChromaCol').addEventListener('input', (e) => updSel((c) => { c.chromaKey = { ...(c.chromaKey || { enabled: true, tolerance: 42 }), color: (e.target as HTMLInputElement).value }; }));
   $('#veChromaTol').addEventListener('input', (e) => updSel((c) => { c.chromaKey = { ...(c.chromaKey || { enabled: true, color: '#00ff00' }), tolerance: Number((e.target as HTMLInputElement).value) }; }));
   $('#veClipVol').addEventListener('input', (e) => updSel((c) => { c.volume = Number((e.target as HTMLInputElement).value); $('#veClipVolVal').textContent = `${c.volume}%`; }));
-  $('#veClipSpd').addEventListener('input', (e) => updSel((c) => { c.speed = Number((e.target as HTMLInputElement).value); $('#veClipSpdVal').textContent = `${c.speed}x`; }));
+  // Length of source to show while the slider moves: going back to 1x must give the first length back.
+  let speedEdit = { id: '', speed: 0, dur: 0, span: 0 };
+  $('#veClipSpd').addEventListener('input', (e) => {
+    updSel((c) => {
+      const end = c.startSec + c.durationSec;
+      if (speedEdit.id !== c.id || speedEdit.speed !== c.speed || speedEdit.dur !== c.durationSec) speedEdit.span = c.durationSec * c.speed;
+      c.speed = Number((e.target as HTMLInputElement).value) || 1;
+      if (c.mediaType !== 'video' && c.mediaType !== 'audio') return;
+      // The same images last more or less time; a slowed clip grows only up to the next one.
+      const next = Math.min(Infinity, ...clips.filter((x) => x !== c && x.track === c.track && x.startSec >= end - 0.01).map((x) => x.startSec));
+      c.durationSec = Math.max(0.05, Math.min(speedEdit.span / c.speed, Math.max(c.durationSec, next - c.startSec), maxClipDuration(c, mediaDuration(c))));
+      speedEdit = { id: c.id, speed: c.speed, dur: c.durationSec, span: speedEdit.span };
+    });
+    syncInspector();
+  });
   $('#veSpeedRampSel').addEventListener('change', (e) => updSel((c) => { c.speedRamp = (e.target as HTMLSelectElement).value as SpeedRampKind; }));
   $('#veAudioEqSel').addEventListener('change', (e) => updSel((c) => { c.audioEq = (e.target as HTMLSelectElement).value as AudioEqKind; }));
   $('#veClipFadeIn').addEventListener('change', (e) => updSel((c) => { c.fadeInSec = Math.max(0, Number((e.target as HTMLInputElement).value) || 0); }));
@@ -1400,8 +1968,7 @@ export function mountVideoEditor(
   $('#veAddKfBtn').addEventListener('click', () => {
     updSel((c) => {
       const off = Math.max(0, Math.min(c.durationSec, Math.round((playheadSec - c.startSec) * 100) / 100));
-      const kf: ClipKeyframe = { timeOffsetSec: off, x: c.xOffset, y: c.yOffset, scale: c.scale, rotation: c.rotationDeg || 0, opacity: c.opacity };
-      c.keyframes = (c.keyframes || []).filter((k) => Math.abs(k.timeOffsetSec - off) > 0.05).concat(kf);
+      c.keyframes = upsertKeyframe(c.keyframes, off, {}, transformOf(c));
       showToast(`Image clé posée à ${off.toFixed(1)}s !`);
     }); syncInspector();
   });
@@ -1409,97 +1976,190 @@ export function mountVideoEditor(
 
   $('#veCancelExpBtn').addEventListener('click', () => { cancelExportRequested = true; rustApi.videoExportCancel().catch(() => {}); });
 
-  $('#veExportBtn').addEventListener('click', async () => {
+  const setExportText = (t: string) => { $('#veExportTxt').textContent = t; };
+  const pause = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+  /** Swaps the proxies for the original files; returns the function that puts them back. */
+  async function useFullQuality(): Promise<() => void> {
+    const swapped = [...new Map(clips.filter((c) => c.fullUrl && c.videoEl).map((c) => [c.videoEl!, c])).values()];
+    for (const c of swapped) {
+      const el = c.videoEl!;
+      el.src = c.fullUrl!;
+      if (!(await waitMedia(el))) throw new Error(`« ${c.name} » : fichier d’origine illisible.`);
+    }
+    return () => { for (const c of swapped) if (c.videoEl && c.mediaUrl) c.videoEl.src = c.mediaUrl; };
+  }
+
+  /** Plays the edit once and records it. Returns null if the user cancelled. */
+  async function captureTimeline(total: number): Promise<Blob | null> {
+    stopPlayback(true);
+    await resumeAudio();
+    syncMediaPlayback();
+    // Every player must show its first image before the recording starts.
+    for (let i = 0; i < 100 && clips.some((c) => c.videoEl && (c.videoEl.readyState < 2 || c.videoEl.seeking)); i++) await pause(80);
+    if (cancelExportRequested) return null;
+    renderFrame();
+
+    const stream = canvas.captureStream(projFps);
+    let dest: MediaStreamAudioDestinationNode | null = null;
+    if (audioCtx?.state === 'running' && audioMaster) {
+      dest = audioCtx.createMediaStreamDestination();
+      audioMaster.connect(dest);
+      for (const track of dest.stream.getAudioTracks()) stream.addTrack(track);
+      for (const el of mediaOwners().keys()) chainFor(el);
+    } else if (clips.some(hasSound)) throw new Error('le son ne peut pas être enregistré (aucun périphérique audio actif).');
+
+    const recMime = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp9', 'video/webm'].find((m) => MediaRecorder.isTypeSupported(m)) || 'video/webm';
+    const rec = new MediaRecorder(stream, { mimeType: recMime, videoBitsPerSecond: projW * projH >= 3840 * 2160 ? 16_000_000 : 8_000_000 });
+    const chunks: BlobPart[] = [];
+    // A hidden window is no longer drawn: wait for it rather than record a frozen picture.
+    const onVisibility = () => {
+      if (rec.state === 'inactive') return;
+      if (document.hidden) { isPlaying = false; cancelAnimationFrame(rafId); syncMediaPlayback(); rec.pause(); }
+      else if (rec.state === 'paused') { rec.resume(); isPlaying = true; lastTickMs = 0; rafId = requestAnimationFrame(loop); }
+    };
+    let ticker: any = null;
+    try {
+      const done = new Promise<void>((res, rej) => {
+        rec.ondataavailable = (ev) => { if (ev.data.size > 0) chunks.push(ev.data); };
+        rec.onstop = () => res();
+        rec.onerror = () => rej(new Error('l’enregistrement du rendu a échoué.'));
+      });
+      const finish = () => {
+        isPlaying = false; cancelAnimationFrame(rafId);
+        if (rec.state !== 'inactive') rec.stop();
+      };
+      onExportEnd = finish;
+      ticker = setInterval(() => {
+        if (cancelExportRequested) return finish();
+        setExportText(document.hidden ? '⏸ Rendu en pause : gardez la fenêtre visible' : `⏳ Rendu : ${fmtTimecode(playheadSec)} / ${fmtTimecode(total)}`);
+      }, 150);
+      document.addEventListener('visibilitychange', onVisibility);
+      rec.start(); startPlayback();
+      if (document.hidden) onVisibility();
+      await done;
+    } finally {
+      clearInterval(ticker); onExportEnd = null;
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (rec.state !== 'inactive') { try { rec.stop(); } catch { /* already stopped */ } }
+      stream.getTracks().forEach((t) => t.stop());
+      if (dest && audioMaster) audioMaster.disconnect(dest);
+      stopPlayback(true);
+    }
+    if (cancelExportRequested) return null;
+    const blob = new Blob(chunks, { type: 'video/webm' });
+    if (!blob.size) throw new Error('le rendu est vide.');
+    return blob;
+  }
+
+  /** Encodes the recording with FFmpeg. Returns false if the user cancelled. */
+  async function encodeWithFfmpeg(blob: Blob, path: string, ext: string, total: number): Promise<boolean> {
+    if (!(await rustApi.mediaFfmpegStatus())) { setExportText('⬇️ Préparation encodeur FFmpeg…'); await rustApi.mediaInstallFfmpeg(); }
+    const parts: string[] = [];
+    let poll: any = null;
+    try {
+      for (let off = 0; off < blob.size; off += TEMP_PART_BYTES) {
+        if (cancelExportRequested) return false;
+        setExportText(`⚙️ Préparation du rendu ${Math.round((off / blob.size) * 100)} %…`);
+        const bytes = Array.from(new Uint8Array(await blob.slice(off, off + TEMP_PART_BYTES).arrayBuffer()));
+        const part = await rustApi.videoSaveTempBlob(bytes, 'webm');
+        if (parts.includes(part)) throw new Error('fichier temporaire en double.');
+        parts.push(part);
+        await pause(3); // the backend names these files by the millisecond
+      }
+      if (cancelExportRequested) return false;
+      setExportText(`⚙️ Encodage ${ext.toUpperCase()}…`);
+      poll = setInterval(async () => { try { const st = await rustApi.videoExportStatus(); if (st.running) setExportText(`⚙️ ${st.message}`); } catch { /* ignore */ } }, 300);
+      const res = await rustApi.videoExportFfmpeg({
+        // FFmpeg reads the parts as a single file.
+        inputPath: parts.length > 1 ? 'concat:' + parts.join('|') : parts[0],
+        outputPath: path, format: ext, width: projW, height: projH, fps: projFps, crf: 20, durationSec: total, cleanupInput: parts.length === 1
+      });
+      if (res.cancelled) return false;
+      if (!res.ok) throw new Error(res.message || 'erreur FFmpeg.');
+      return true;
+    } finally {
+      clearInterval(poll);
+      await rustApi.videoDeleteTempBlobs(parts).catch(() => {});
+    }
+  }
+
+  const hasSound = (c: TimelineClip) => Boolean(c.videoEl || c.audioEl) && c.volume > 0 && !trackState[c.track].muted;
+
+  $('#veExportBtn').addEventListener('click', run(async () => {
     if (!clips.length || isExporting) return;
-    const outPath = await rustApi.saveFilePath(`${projName}.mp4`, [
+    if (micRec?.state === 'recording') return showToast('Arrêtez d’abord l’enregistrement du micro.');
+    const broken = clips.filter((c) => c.problem);
+    if (broken.length && !(await confirm(`${broken.length} clip(s) ⚠️ introuvable(s) ou illisible(s) seront absents de la vidéo. Exporter quand même ?`))) return;
+    const picked = await rustApi.saveFilePath(`${safeFileName(projName)}.mp4`, [
       { name: 'Vidéo MP4 (H.264 universel)', extensions: ['mp4'] },
       { name: 'Vidéo WebM', extensions: ['webm'] },
       { name: 'GIF animé', extensions: ['gif'] },
       { name: 'Audio MP3', extensions: ['mp3'] }
     ]);
-    if (!outPath) return;
-    isExporting = true; cancelExportRequested = false; stopPlayback(true);
-    $('#veExportBanner').style.display = 'flex';
+    if (!picked || isExporting || !clips.length) return;
+    const plan = planExport(picked, [...clips.map((c) => c.sourcePath), projPath || undefined]);
+    if (plan.error) return showToast(plan.error);
+    if ((plan.ext === 'mp3' || plan.ext === 'wav') && !clips.some(hasSound)) return showToast('Ce montage n’a aucun son à exporter.');
+
+    isExporting = true; cancelExportRequested = false;
+    hoverLutCss = null; hoverVfxKind = null;
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    setExportText('⏳ Préparation…');
+    $('#veExportBanner').style.display = 'flex'; $('#veExportShield').style.display = 'block';
     const total = getTotalDuration();
-    const vidStream = canvas.captureStream(projFps);
-
-    // Capture mixed audio tracks into the MediaRecorder stream as well!
-    let expAudioCtx: AudioContext | null = null;
-    const audioTracks: MediaStreamTrack[] = [];
+    let restoreProxies: (() => void) | null = null, blob: Blob | null = null, failure = '';
     try {
-      const AC = window.AudioContext || (window as any).webkitAudioContext;
-      if (AC) {
-        expAudioCtx = new AC();
-        const dest = expAudioCtx.createMediaStreamDestination();
-        for (const c of clips) {
-          const el = c.videoEl || c.audioEl;
-          if (!el || c.volume <= 0 || trackState[c.track].muted) continue;
-          try {
-            const cap = (el as any).captureStream ? (el as any).captureStream() : null;
-            if (cap && cap.getAudioTracks().length) {
-              const src = expAudioCtx.createMediaStreamSource(cap);
-              const g = expAudioCtx.createGain();
-              g.gain.value = Math.min(2, c.volume / 100);
-              src.connect(g); g.connect(dest);
-            }
-          } catch { /* ignore cross-origin */ }
-        }
-        audioTracks.push(...dest.stream.getAudioTracks());
-      }
-    } catch { /* fallback video-only capture */ }
-
-    const combined = new MediaStream([...vidStream.getVideoTracks(), ...audioTracks]);
-    const recMime = MediaRecorder.isTypeSupported('video/webm;codecs=vp9,opus')
-      ? 'video/webm;codecs=vp9,opus'
-      : (MediaRecorder.isTypeSupported('video/webm;codecs=vp9') ? 'video/webm;codecs=vp9' : 'video/webm');
-    const rec = new MediaRecorder(combined, { mimeType: recMime, videoBitsPerSecond: projW >= 3840 ? 16_000_000 : 8_000_000 });
-    const chunks: BlobPart[] = []; rec.ondataavailable = (ev) => { if (ev.data.size > 0) chunks.push(ev.data); };
-    const recDone = new Promise<Blob>((res) => { rec.onstop = () => res(new Blob(chunks, { type: 'video/webm' })); });
-    rec.start(); startPlayback();
-
-    const finishRender = setInterval(async () => {
-      $('#veExportTxt').textContent = `⏳ Rendu aperçu : ${fmtTimecode(playheadSec)} / ${fmtTimecode(total)}`;
-      if (cancelExportRequested || !isPlaying || playheadSec >= total - 0.05) {
-        clearInterval(finishRender); stopPlayback(true); rec.stop();
-        if (expAudioCtx) { expAudioCtx.close().catch(() => {}); expAudioCtx = null; }
-        const blob = await recDone;
-        if (cancelExportRequested) { $('#veExportBanner').style.display = 'none'; isExporting = false; showToast('Exportation annulée.'); return; }
-        const ext = (outPath.split('.').pop() || 'mp4').toLowerCase();
-        if (ext === 'webm') {
-          const u8 = new Uint8Array(await blob.arrayBuffer()); let bin = ''; for (let i = 0; i < u8.length; i += 0x8000) bin += String.fromCharCode(...u8.subarray(i, i + 0x8000));
-          await rustApi.writeBase64File(outPath, btoa(bin)); $('#veExportBanner').style.display = 'none'; isExporting = false; showToast('Export WebM terminé !'); return;
-        }
-        try {
-          const hasFfmpeg = await rustApi.mediaFfmpegStatus();
-          if (!hasFfmpeg) { $('#veExportTxt').textContent = '⬇️ Préparation encodeur FFmpeg…'; await rustApi.mediaInstallFfmpeg(); }
-          $('#veExportTxt').textContent = '⚙️ Encodage MP4 H.264 / FFmpeg…';
-          const bytes = Array.from(new Uint8Array(await blob.arrayBuffer())), tmpIn = await rustApi.videoSaveTempBlob(bytes, 'webm');
-          const poll = setInterval(async () => { try { const st = await rustApi.videoExportStatus(); if (st.running) $('#veExportTxt').textContent = `⚙️ ${st.message}`; } catch {} }, 300);
-          const finalRes = await rustApi.videoExportFfmpeg({ inputPath: tmpIn, outputPath: outPath, format: ext, width: projW, height: projH, fps: projFps, crf: 20, durationSec: total, cleanupInput: true });
-          clearInterval(poll); $('#veExportBanner').style.display = 'none'; isExporting = false;
-          if (finalRes.ok) showToast(`Export réussi : ${outPath}`); else if (finalRes.cancelled) showToast('Exportation annulée.'); else showToast(finalRes.message || 'Erreur FFmpeg.');
-        } catch (err: any) {
-          $('#veExportBanner').style.display = 'none'; isExporting = false; await downloadBlob(blob, `${projName}.webm`);
-          showToast('Exporté en WebM : ' + (err?.message || err));
-        }
-      }
-    }, 150);
-  });
+      restoreProxies = await useFullQuality();
+      blob = await captureTimeline(total);
+      let ok = Boolean(blob);
+      if (blob && plan.ext === 'webm') {
+        const url = await blobToDataUrl(blob);
+        await rustApi.writeBase64File(plan.path, url.slice(url.indexOf(',') + 1));
+      } else if (blob) ok = await encodeWithFfmpeg(blob, plan.path, plan.ext, total);
+      showToast(ok ? `Export réussi : ${plan.path}` : 'Exportation annulée.');
+    } catch (err) {
+      failure = errText(err);
+    } finally {
+      isExporting = false;
+      $('#veExportBanner').style.display = 'none'; $('#veExportShield').style.display = 'none';
+      restoreProxies?.();
+      stopPlayback(true);
+    }
+    if (!failure) return;
+    if (!blob) return showToast('Export impossible : ' + failure);
+    // The recording took the whole length of the edit: do not lose it.
+    showToast(`Export ${plan.ext.toUpperCase()} impossible (${failure}). Vous pouvez enregistrer le rendu en WebM.`);
+    await downloadBlob(blob, `${safeFileName(projName)}.webm`);
+  }));
 
   window.addEventListener('keydown', (e) => {
-    if (!root.classList.contains('active')) return;
-    if ((e.target as HTMLElement)?.tagName === 'INPUT' || (e.target as HTMLElement)?.tagName === 'TEXTAREA') return;
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); doUndo(); return; }
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); doRedo(); return; }
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'd') { e.preventDefault(); $('#veDupBtn').click(); return; }
+    if (!root.classList.contains('active') || isExporting) return;
+    const key = e.key.toLowerCase(), ctrl = e.ctrlKey || e.metaKey;
+    if (ctrl && key === 's') { e.preventDefault(); run(() => saveProject(e.shiftKey))(); return; }
+    const target = e.target as HTMLElement | null, tag = target?.tagName, slider = tag === 'INPUT' && (target as HTMLInputElement).type === 'range';
+    if ((tag === 'INPUT' && !slider) || tag === 'TEXTAREA' || tag === 'SELECT' || $('#veSubModal').style.display === 'flex') return;
+    if (ctrl) {
+      if (key === 'z') { e.preventDefault(); void (e.shiftKey ? doRedo() : doUndo()); }
+      else if (key === 'y') { e.preventDefault(); void doRedo(); }
+      else if (key === 'd') { e.preventDefault(); $('#veDupBtn').click(); }
+      return;
+    }
+    if (e.altKey) return;
     if (e.code === 'Space') { e.preventDefault(); $('#vePlayBtn').click(); }
-    else if (e.key.toLowerCase() === 's') $('#veSplitBtn').click();
-    else if (e.key.toLowerCase() === 'm') $('#veMarkerBtn').click();
+    else if (key === 's') $('#veSplitBtn').click();
+    else if (key === 'm') $('#veMarkerBtn').click();
     else if (e.key === 'Delete') $('#veDelClipBtn').click();
+    else if (!slider && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+      // One image at a time, or one second with Shift.
+      e.preventDefault();
+      if (isPlaying) stopPlayback(false);
+      setPlayhead(playheadSec + (e.key === 'ArrowLeft' ? -1 : 1) * (e.shiftKey ? 1 : 1 / projFps));
+    }
   });
 
   renderLibraryPanel();
   renderTimeline();
   renderFrame();
-  return { addMediaPath, openProjectPath };
+  return { addMediaPath, openProjectPath, hasUnsavedChanges: isDirty };
 }

@@ -1,5 +1,6 @@
+import { blockRemoteContent, mailFrameCsp } from './utils/mailRemoteContent';
 import './styles/app.css';
-import { DocxBlock, FileReadDto, isTauriRuntime, MailAccount, MailFolder, MailMessage, MailProvider, rustApi, UpdateCheckResult } from './api/tauriBridge';
+import { FileReadDto, isTauriRuntime, MailAccount, MailFolder, MailMessage, MailProvider, rustApi, UpdateCheckResult } from './api/tauriBridge';
 import { ensureDocumentFonts, populateFontSelect, preloadCachedFonts } from './api/fonts';
 // Heavy apps are NOT statically imported: their mount functions are loaded with
 // dynamic import() on first open of their view (see switchApp). Only the
@@ -15,6 +16,7 @@ import { normalizeSavePath } from './utils/pathFormat';
 import { GIRLY_SVG_ICONS, GIRLY_TILE_STYLES, type SuiteThemeMode } from './utils/girlyIcons';
 import { openTemplatesGalleryModal, syncSoutienCatalogOnline } from './utils/officeTemplates';
 import { analyzeMailSafety } from './utils/securityAudit';
+import { installCloseGuard } from './utils/closeGuard';
 
 const esc = (s: unknown) =>
   String(s ?? '').replace(/[&<>"']/g, (m) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m] || m));
@@ -77,7 +79,15 @@ function showToast(msg: string) {
   toastTimer = window.setTimeout(() => el.classList.remove('show'), 4000);
 }
 
+// Called once, while the content is still there, however the modal is closed.
+let onModalClose: (() => void) | null = null;
+function leaveModal() {
+  const fn = onModalClose;
+  onModalClose = null;
+  fn?.();
+}
 function openModal(html: string): HTMLElement {
+  leaveModal();
   const bd = document.getElementById('t365ModalBackdrop')!;
   const box = document.getElementById('t365ModalBox')!;
   box.innerHTML = html;
@@ -85,7 +95,10 @@ function openModal(html: string): HTMLElement {
   return box;
 }
 function closeModal() {
+  leaveModal();
   document.getElementById('t365ModalBackdrop')!.style.display = 'none';
+  // Emptied, otherwise the music studio (iframe) keeps playing and recording.
+  document.getElementById('t365ModalBox')!.innerHTML = '';
 }
 document.getElementById('t365ModalBackdrop')!.addEventListener('click', (e) => {
   if ((e.target as HTMLElement).id === 't365ModalBackdrop') closeModal();
@@ -220,6 +233,8 @@ interface MailPrefs {
   addSigNew: boolean;
   addSigReply: boolean;
   blockRemoteImages: boolean;
+  /** Set once the "blocked by default" setting has been applied to saved preferences. */
+  imageBlockDefaultApplied?: boolean;
   readerTextSize: 'normal' | 'large' | 'xlarge';
   readingPane?: 'right' | 'bottom' | 'off';
   density?: 'compact' | 'normal' | 'comfortable';
@@ -288,7 +303,7 @@ let mailPrefs: MailPrefs = {
   confirmDelete: true,
   addSigNew: true,
   addSigReply: true,
-  blockRemoteImages: false,
+  blockRemoteImages: true,
   readerTextSize: 'normal',
   rules: []
 };
@@ -297,7 +312,30 @@ let updateDismissed = false;
 
 const mounted: Record<string, boolean> = {};
 let sheetsCtrl: SheetsController | null = null;
+interface DocImport { fonts: string[]; warnings: string[] }
+interface DocsController {
+  importFile(name: string, bytes: Uint8Array): Promise<DocImport | null>;
+  loadHtml(title: string, html: string, info?: { losses?: string[]; openedTitle?: string }): void;
+  canReplace(): Promise<boolean>;
+  saveDocx(): Promise<boolean>;
+  isDirty(): boolean;
+  flush(): void;
+  ready: Promise<void>;
+}
+interface SlidesController {
+  openPptx(bytes: Uint8Array, name: string): Promise<DocImport | null>;
+  loadDeck(deck: unknown): void;
+  canReplace(): Promise<boolean>;
+  setFont(font: string): void;
+  getFont(): string;
+  isDirty(): boolean;
+  flush(): void;
+  ready: Promise<void>;
+}
+let docsCtrl: DocsController | null = null;
+let slidesCtrl: SlidesController | null = null;
 let photoCtrl: PhotoViewerController | null = null;
+let pdfCtrl: { hasUnsavedChanges: () => boolean } | null = null;
 let mediaCtrl: MediaPlayerController | null = null;
 let videoEditorCtrl: VideoEditorController | null = null;
 let musicCtrl: MusicPlayerController | null = null;
@@ -524,7 +562,7 @@ async function switchApp(appId: string): Promise<void> {
     mounted.pdf = true;
     await ensureScripts([VENDOR_SCRIPT.pdfJs, VENDOR_SCRIPT.pdfLib, VENDOR_SCRIPT.jszip, VENDOR_SCRIPT.tesseract, MODULE_SCRIPT.pdfStudio]);
     const v = document.getElementById('view-pdf')!;
-    if ((window as any).renderPdfStudioPro) (window as any).renderPdfStudioPro(v, makeStudioHelpers(v));
+    pdfCtrl = (window as any).renderPdfStudioPro?.(v, makeStudioHelpers(v)) ?? null;
   }
   if (appId === 'photos' && !mounted.photos) {
     mounted.photos = true;
@@ -533,7 +571,7 @@ async function switchApp(appId: string): Promise<void> {
     await ensureScripts([VENDOR_SCRIPT.pdfLib]);
     const m = await import('./apps/photos');
     photoCtrl = m.mountPhotoViewer(document.getElementById('view-photos')!, {
-      showToast, downloadBlob: desktopDownloadBlobVoid,
+      showToast, downloadBlob: desktopDownloadBlob,
       openInToolbox: (tab) => { void switchApp('toolbox').then(() => toolboxCtrl?.openTab(tab)); }
     });
   }
@@ -589,6 +627,24 @@ async function switchApp(appId: string): Promise<void> {
   }
 }
 
+if (isTauriRuntime()) {
+  installCloseGuard([
+    { label: 'Documents', isUnsaved: () => docsCtrl?.isDirty(), flush: () => docsCtrl?.flush() },
+    { label: 'Tableur', isUnsaved: () => sheetsCtrl?.hasUnsavedChanges(), flush: () => sheetsCtrl?.flush() },
+    { label: 'Diaporama', isUnsaved: () => slidesCtrl?.isDirty(), flush: () => slidesCtrl?.flush() },
+    { label: 'PDF', isUnsaved: () => pdfCtrl?.hasUnsavedChanges() },
+    { label: 'Retouche photo', isUnsaved: () => photoCtrl?.hasUnsavedChanges() },
+    { label: 'Montage vidéo', isUnsaved: () => videoEditorCtrl?.hasUnsavedChanges() }
+  ]).catch((err) => console.warn('Close guard unavailable:', err));
+}
+
+// Drafts too big for localStorage go to the application folder.
+const makeOfficeHelpers = (rootEl: HTMLElement) => ({
+  ...makeStudioHelpers(rootEl),
+  storeDraft: (key: string, value: unknown) => rustApi.storeSet(key, value),
+  readDraft: (key: string) => rustApi.storeGet<unknown>(key, null)
+});
+
 // =========================================================================
 // DOCUMENTS (.DOCX) & DIAPORAMA (.PPTX) WITH 33 FREE FONTS + AUTO-DOWNLOAD
 // =========================================================================
@@ -604,19 +660,13 @@ function mountDocsStudio() {
     <div id="rDocInner"></div>
   `;
   const inner = v.querySelector('#rDocInner') as HTMLElement;
-  if ((window as any).renderOfficeDocsTool) (window as any).renderOfficeDocsTool(inner, makeStudioHelpers(inner));
+  docsCtrl = (window as any).renderOfficeDocsTool?.(inner, makeOfficeHelpers(inner)) ?? null;
 
   const openDocTemplates = () => {
     void openTemplatesGalleryModal({
       showToast,
-      onSelectTemplate: ({ title, html }) => {
-        const editor = inner.querySelector('#odEditor') as HTMLElement | null;
-        const titleInp = inner.querySelector('#odDocTitle') as HTMLInputElement | null;
-        if (titleInp) titleInp.value = title;
-        if (editor) {
-          editor.innerHTML = sanitizeRichHtml(html, false);
-          editor.dispatchEvent(new Event('input', { bubbles: true }));
-        }
+      onSelectTemplate: async ({ title, html }) => {
+        if (await docsCtrl?.canReplace()) docsCtrl?.loadHtml(title, sanitizeRichHtml(html, false));
       }
     });
   };
@@ -638,51 +688,34 @@ function mountDocsStudio() {
     if (p[0]) await loadDocxFile(p[0]);
   });
 
-  v.querySelector('#rDocSave')!.addEventListener('click', async () => {
-    const editor = inner.querySelector('#odEditor') as HTMLElement | null;
-    const titleInp = inner.querySelector('#odDocTitle') as HTMLInputElement | null;
-    const activeFont = (inner.querySelector('#odFontName') as HTMLSelectElement | null)?.value || '';
-    const title = titleInp?.value.trim() || 'document';
-    const outPath = await rustApi.saveFilePath(`${title}.docx`, [{ name: 'Document Word (.docx)', extensions: ['docx'] }]);
-    if (!outPath || !editor) return;
-    const blocks: DocxBlock[] = [];
-    editor.querySelectorAll('h1,h2,h3,p,li,div').forEach((el) => {
-      if (el.querySelector('h1,h2,h3,p,li')) return;
-      const txt = (el.textContent || '').trim();
-      if (!txt) return;
-      const tag = el.tagName.toLowerCase();
-      const kind = (tag === 'h1' || tag === 'h2' || tag === 'h3' || tag === 'li') ? tag : 'p';
-      const elFont = ((el as HTMLElement).style.fontFamily || activeFont).split(',')[0].replace(/['"]/g, '').trim();
-      blocks.push({ kind, text: txt, font: elFont });
-    });
-    if (!blocks.length) blocks.push({ kind: 'p', text: editor.innerText || '', font: activeFont });
-    await rustApi.writeDocxRust(outPath, blocks);
-    showToast('Document Word (.docx) enregistré avec succès !');
-  });
+  v.querySelector('#rDocSave')!.addEventListener('click', () => { void docsCtrl?.saveDocx(); });
 }
 
-async function loadDocxFile(filePath: string) {
+async function loadDocxFile(filePath: string, opened?: FileReadDto) {
   await switchApp('docs');
   try {
-    const res = await rustApi.readDocxRust(filePath);
-    if (res.fonts?.length && appSettings.autoDownloadFonts !== false) {
-      ensureDocumentFonts(res.fonts, showToast);
+    if (!docsCtrl) throw new Error('module Documents non chargé');
+    const file = opened ?? await rustApi.readFileDirect(filePath);
+    let res: DocImport | null;
+    if (file.base64) {
+      res = await docsCtrl.importFile(file.name, base64ToUint8(file.base64));
+    } else {
+      // Too big to be read here (more than 80 MB): text only.
+      await docsCtrl.ready;
+      if (!await docsCtrl.canReplace()) return;
+      const txt = await rustApi.readDocxRust(filePath);
+      const lost = ['images, tableaux et mise en forme (fichier trop volumineux : seul le texte est lu)'];
+      docsCtrl.loadHtml(txt.title, sanitizeRichHtml(txt.html, false), { losses: lost, openedTitle: txt.title });
+      res = { fonts: txt.fonts || [], warnings: lost };
     }
-    const editor = document.querySelector('#view-docs #odEditor') as HTMLElement | null;
-    const titleInp = document.querySelector('#view-docs #odDocTitle') as HTMLInputElement | null;
-    if (titleInp) titleInp.value = res.title;
-    if (editor) {
-      editor.innerHTML = sanitizeRichHtml(res.html, false);
-      editor.dispatchEvent(new Event('input', { bubbles: true }));
-    }
+    if (!res) return;
+    if (res.fonts.length && appSettings.autoDownloadFonts !== false) ensureDocumentFonts(res.fonts, showToast);
     const perf = document.getElementById('rDocPerf');
-    if (perf) perf.textContent = `Document ouvert • ${res.word_count} mots${res.fonts?.length ? ` • Polices : ${res.fonts.slice(0, 3).join(', ')}` : ''}`;
-    showToast(`Document « ${res.title} » ouvert !`);
+    if (perf) perf.textContent = res.warnings.length ? `⚠ Non conservé à l’enregistrement : ${res.warnings.join(', ')}` : `Document ouvert${res.fonts.length ? ` • Polices : ${res.fonts.slice(0, 3).join(', ')}` : ''}`;
   } catch (err) {
     showToast('Impossible d’ouvrir ce document Word : ' + String(err));
   }
 }
-
 function mountSlidesStudio() {
   const v = document.getElementById('view-slides')!;
   v.innerHTML = `
@@ -694,12 +727,16 @@ function mountSlidesStudio() {
     <div id="rPptInner"></div>
   `;
   const inner = v.querySelector('#rPptInner') as HTMLElement;
-  if ((window as any).renderOfficeSlidesTool) (window as any).renderOfficeSlidesTool(inner, makeStudioHelpers(inner));
+  slidesCtrl = (window as any).renderOfficeSlidesTool?.(inner, makeOfficeHelpers(inner)) ?? null;
 
-  populateFontSelect(v.querySelector('#rPptFont') as HTMLSelectElement, (chosen) => {
-    const stage = inner.querySelector('#oslStage') as HTMLElement | null;
-    if (stage) stage.style.fontFamily = `'${chosen}', sans-serif`;
+  const fontSel = v.querySelector('#rPptFont') as HTMLSelectElement;
+  void populateFontSelect(fontSel, (chosen) => {
+    slidesCtrl?.setFont(chosen);
     showToast(`Police « ${chosen} » appliquée au diaporama !`);
+  }).then(async () => {
+    await slidesCtrl?.ready;
+    const font = slidesCtrl?.getFont();
+    if (font) fontSel.value = font;
   });
 
   v.querySelector('#rPptOpen')!.addEventListener('click', async () => {
@@ -708,33 +745,46 @@ function mountSlidesStudio() {
   });
 }
 
-async function loadPptxFile(filePath: string) {
+async function loadPptxFile(filePath: string, opened?: FileReadDto) {
+  await switchApp('slides');
   try {
-    const res = await rustApi.readPptxRust(filePath);
-    if (res.fonts?.length && appSettings.autoDownloadFonts !== false) {
-      ensureDocumentFonts(res.fonts, showToast);
+    if (!slidesCtrl) throw new Error('module Diaporama non chargé');
+    const file = opened ?? await rustApi.readFileDirect(filePath);
+    let res: DocImport | null;
+    if (file.base64) {
+      res = await slidesCtrl.openPptx(base64ToUint8(file.base64), file.name);
+    } else {
+      // Too big to be read here (more than 80 MB): text only.
+      await slidesCtrl.ready;
+      if (!await slidesCtrl.canReplace()) return;
+      const txt = await rustApi.readPptxRust(filePath);
+      const lost = ['images, notes et mise en page (fichier trop volumineux : seul le texte est lu)'];
+      const id = () => 'it_' + Math.random().toString(36).slice(2, 10);
+      slidesCtrl.loadDeck({
+        title: txt.title,
+        openedTitle: txt.title,
+        losses: lost,
+        theme: 'blue',
+        slides: txt.slides.map((s) => ({
+          id: id(),
+          notes: '',
+          items: [
+            { id: id(), type: 'text', x: 0.06, y: 0.08, w: 0.88, h: 0.16, text: s.title, size: 34, bold: true, color: '#0f172a', align: 'left' },
+            ...(s.body ? [{ id: id(), type: 'text', x: 0.06, y: 0.28, w: 0.88, h: 0.62, text: s.body, size: 20, bold: false, color: '#334155', align: 'left' }] : [])
+          ]
+        }))
+      });
+      showToast(`Diaporama « ${txt.title} » ouvert, texte seulement.`);
+      res = { fonts: txt.fonts || [], warnings: lost };
     }
-    const deck = {
-      title: res.title,
-      theme: 'blue',
-      slides: res.slides.map((s) => ({
-        id: 'sl_' + Math.random().toString(36).slice(2, 9),
-        notes: '',
-        items: [
-          { id: 'it_' + Math.random().toString(36).slice(2, 8), type: 'text', x: 0.06, y: 0.08, w: 0.88, h: 0.16, text: s.title, size: 34, bold: true, color: '#0f172a', align: 'left' },
-          ...(s.body ? [{ id: 'it_' + Math.random().toString(36).slice(2, 8), type: 'text', x: 0.06, y: 0.28, w: 0.88, h: 0.62, text: s.body, size: 20, bold: false, color: '#334155', align: 'left' }] : [])
-        ]
-      }))
-    };
-    localStorage.setItem('toolityy_office_slides_v1', JSON.stringify(deck));
-    mounted.slides = false;
-    await switchApp('slides');
-    showToast(`Diaporama « ${res.title} » ouvert (${res.slides.length} pages) !`);
+    if (!res) return;
+    if (res.fonts.length && appSettings.autoDownloadFonts !== false) ensureDocumentFonts(res.fonts, showToast);
+    const perf = document.getElementById('rPptPerf');
+    if (perf) perf.textContent = res.warnings.length ? `⚠ Non conservé à l’enregistrement : ${res.warnings.join(', ')}` : 'Présentations 16:9 plein écran';
   } catch (err) {
     showToast('Impossible d’ouvrir cette présentation : ' + String(err));
   }
 }
-
 // =========================================================================
 // UNIVERSAL FILE ROUTER (DOUBLE-CLICK WINDOWS / OUVRIR / RECENTS)
 // =========================================================================
@@ -758,28 +808,36 @@ function dispatchMultiToInput(inp: HTMLInputElement | null, items: { bytes: Uint
 
 async function routeOpenedFile(payload: FileReadDto) {
   const ext = (payload.name.split('.').pop() || '').toLowerCase();
-  if (ext === 'docx') return loadDocxFile(payload.path);
+  // The content of files over 80 MB is not transmitted.
+  if (!payload.base64 && payload.size && /^(csv|tsv|pdf|txt|md|html|htm|rtf|ics|vcf)$/.test(ext)) {
+    showToast(`« ${payload.name} » est trop volumineux pour être ouvert ici (plus de 80 Mo).`);
+    return;
+  }
+  if (ext === 'docx') return loadDocxFile(payload.path, payload);
   if (ext === 'xlsx') { await switchApp('sheets'); await sheetsCtrl?.openXlsxPath(payload.path); return; }
-  if (ext === 'csv' || ext === 'tsv') { await switchApp('sheets'); await sheetsCtrl?.openCsvText(payload.name, new TextDecoder().decode(base64ToUint8(payload.base64))); return; }
-  if (ext === 'pptx') return loadPptxFile(payload.path);
+  if (ext === 'csv' || ext === 'tsv') { await switchApp('sheets'); await sheetsCtrl?.openCsvText(payload.name, base64ToUint8(payload.base64)); return; }
+  if (ext === 'pptx') return loadPptxFile(payload.path, payload);
   if (ext === 'pdf') {
     await switchApp('pdf');
     window.setTimeout(() => dispatchToInput(document.getElementById('psInput') as HTMLInputElement | null, base64ToUint8(payload.base64), payload.name, 'application/pdf'), 100);
     return;
   }
-  if (/^(png|jpe?g|webp|gif|bmp|svg|ico|avif|toolityy-img)$/.test(ext)) { await switchApp('photos'); await photoCtrl?.openFile(payload); return; }
+  if (/^(png|jpe?g|webp|gif|bmp|svg|ico|avif|tiff?|tga|cr2|cr3|nef|arw|dng|raf|orf|rw2|pef|srw|toolityy-img)$/.test(ext)) { await switchApp('photos'); await photoCtrl?.openFile(payload); return; }
   if (ext === 'toolityy-vid') { await switchApp('videoeditor'); await videoEditorCtrl?.openProjectPath(payload.path); return; }
   if (/^(mp4|mkv|webm|avi|mov|m4v|wmv|flv|ts|m2ts|mpg|mpeg|ogv)$/.test(ext)) { await switchApp('media'); await mediaCtrl?.openMediaPath(payload.path); return; }
   if (/^(mp3|wav|flac|ogg|m4a|aac|opus|wma)$/.test(ext)) { await switchApp('music'); await musicCtrl?.openAudioPath(payload.path); return; }
   if (/^(txt|md|html|htm|rtf)$/.test(ext)) {
     await switchApp('docs');
-    window.setTimeout(() => dispatchToInput(document.getElementById('odImportInput') as HTMLInputElement | null, base64ToUint8(payload.base64), payload.name, 'text/plain'), 100);
+    await docsCtrl?.importFile(payload.name, base64ToUint8(payload.base64));
     return;
   }
   if (ext === 'eml') { await switchApp('mail'); mailState.selectedMsg = await rustApi.mailOpenEml(payload.path); renderMailView(); return; }
   if (ext === 'ics') { await importIcsText(new TextDecoder().decode(base64ToUint8(payload.base64))); switchApp('calendar'); return; }
   if (ext === 'vcf') { await importContactsFromVcf(new TextDecoder().decode(base64ToUint8(payload.base64))); switchApp('contacts'); return; }
-  if (ext === 't365enc') { await switchApp('toolbox'); toolboxCtrl?.openTab('crypto', payload.path); }
+  if (ext === 't365enc') { await switchApp('toolbox'); toolboxCtrl?.openTab('crypto', payload.path); return; }
+  showToast(/^(doc|xls|ppt)$/.test(ext)
+    ? `Ancien format .${ext} non pris en charge : enregistrez d’abord ce fichier en .${ext}x.`
+    : `Toolityy ne sait pas ouvrir les fichiers .${ext}.`);
 }
 
 document.querySelectorAll<HTMLButtonElement>('.t365-nav-btn[data-app]').forEach((b) => b.addEventListener('click', () => switchApp(b.dataset.app || 'home')));
@@ -805,7 +863,7 @@ document.getElementById('topThemeBtn')!.addEventListener('click', async () => {
 });
 document.getElementById('topOpenFileBtn')!.addEventListener('click', async () => {
   const picked = await rustApi.pickFile([
-    { name: 'Tous fichiers pris en charge', extensions: ['pdf', 'docx', 'xlsx', 'pptx', 'csv', 'txt', 'md', 'eml', 'ics', 'vcf', 'png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg', 'mp4', 'mkv', 'webm', 'avi', 'mov', 'mp3', 'wav', 'flac', 'm4a', 't365enc'] }
+    { name: 'Tous fichiers pris en charge', extensions: ['pdf', 'docx', 'xlsx', 'pptx', 'csv', 'txt', 'md', 'eml', 'ics', 'vcf', 'png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg', 'ico', 'avif', 'tif', 'tiff', 'tga', 'cr2', 'cr3', 'nef', 'arw', 'dng', 'raf', 'orf', 'rw2', 'pef', 'srw', 'mp4', 'mkv', 'webm', 'avi', 'mov', 'mp3', 'wav', 'flac', 'm4a', 't365enc'] }
   ], true);
   if (!picked.length) return;
   const pdfPaths = picked.filter((p) => p.toLowerCase().endsWith('.pdf'));
@@ -1374,13 +1432,13 @@ function renderMailView() {
     const rawSource = targetMsg.html || `<pre style="font-family:Segoe UI,sans-serif;white-space:pre-wrap;padding:16px;">${esc(targetMsg.text || '')}</pre>`;
     let cleanHtml = sanitizeRichHtml(rawSource, true);
     let blockedCount = 0;
-    if (mailPrefs.blockRemoteImages && !allowRemoteImagesUids.has(msgKey)) {
-      cleanHtml = cleanHtml.replace(/<img\b[^>]*src=["']https?:\/\/[^"']+["'][^>]*>/gi, () => {
-        blockedCount++;
-        return '<span style="color:#64748b;font-size:12px;">[Image distante masquée]</span>';
-      });
+    const allowRemote = !mailPrefs.blockRemoteImages || allowRemoteImagesUids.has(msgKey);
+    if (!allowRemote) {
+      const r = blockRemoteContent(cleanHtml);
+      cleanHtml = r.html;
+      blockedCount = r.blocked;
     }
-    const srcdoc = `<!DOCTYPE html><html><head><meta charset="UTF-8"><base target="_blank"><style>html,body{margin:0;padding:18px 22px;background:#ffffff;color:#1f2937;font-family:'Segoe UI',Arial,Helvetica,sans-serif;font-size:${fsize};line-height:1.6;word-wrap:break-word;}img{max-width:100%;height:auto;}table{max-width:100%;}a{color:#2563eb;text-decoration:underline;}blockquote{margin:10px 0 10px 12px;padding-left:12px;border-left:2px solid #cbd5e1;color:#475569;}</style></head><body>${cleanHtml}</body></html>`;
+    const srcdoc = `<!DOCTYPE html><html><head><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="${mailFrameCsp(allowRemote)}"><base target="_blank"><style>html,body{margin:0;padding:18px 22px;background:#ffffff;color:#1f2937;font-family:'Segoe UI',Arial,Helvetica,sans-serif;font-size:${fsize};line-height:1.6;word-wrap:break-word;}img{max-width:100%;height:auto;}table{max-width:100%;}a{color:#2563eb;text-decoration:underline;}blockquote{margin:10px 0 10px 12px;padding-left:12px;border-left:2px solid #cbd5e1;color:#475569;}</style></head><body>${cleanHtml}</body></html>`;
     return { srcdoc, blockedCount, msgKey };
   };
 
@@ -1700,12 +1758,14 @@ function renderMailView() {
       fr.srcdoc = buildSanitizedMailHtml(targetMsg).srcdoc;
       (modal.querySelector('#mrRemoteImgBar') as HTMLElement | null)?.remove();
     });
-    modal.querySelector('#mrDel')?.addEventListener('click', async () => {
-      if (mailPrefs.confirmDelete && !confirm('Supprimer ce message ?')) return;
-      await rustApi.mailDelete(targetAccId, targetMsg.folder || mailState.activeFolder, targetMsg.uid);
+    const delBtn = modal.querySelector('#mrDel');
+    delBtn?.addEventListener('click', async () => {
+      const folder = targetMsg.folder || mailState.activeFolder;
+      if (mailPrefs.confirmDelete && !await confirm('Supprimer ce message ?')) return;
+      await rustApi.mailDelete(targetAccId, folder, targetMsg.uid);
       mailState.messages = mailState.messages.filter((m) => !(m.uid === targetMsg.uid && (m.accountId || targetAccId) === targetAccId));
       if (mailState.selectedMsg?.uid === targetMsg.uid) mailState.selectedMsg = null;
-      closeModal();
+      if (delBtn.isConnected) closeModal();
       renderMailView();
     });
     modal.querySelectorAll<HTMLButtonElement>('[data-mr-att]').forEach((b) => b.addEventListener('click', async () => {
@@ -1981,10 +2041,12 @@ function renderMailView() {
   });
   v.querySelector('#mDel')?.addEventListener('click', async () => {
     if (!msg) return;
-    if (mailPrefs.confirmDelete && !confirm('Supprimer ce message ?')) return;
-    await rustApi.mailDelete(msgAccountId, msg.folder || mailState.activeFolder, msg.uid);
+    const folder = msg.folder || mailState.activeFolder;
+    if (mailPrefs.confirmDelete && !await confirm('Supprimer ce message ?')) return;
+    await rustApi.mailDelete(msgAccountId, folder, msg.uid);
     mailState.messages = mailState.messages.filter((m) => !(m.uid === msg.uid && (!m.accountId || m.accountId === msgAccountId)));
-    mailState.selectedMsg = null;
+    // Another message may have been opened in the meantime.
+    if (mailState.selectedMsg === msg) mailState.selectedMsg = null;
     renderMailView();
   });
   v.querySelectorAll<HTMLButtonElement>('[data-matt]').forEach((b) => b.addEventListener('click', async () => {
@@ -2132,11 +2194,13 @@ async function openAccountModal(existing?: MailAccount, focusPassword = false) {
     box.querySelector('#maSt')!.innerHTML = '🌐 Navigateur ouvert — cliquez sur « Autoriser » puis revenez ici…';
     try {
       const token = await rustApi.mailOauthBrowserLogin(prov, cid, csec);
+      if (!box.querySelector('#maPass')) return;
       (box.querySelector('#maPass') as HTMLInputElement).value = token;
       box.querySelector('#maSt')!.innerHTML = '<span style="color:var(--t-ok);font-weight:700;">✅ Autorisation réussie ! Token récupéré automatiquement. Cliquez sur « Enregistrer ».</span>';
       showToast('Connexion par navigateur réussie !');
     } catch (err) {
-      box.querySelector('#maSt')!.innerHTML = `<span style="color:var(--t-danger);">❌ ${esc(String(err))}</span>`;
+      const st = box.querySelector('#maSt');
+      if (st) st.innerHTML = `<span style="color:var(--t-danger);">❌ ${esc(String(err))}</span>`;
     }
   });
   box.querySelector('#maAuthType')!.addEventListener('change', (e) => {
@@ -2151,7 +2215,7 @@ async function openAccountModal(existing?: MailAccount, focusPassword = false) {
   });
   box.querySelector('#maImportSig')!.addEventListener('click', async () => {
     const imported = await pickAndImportSignature();
-    if (!imported) return;
+    if (!imported || !box.querySelector('#maSig')) return;
     if (imported.text) (box.querySelector('#maSig') as HTMLTextAreaElement).value = imported.text;
     if (imported.html) {
       sigHtmlDraft = imported.html;
@@ -2198,19 +2262,21 @@ async function openAccountModal(existing?: MailAccount, focusPassword = false) {
   });
 
   box.querySelector('#maTest')!.addEventListener('click', async () => {
-    box.querySelector('#maSt')!.innerHTML = '⏳ Vérification en cours…';
+    const st = box.querySelector('#maSt')!;
+    st.innerHTML = '⏳ Vérification en cours…';
     try {
       await rustApi.mailTestAccount(grab());
-      box.querySelector('#maSt')!.innerHTML = '<span style="color:var(--t-ok);font-weight:700;">✅ Parfait ! Votre boîte fonctionne pour la réception et l’envoi.</span>';
+      st.innerHTML = '<span style="color:var(--t-ok);font-weight:700;">✅ Parfait ! Votre boîte fonctionne pour la réception et l’envoi.</span>';
     } catch (e) {
-      box.querySelector('#maSt')!.innerHTML = `<span style="color:var(--t-danger);">❌ ${esc(String(e))}</span>`;
+      st.innerHTML = `<span style="color:var(--t-danger);">❌ ${esc(String(e))}</span>`;
     }
   });
 
-  box.querySelector('#maDel')?.addEventListener('click', async () => {
-    if (!existing?.id || !confirm(`Retirer « ${existing.email} » de Toolityy Suite ? (Vos e-mails restent sur votre fournisseur.)`)) return;
+  const accDelBtn = box.querySelector('#maDel');
+  accDelBtn?.addEventListener('click', async () => {
+    if (!existing?.id || !await confirm(`Retirer « ${existing.email} » de Toolityy Suite ? (Vos e-mails restent sur votre fournisseur.)`)) return;
     await rustApi.mailDeleteAccount(existing.id);
-    closeModal();
+    if (accDelBtn.isConnected) closeModal();
     mailState.activeAccountId = '';
     mailState.folders = [];
     mailState.selectedMsg = null;
@@ -2793,7 +2859,8 @@ function openComposeModal(prefill: { draftId?: string; to?: string; cc?: string;
     </div>
   `);
   const renderAttChips = () => {
-    const chips = box.querySelector('#mcAttChips')!;
+    const chips = box.querySelector('#mcAttChips');
+    if (!chips) return;
     box.querySelector('#mcAttInfo')!.textContent = attPaths.length ? `${attPaths.length} pièce(s) jointe(s)` : '';
     chips.innerHTML = attPaths.map((p, idx) => {
       const name = p.split(/[\\/]/).pop() || p;
@@ -2807,6 +2874,7 @@ function openComposeModal(prefill: { draftId?: string; to?: string; cc?: string;
   renderAttChips();
 
   const saveDraftNow = async () => {
+    if (!box.querySelector('#mcBody')) return;
     const to = (box.querySelector('#mcTo') as HTMLInputElement)?.value.trim() || '';
     const sub = (box.querySelector('#mcSub') as HTMLInputElement)?.value.trim() || '';
     const body = (box.querySelector('#mcBody') as HTMLTextAreaElement)?.value || '';
@@ -2831,9 +2899,12 @@ function openComposeModal(prefill: { draftId?: string; to?: string; cc?: string;
     if (st) st.textContent = '• Brouillon enregistré';
   };
   const draftTimer = window.setInterval(saveDraftNow, 2500);
-  const stopAndClose = async () => {
+  // Also with Escape or a click outside. The fields are read before the first await.
+  onModalClose = () => {
     window.clearInterval(draftTimer);
-    await saveDraftNow();
+    void saveDraftNow().catch(() => showToast('Le brouillon n’a pas pu être enregistré.'));
+  };
+  const stopAndClose = () => {
     closeModal();
     renderMailView();
   };
@@ -2844,15 +2915,26 @@ function openComposeModal(prefill: { draftId?: string; to?: string; cc?: string;
     attPaths.push(...p);
     renderAttChips();
   });
-  box.querySelector('#mcSend')!.addEventListener('click', async () => {
-    const to = (box.querySelector('#mcTo') as HTMLInputElement).value.trim();
-    if (!to) return showToast('Indiquez au moins un destinataire.');
-    const bodyText = (box.querySelector('#mcBody') as HTMLTextAreaElement).value;
-    const subject = (box.querySelector('#mcSub') as HTMLInputElement).value.trim() || '(Sans objet)';
-    if (!attPaths.length && /(pi[eè]ce\s*jointe|ci-?joint|fichier\s*joint|attach(ed|ment))/i.test(`${subject} ${bodyText}`)) {
-      if (!confirm('Vous mentionnez une pièce jointe mais aucun fichier n’est attaché. Envoyer quand même ?')) return;
+  const sendBtn = box.querySelector('#mcSend') as HTMLButtonElement;
+  // Sent: the draft must not be saved again, and another modal may be open by now.
+  const closeSent = () => {
+    if (!sendBtn.isConnected) return;
+    onModalClose = null;
+    closeModal();
+  };
+  sendBtn.addEventListener('click', async () => {
+    const field = (id: string) => (box.querySelector(id) as HTMLInputElement).value;
+    if (!field('#mcTo').trim()) return showToast('Indiquez au moins un destinataire.');
+    // One click, one message: also while the question below is on screen.
+    sendBtn.disabled = true;
+    if (!attPaths.length && /(pi[eè]ce\s*jointe|ci-?joint|fichier\s*joint|attach(ed|ment))/i.test(`${field('#mcSub')} ${field('#mcBody')}`)) {
+      const go = await confirm('Vous mentionnez une pièce jointe mais aucun fichier n’est attaché. Envoyer quand même ?');
+      if (!sendBtn.isConnected) return;
+      if (!go) { sendBtn.disabled = false; return; }
     }
-    const htmlPayload = wantSig && sigHtml
+    const to = field('#mcTo').trim();
+    const bodyText = field('#mcBody');
+    const subject = field('#mcSub').trim() || '(Sans objet)';    const htmlPayload = wantSig && sigHtml
       ? `<div style="font-family:Segoe UI,Arial,sans-serif;font-size:14.5px;line-height:1.6;color:#0f172a;">${esc(bodyText).replace(/\n/g, '<br>')}<br><br>${sigHtml}</div>`
       : '';
     const payload = {
@@ -2871,8 +2953,9 @@ function openComposeModal(prefill: { draftId?: string; to?: string; cc?: string;
     try {
       await rustApi.mailSend(mailState.activeAccountId, payload);
       mailDrafts = mailDrafts.filter((x) => x.id !== draftId);
-      await rustApi.storeSet('mail_drafts', mailDrafts);
-      closeModal();
+      // The message is gone: a failure here must not queue it a second time.
+      await rustApi.storeSet('mail_drafts', mailDrafts).catch(() => false);
+      closeSent();
       showToast('✅ Votre message a bien été envoyé !');
       refreshMail(false);
     } catch (e) {
@@ -2888,7 +2971,7 @@ function openComposeModal(prefill: { draftId?: string; to?: string; cc?: string;
       await rustApi.storeSet('mail_outbox', mailOutbox);
       mailDrafts = mailDrafts.filter((x) => x.id !== draftId);
       await rustApi.storeSet('mail_drafts', mailDrafts);
-      closeModal();
+      closeSent();
       showToast('📤 Envoi échoué : message sauvegardé dans la Boîte d’envoi pour réessai !');
       renderMailView();
     }
@@ -3068,6 +3151,7 @@ async function importContactsFromVcf(txt: string) {
 }
 
 async function importContactsFromCsv(txt: string) {
+  txt = txt.replace(/^\ufeff/, '');
   const rows = parseCsvRows(txt);
   if (rows.length < 2) return showToast('Fichier CSV vide ou invalide.');
   const headers = rows[0].map((h) => h.toLowerCase().trim());
@@ -3192,8 +3276,8 @@ function renderContactsView(q = '') {
     desktopDownloadBlob(new Blob([vcf], { type: 'text/vcard' }), 'mes-contacts.vcf');
   });
   v.querySelector('#ctExpCsv')!.addEventListener('click', () => {
-    const csv = ['Nom;E-mail;Téléphone;Société;Notes', ...contactsList.map((c) => `"${c.name}";"${c.email}";"${c.phone}";"${c.company}";"${c.notes}"`)].join('\r\n');
-    desktopDownloadBlob(new Blob([csv], { type: 'text/csv;charset=utf-8' }), 'mes-contacts.csv');
+    const csv = ['Nom;E-mail;Téléphone;Société;Notes', ...contactsList.map((c) => [c.name, c.email, c.phone, c.company, c.notes].map((x) => `"${String(x ?? '').replace(/"/g, '""')}"`).join(';'))].join('\r\n');
+    desktopDownloadBlob(new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8' }), 'mes-contacts.csv');
   });
 }
 
@@ -3449,6 +3533,11 @@ async function renderSettingsView() {
     tasksList = Array.isArray(tkD) ? tkD : [];
     appSettings = { dark: false, textSize: 'normal', autoCheckUpdates: true, autoDownloadFonts: true, lang: 'fr', ...(stD || {}) };
     mailPrefs = { ...mailPrefs, ...(mpD || {}) };
+    if (!mailPrefs.imageBlockDefaultApplied) {
+      // Older versions saved "false" as a default nobody had chosen.
+      mailPrefs.blockRemoteImages = true;
+      mailPrefs.imageBlockDefaultApplied = true;
+    }
     mailDrafts = Array.isArray(drD) ? drD : [];
     mailOutbox = Array.isArray(obD) ? obD : [];
   } catch (err) {
@@ -3606,6 +3695,9 @@ async function renderSettingsView() {
         keywords: `${id} ${title}`,
         run: () => switchApp(id)
       })),
+      { label: 'Nettoyeur PC (fichiers inutiles, démarrage, programmes)', cat: 'Boîte à outils', keywords: 'nettoyer ccleaner temporaires cache cookies registre desinstaller demarrage', run: () => { void switchApp('toolbox').then(() => toolboxCtrl?.openTab('clean')); } },
+      { label: 'Récupérer des fichiers supprimés', cat: 'Boîte à outils', keywords: 'recuperation fichier supprime perdu corbeille restaurer', run: () => { void switchApp('toolbox').then(() => toolboxCtrl?.openTab('recover')); } },
+      { label: 'Copier tout le système (image Windows)', cat: 'Boîte à outils', keywords: 'image systeme sauvegarde backup clone windows reinstaller', run: () => { void switchApp('toolbox').then(() => toolboxCtrl?.openTab('sysimage')); } },
       { label: 'Radar d’Espace Disque', cat: 'Boîte à outils', keywords: 'disque espace gros fichiers stockage radar', run: () => { void switchApp('toolbox').then(() => toolboxCtrl?.openTab('disk')); } },
       { label: 'Broyeur Cryptographique 3 Passes', cat: 'Boîte à outils', keywords: 'broyer effacer detruire secret shredder', run: () => { void switchApp('toolbox').then(() => toolboxCtrl?.openTab('shred')); } },
       { label: 'Coffre de Mots de Passe (Windows Hello)', cat: 'Boîte à outils', keywords: 'mdp coffre password vault hello pin', run: () => { void switchApp('toolbox').then(() => toolboxCtrl?.openTab('vault')); } },
@@ -3615,7 +3707,7 @@ async function renderSettingsView() {
       { label: 'Bibliothèque de Modèles (CV, Lettres, Factures & SoutienCitoyen)', cat: 'Action', keywords: 'cv modele lettre soutiencitoyen gratuit facture devis attestation', run: () => { void switchApp('docs').then(() => (window as any).t365OpenDocTemplates?.()); } },
       { label: 'Changer de thème (Clair / Sombre / Ultra Girly)', cat: 'Action', keywords: 'theme dark light clair sombre girly rose', run: () => document.getElementById('topThemeBtn')?.click() },
       { label: 'Activer le thème Ultra Girly 💖', cat: 'Action', keywords: 'girly rose pink kawaii coeur pastel glamour', run: () => applyThemeSelection('girly') },
-      { label: 'Studio Vidéo Pro 4K (LUTs, VFX, Karaoké, Flou)', cat: 'Action', keywords: 'video 4k montage create lut vfx chroma key sous-titres karaoke flou', run: () => switchApp('video') },
+      { label: 'Studio Vidéo Pro 4K (LUTs, VFX, Karaoké, Flou)', cat: 'Action', keywords: 'video 4k montage create lut vfx chroma key sous-titres karaoke flou', run: () => switchApp('videoeditor') },
       { label: '🎹 Toolityy DAW — Beatmaker, Synthé & Enregistreur Vocal', cat: 'Action', keywords: 'daw musique beatmaker sequenceur rec micro voix guitare synth wav', run: () => {
         openModal(`<div style="display:flex;flex-direction:column;gap:8px;width:min(1180px,92vw);height:82vh;">
           <div class="t-between"><strong>🎹 Toolityy DAW — Beatmaker &amp; Studio Vocal (100 % Local)</strong><button type="button" class="t-btn t-btn-sm" id="dawModalCl">Fermer (Échap)</button></div>

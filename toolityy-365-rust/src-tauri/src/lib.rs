@@ -1,14 +1,18 @@
 mod calc_engine;
 mod crypto_fs;
 mod dlna_server;
+mod elevated;
+mod file_recovery;
 mod font_manager;
 mod mail_engine;
 mod media_server;
 mod ooxml_engine;
 mod os_defaults;
+mod pc_care;
 mod photo_engine;
 mod quick_drop;
 mod store;
+mod system_image;
 mod updater;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -84,31 +88,10 @@ async fn sys_trash_item(file_path: String) -> Result<bool, String> {
 }
 
 #[tauri::command]
-async fn sys_trash_items(file_paths: Vec<String>) -> Result<usize, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        if file_paths.is_empty() {
-            return Ok(0usize);
-        }
-        if trash::delete_all(&file_paths).is_ok() {
-            return Ok(file_paths.len());
-        }
-        let mut deleted = 0usize;
-        let mut last_err: Option<String> = None;
-        for p in &file_paths {
-            match trash::delete(p) {
-                Ok(()) => deleted += 1,
-                Err(e) => last_err = Some(e.to_string()),
-            }
-        }
-        if deleted == 0 {
-            if let Some(err) = last_err {
-                return Err(err);
-            }
-        }
-        Ok(deleted)
-    })
-    .await
-    .map_err(|e| e.to_string())?
+async fn fs_trash_duplicates(groups: Vec<crypto_fs::DupCleanGroup>) -> Result<crypto_fs::TrashReport, String> {
+    tauri::async_runtime::spawn_blocking(move || crypto_fs::trash_duplicates(groups))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -155,8 +138,8 @@ async fn sys_task_manager(include_gpu: bool) -> Result<crypto_fs::TaskManagerSna
 }
 
 #[tauri::command]
-fn sys_kill_process(pid: u32) -> Result<bool, String> {
-    crypto_fs::kill_process_by_pid(pid)
+fn sys_kill_process(pid: u32, name: String) -> Result<bool, String> {
+    crypto_fs::kill_process_by_pid(pid, &name)
 }
 
 #[tauri::command]
@@ -248,6 +231,11 @@ async fn mail_oauth_browser_login(provider: String, client_id: String, client_se
 #[tauri::command]
 fn sys_copy_text(text: String) -> Result<bool, String> {
     crypto_fs::copy_to_clipboard(&text)
+}
+
+#[tauri::command]
+fn sys_copy_secret(text: String) -> Result<u64, String> {
+    crypto_fs::copy_secret_to_clipboard(&text)
 }
 
 #[tauri::command]
@@ -391,7 +379,7 @@ async fn fs_write_base64(file_path: String, base64_data: String) -> Result<u64, 
                 let _ = fs::create_dir_all(parent);
             }
         }
-        fs::write(target, &bytes).map_err(|e| format!("Écriture impossible dans {} : {}", file_path, e))?;
+        store::write_atomic(target, &bytes).map_err(|e| format!("{} ({})", e, file_path))?;
         let name = target.file_name().and_then(|s| s.to_str()).unwrap_or("fichier");
         store::add_recent_file(&file_path, name, bytes.len() as u64);
         Ok(bytes.len() as u64)
@@ -432,18 +420,10 @@ async fn fs_hash_file(file_path: String) -> Result<crypto_fs::HashResult, String
 }
 
 #[tauri::command]
-async fn fs_scan_duplicates(folder_path: String, recursive: bool) -> crypto_fs::DupScanResult {
-    let fallback_path = folder_path.clone();
+async fn fs_scan_duplicates(folder_path: String, recursive: bool) -> Result<crypto_fs::DupScanResult, String> {
     tauri::async_runtime::spawn_blocking(move || crypto_fs::scan_duplicates_rayon(&folder_path, recursive))
         .await
-        .unwrap_or_else(|_| crypto_fs::DupScanResult {
-            folder_path: fallback_path,
-            scanned_files: 0,
-            total_bytes: 0,
-            reclaimable_bytes: 0,
-            groups: Vec::new(),
-            elapsed_ms: 0,
-        })
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -452,12 +432,19 @@ fn fs_list_rename(folder_path: String, ext_filter: String) -> Result<Vec<crypto_
 }
 
 #[tauri::command]
-fn fs_execute_rename(operations: Vec<crypto_fs::RenameOp>) -> Vec<crypto_fs::RenameResult> {
-    crypto_fs::execute_batch_rename(operations)
+async fn fs_execute_rename(operations: Vec<crypto_fs::RenameOp>) -> Result<Vec<crypto_fs::RenameResult>, String> {
+    tauri::async_runtime::spawn_blocking(move || crypto_fs::execute_batch_rename(operations))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn fs_export_backup(file_path: String) -> Result<bool, String> {
+    // The backup is not encrypted: only the texts the user chose to keep go in.
+    let pinned: Vec<serde_json::Value> = store::read_store("clipboard", serde_json::json!([]))
+        .as_array()
+        .map(|l| l.iter().filter(|x| x["pinned"] == true).cloned().collect())
+        .unwrap_or_default();
     let bundle = serde_json::json!({
         "app": "Toolityy Suite",
         "version": env!("CARGO_PKG_VERSION"),
@@ -468,10 +455,10 @@ fn fs_export_backup(file_path: String) -> Result<bool, String> {
         "tasks": store::read_json_value("tasks", serde_json::json!([])),
         "settings": store::read_json_value("settings", serde_json::json!({})),
         "mail_prefs": store::read_json_value("mail_prefs", serde_json::json!({})),
-        "clipboard": store::read_json_value("clipboard", serde_json::json!([]))
+        "clipboard": pinned
     });
     let txt = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
-    fs::write(file_path, txt).map_err(|e| e.to_string())?;
+    store::write_atomic(Path::new(&file_path), txt.as_bytes())?;
     Ok(true)
 }
 
@@ -485,7 +472,7 @@ fn fs_import_backup(file_path: String) -> Result<bool, String> {
     }
     for k in ["calendar", "contacts", "notes", "tasks", "settings", "mail_prefs", "clipboard"] {
         if let Some(v) = val.get(k) {
-            let _ = store::write_json_value(k, v);
+            store::write_store(k, v)?;
         }
     }
     Ok(true)
@@ -496,17 +483,23 @@ fn fs_import_backup(file_path: String) -> Result<bool, String> {
 // =========================================================================
 #[tauri::command]
 fn store_get(key: String, fallback: serde_json::Value) -> serde_json::Value {
-    store::read_json_value(&key, fallback)
+    if store::is_protected_key(&key) {
+        return fallback;
+    }
+    store::read_store(&key, fallback)
 }
 
 #[tauri::command]
 fn store_set(key: String, value: serde_json::Value) -> Result<bool, String> {
-    store::write_json_value(&key, &value)?;
+    if store::is_protected_key(&key) {
+        return Err("Clé réservée.".into());
+    }
+    store::write_store(&key, &value)?;
     Ok(true)
 }
 
 #[tauri::command]
-fn vault_list() -> Vec<store::VaultEntryDto> {
+fn vault_list() -> Result<Vec<store::VaultEntryDto>, String> {
     store::list_vault_entries()
 }
 
@@ -522,9 +515,14 @@ fn vault_delete(id: String) -> Result<Vec<store::VaultEntryDto>, String> {
 
 #[tauri::command]
 async fn vault_authenticate(reason: String) -> Result<bool, String> {
-    tauri::async_runtime::spawn_blocking(move || store::vault_authenticate_os(&reason))
+    tauri::async_runtime::spawn_blocking(move || store::vault_authenticate(&reason))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn vault_lock() {
+    store::vault_lock_now();
 }
 
 #[tauri::command]
@@ -533,13 +531,113 @@ fn vault_has_pin() -> bool {
 }
 
 #[tauri::command]
-fn vault_set_pin(pin: String) -> Result<bool, String> {
-    store::vault_set_pin(&pin)
+async fn vault_set_pin(pin: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || store::vault_set_pin(&pin))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn vault_verify_pin(pin: String) -> Result<bool, String> {
-    store::vault_verify_pin(&pin)
+async fn vault_verify_pin(pin: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || store::vault_verify_pin(&pin))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+// =========================================================================
+// PC CARE: CLEANER, FILE RECOVERY, SYSTEM IMAGE
+// =========================================================================
+#[tauri::command]
+async fn care_analyze() -> Result<Vec<pc_care::CategoryDto>, String> {
+    tauri::async_runtime::spawn_blocking(move || pc_care::analyze())
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn care_clean(ids: Vec<String>) -> Result<pc_care::CleanReport, String> {
+    tauri::async_runtime::spawn_blocking(move || pc_care::clean(&ids))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn care_startup_list() -> Result<Vec<pc_care::StartupItem>, String> {
+    tauri::async_runtime::spawn_blocking(move || Ok(pc_care::startup_list()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn care_startup_set(source: String, name: String, enabled: bool) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        pc_care::startup_set(&source, &name, enabled, false).map(|_| true)
+    })
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn care_programs() -> Result<Vec<pc_care::InstalledProgram>, String> {
+    tauri::async_runtime::spawn_blocking(move || Ok(pc_care::programs()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn care_uninstall(id: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || pc_care::uninstall(&id).map(|_| true))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn care_registry_issues() -> Result<Vec<pc_care::RegistryIssue>, String> {
+    tauri::async_runtime::spawn_blocking(move || Ok(pc_care::registry_issues()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn care_registry_fix(issues: Vec<pc_care::RegistryIssue>) -> Result<(usize, String), String> {
+    tauri::async_runtime::spawn_blocking(move || pc_care::registry_fix(&issues))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn image_preflight() -> Result<system_image::ImagePreflight, String> {
+    tauri::async_runtime::spawn_blocking(move || system_image::preflight())
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn job_start(kind: String, payload: serde_json::Value) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || elevated::start(&kind, payload))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn job_status(id: String) -> Result<elevated::JobStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || elevated::status(&id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn job_result(id: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || elevated::result(&id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn job_cancel(id: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || elevated::cancel(&id))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 // =========================================================================
@@ -886,6 +984,44 @@ async fn fs_analyze_space(folder_path: String) -> Result<crypto_fs::DiskSpaceRep
 }
 
 #[tauri::command]
+fn fs_space_progress() -> (u64, u64) {
+    crypto_fs::space_progress()
+}
+
+#[tauri::command]
+fn fs_space_cancel() {
+    crypto_fs::space_cancel();
+}
+
+#[tauri::command]
+async fn fs_shred_folder(folder_path: String) -> Result<crypto_fs::ShredReport, String> {
+    tauri::async_runtime::spawn_blocking(move || crypto_fs::shred_folder_secure(&folder_path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn vault_export(file_path: String, password: String) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || store::vault_export(&file_path, &password))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn vault_import_backup(file_path: String, password: String) -> Result<store::VaultImportReport, String> {
+    tauri::async_runtime::spawn_blocking(move || store::vault_import_backup(&file_path, &password))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn vault_import_csv(file_path: String) -> Result<store::VaultImportReport, String> {
+    tauri::async_runtime::spawn_blocking(move || store::vault_import_csv(&file_path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn fs_shred_file(file_path: String) -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(move || crypto_fs::shred_file_secure(&file_path))
         .await
@@ -935,8 +1071,17 @@ fn video_export_cancel() -> bool {
 }
 
 #[tauri::command]
-fn video_save_temp_blob(bytes: Vec<u8>, ext: String) -> Result<String, String> {
-    media_server::save_temp_video_blob(bytes, &ext)
+async fn video_save_temp_blob(bytes: Vec<u8>, ext: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || media_server::save_temp_video_blob(bytes, &ext))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn video_delete_temp_blobs(paths: Vec<String>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || media_server::delete_temp_video_blobs(&paths))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1059,6 +1204,10 @@ fn photo_open_folder(dir_path: String) -> bool {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Started again by ourselves with administrator rights: do the job, no window.
+    if elevated::run_if_requested() {
+        return;
+    }
     let _ = store::get_appdata_root();
 
     // Auto-register Windows Default Apps capabilities silently once + keep pinned taskbar/desktop icons valid
@@ -1090,7 +1239,14 @@ pub fn run() {
             sys_open_appdata,
             sys_show_in_folder,
             sys_trash_item,
-            sys_trash_items,
+            fs_trash_duplicates,
+            fs_shred_folder,
+            fs_space_progress,
+            fs_space_cancel,
+            sys_copy_secret,
+            vault_export,
+            vault_import_backup,
+            vault_import_csv,
             sys_supported_extensions,
             sys_register_defaults,
             sys_open_defaults_settings,
@@ -1181,6 +1337,7 @@ pub fn run() {
             video_export_status,
             video_export_cancel,
             video_save_temp_blob,
+            video_delete_temp_blobs,
             video_export_ffmpeg,
             video_generate_proxy,
             video_extract_peaks,
@@ -1190,8 +1347,27 @@ pub fn run() {
             photo_get_thumbnails,
             photo_encode_rgba_to_file,
             photo_batch_convert,
-            photo_open_folder
+            photo_open_folder,
+            vault_lock,
+            care_analyze,
+            care_clean,
+            care_startup_list,
+            care_startup_set,
+            care_programs,
+            care_uninstall,
+            care_registry_issues,
+            care_registry_fix,
+            image_preflight,
+            job_start,
+            job_status,
+            job_result,
+            job_cancel
         ])
-        .run(tauri::generate_context!())
-        .expect("Erreur démarrage Toolityy 365 Tauri");
+        .build(tauri::generate_context!())
+        .expect("Erreur démarrage Toolityy 365 Tauri")
+        .run(|_, event| {
+            if let tauri::RunEvent::Exit = event {
+                crypto_fs::clear_secret_from_clipboard();
+            }
+        });
 }

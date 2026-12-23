@@ -89,6 +89,11 @@ struct DropState {
 
 static DROP_STATE: OnceLock<Mutex<DropState>> = OnceLock::new();
 
+/// Six digits, as announced on the pairing page.
+fn new_pin() -> String {
+    format!("{:06}", rand::thread_rng().gen_range(0..1_000_000))
+}
+
 fn default_inbox_dir() -> PathBuf {
     let base = dirs::download_dir().unwrap_or_else(crate::store::get_appdata_root);
     let dir = base.join("Toolityy Drop");
@@ -101,7 +106,7 @@ fn state_lock() -> &'static Mutex<DropState> {
         Mutex::new(DropState {
             running: Arc::new(AtomicBool::new(false)),
             port: 8098,
-            pin: format!("{:06}", rand::thread_rng().gen_range(100_000..=999_999)),
+            pin: new_pin(),
             inbox_dir: default_inbox_dir(),
             shared_files: Vec::new(),
             received_files: Vec::new(),
@@ -156,7 +161,7 @@ pub fn start_server(port: u16) -> Result<QuickDropStatus, String> {
     let (listener, actual_port) =
         bound.ok_or_else(|| "Aucun port réseau disponible pour Toolityy Drop.".to_string())?;
 
-    let pin = format!("{:04}", rand::thread_rng().gen_range(1000..=9999));
+    let pin = new_pin();
     let running_flag = Arc::new(AtomicBool::new(true));
     let inbox_dir = default_inbox_dir();
 
@@ -262,8 +267,9 @@ fn percent_decode(input: &str) -> String {
 }
 
 fn sanitize_filename(raw: &str) -> String {
-    let decoded = percent_decode(raw);
-    let base = decoded
+    // `raw` is already percent-decoded by parse_query_param: decoding twice
+    // would turn a literal "+" or "%20" of the name into spaces.
+    let base = raw
         .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_")
         .replace("..", "_");
     let cleaned: String = base
@@ -327,6 +333,44 @@ fn write_http_response(
     stream.write_all(header.as_bytes())?;
     stream.write_all(body)?;
     stream.flush()
+}
+
+fn receive_file(
+    input: &mut impl Read,
+    leftover: &[u8],
+    total: usize,
+    target: &Path,
+) -> Result<(), String> {
+    let mut tmp_name = target.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(format!(".{:08x}.part", rand::thread_rng().gen::<u32>()));
+    let tmp = target.with_file_name(tmp_name);
+    let res = (|| -> Result<(), String> {
+        let mut out = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)
+            .map_err(|e| e.to_string())?;
+        let first = leftover.len().min(total);
+        out.write_all(&leftover[..first]).map_err(|e| e.to_string())?;
+        let mut written = first;
+        let mut buf = vec![0u8; 64 * 1024];
+        while written < total {
+            let want = (total - written).min(buf.len());
+            let n = input.read(&mut buf[..want]).map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err(format!("Transfert interrompu ({} octets sur {})", written, total));
+            }
+            out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            written += n;
+        }
+        out.sync_all().map_err(|e| e.to_string())?;
+        drop(out);
+        fs::rename(&tmp, target).map_err(|e| e.to_string())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
 }
 
 fn safe_ascii_header_filename(raw: &str) -> String {
@@ -508,32 +552,19 @@ fn handle_client(mut stream: TcpStream) -> Result<(), String> {
         let safe_name = sanitize_filename(&raw_name);
         let _ = fs::create_dir_all(&inbox_dir);
         let target = unique_target_path(&inbox_dir, &safe_name);
-        let mut out_file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&target)
-            .map_err(|e| e.to_string())?;
-
-        let mut written: usize = 0;
-        let init_take = leftover.len().min(content_length);
-        if init_take > 0 {
-            out_file
-                .write_all(&leftover[..init_take])
-                .map_err(|e| e.to_string())?;
-            written += init_take;
+        // Written under a temporary name: an interrupted transfer must neither
+        // be reported as received nor leave a truncated file in the inbox.
+        if let Err(e) = receive_file(&mut stream, leftover, content_length, &target) {
+            let body = serde_json::json!({ "error": e }).to_string();
+            let _ = write_http_response(
+                &mut stream,
+                "400 Bad Request",
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+            );
+            return Ok(());
         }
-        let mut buf = vec![0u8; 64 * 1024];
-        while written < content_length {
-            let max_read = (content_length - written).min(buf.len());
-            let n = stream.read(&mut buf[..max_read]).map_err(|e| e.to_string())?;
-            if n == 0 {
-                break;
-            }
-            out_file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
-            written += n;
-        }
-        let _ = out_file.flush();
+        let written = content_length;
 
         let final_name = target
             .file_name()
@@ -801,8 +832,33 @@ mod tests {
         assert!(!cleaned.contains('\r'));
         assert!(!cleaned.contains('\n'));
         assert!(!cleaned.contains('"'));
-        let st = get_status();
-        assert_eq!(st.pin.len(), 6);
-        assert!(st.pin.chars().all(|c| c.is_ascii_digit()));
+        for _ in 0..200 {
+            let pin = new_pin();
+            assert_eq!(pin.len(), 6);
+            assert!(pin.chars().all(|c| c.is_ascii_digit()));
+        }
+    }
+
+    #[test]
+    fn interrupted_upload_leaves_nothing_behind() {
+        let dir = std::env::temp_dir().join(format!("toolityy_drop_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("photo.jpg");
+        let err = receive_file(&mut &b"cd"[..], b"ab", 10, &target).unwrap_err();
+        assert!(err.contains("interrompu"));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        receive_file(&mut &b"cdef-next-request"[..], b"ab", 6, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"abcdef");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filename_is_decoded_once_and_stays_in_the_inbox() {
+        let name = parse_query_param("pin=1&name=C%2B%2B%20100%2525.pdf", "name").unwrap();
+        assert_eq!(sanitize_filename(&name), "C++ 100%25.pdf");
+        let evil = sanitize_filename("..\\..\\Windows/a.exe");
+        assert!(!evil.contains('\\') && !evil.contains('/') && !evil.contains(".."));
     }
 }

@@ -110,6 +110,7 @@
       gap: 5px;
       white-space: nowrap;
     }
+    .btn:disabled { opacity: 0.45; cursor: default; }
     .btn:hover { border-color: #475569; background: #222a40; }
     .btn.primary { background: linear-gradient(135deg, #f97316, #ea580c); border-color: transparent; color: #fff; }
     .btn.green { background: linear-gradient(135deg, #10b981, #059669); border-color: transparent; color: #052e16; }
@@ -276,6 +277,7 @@
       <div class="transport">
         <div class="ctrl-grp">
           <button type="button" class="btn primary" id="btnPlay">▶ Lecture</button>
+          <button type="button" class="btn" id="btnMix" title="Joue le beat et vos prises vocales ensemble, comme dans l’export">🎧 Écouter le mix</button>
           <label>BPM <input type="number" id="bpmInp" min="60" max="180" value="124" style="width:66px;" /></label>
           <label>Swing <input type="range" id="swingRng" min="0" max="60" value="8" style="width:80px;" /></label>
           <select id="presetSel" title="Charger un rythme">
@@ -286,12 +288,14 @@
           </select>
           <button type="button" class="btn" id="btnRand">🎲 Aléatoire</button>
           <button type="button" class="btn" id="btnClear">🗑 Effacer</button>
+          <button type="button" class="btn" id="btnUndo" title="Annuler la dernière action (Ctrl+Z)" disabled>↩ Annuler</button>
         </div>
         <div class="ctrl-grp">
           <select id="expBars" title="Durée d’export">
             <option value="2">2 mesures</option>
             <option value="4" selected>4 mesures</option>
             <option value="8">8 mesures</option>
+            <option value="16">16 mesures</option>
           </select>
           <button type="button" class="btn green" id="btnExpWav">⬇ Exporter .WAV</button>
           <button type="button" class="btn" id="btnSaveProj">💾 Projet</button>
@@ -302,7 +306,7 @@
       <div style="margin-top:10px;">
         <canvas id="scope" width="1100" height="80"></canvas>
       </div>
-      <div class="status" id="statusMsg">Prêt — 100 % Web Audio API locale (zéro serveur). Touches clavier Q-W-E-R / A-S-D-F-G-H-J-K pour jouer le synthé !</div>
+      <div class="status" id="statusMsg">Prêt — 100 % Web Audio API locale (zéro serveur). Touches A S D F G H J (notes blanches) et W E T Y U (dièses) pour jouer le synthé, Espace = lecture.</div>
     </section>
 
     <!-- 16-STEP SEQUENCER -->
@@ -420,6 +424,9 @@
       ]}
     };
 
+    const $id = (id) => document.getElementById(id);
+    const embedded = window.parent !== window;
+
     let grid = PRESETS.house.grid.map((r) => [...r]);
     let bpm = PRESETS.house.bpm;
     let playing = false;
@@ -428,7 +435,119 @@
 
     let audioCtx = null, masterGain = null, filterNode = null, reverbGain = null, delayGain = null, driveNode = null, analyser = null;
 
-    const status = (m) => { document.getElementById('statusMsg').textContent = m; };
+    const status = (m) => { $id('statusMsg').textContent = m; };
+
+    // The packaged app's CSP drops style="" attributes on this page (Tauri adds a
+    // nonce for the <style> block, which disables 'unsafe-inline'); CSSOM is allowed.
+    function applyInlineStyles(root) {
+      root.querySelectorAll('[style]').forEach((el) => { el.style.cssText = el.getAttribute('style'); });
+    }
+
+    function setBpm(v) {
+      const n = Math.round(Number(v));
+      if (Number.isFinite(n) && n > 0) bpm = Math.max(60, Math.min(180, n));
+      return bpm;
+    }
+
+    // ==================== UNDO ====================
+    const undoStack = [];
+    function pushUndo(label, restore) {
+      undoStack.push({ label, restore });
+      if (undoStack.length > 60) undoStack.shift();
+      $id('btnUndo').disabled = false;
+    }
+    function pushGridUndo(label) {
+      const g = grid.map((r) => [...r]), b = bpm;
+      pushUndo(label, () => { grid = g; bpm = b; $id('bpmInp').value = bpm; renderSeq(); });
+    }
+    function undo() {
+      const u = undoStack.pop();
+      $id('btnUndo').disabled = !undoStack.length;
+      if (!u) return status('Rien à annuler.');
+      u.restore();
+      touch();
+      status(`↩ Annulé : ${u.label}`);
+    }
+
+    // ==================== SESSION & PROJECT ====================
+    // The host dialog destroys this page without warning, so the work is kept
+    // here continuously: settings in localStorage, voice takes in IndexedDB.
+    const SESSION_KEY = 'toolityy-daw-session';
+    const FX_IDS = { vol: 'fxVol', cut: 'fxCut', rev: 'fxRev', del: 'fxDel', drv: 'fxDrv' };
+    let saveTimer = null;
+
+    function projectData() {
+      const fx = {};
+      for (const k in FX_IDS) fx[k] = Number($id(FX_IDS[k]).value);
+      return {
+        version: 2, bpm, grid,
+        swing: Number($id('swingRng').value),
+        wave: $id('synthWave').value,
+        fx,
+        tracks: TRACKS.map((t) => ({ key: t.key, mute: t.mute, solo: t.solo }))
+      };
+    }
+
+    function saveSession() {
+      clearTimeout(saveTimer); saveTimer = null;
+      try { localStorage.setItem(SESSION_KEY, JSON.stringify(projectData())); } catch {}
+    }
+    function touch() {
+      clearTimeout(saveTimer);
+      saveTimer = setTimeout(saveSession, 300);
+    }
+    window.addEventListener('pagehide', saveSession);
+    document.addEventListener('input', touch);
+    document.addEventListener('change', touch);
+
+    // Accepts the first format ({ bpm, grid }) as well; throws on anything else.
+    function applyProject(d) {
+      if (!d || !Array.isArray(d.grid) || !d.grid.some(Array.isArray)) throw new Error('format');
+      grid = TRACKS.map((_, ti) => Array.from({ length: 16 }, (__, si) => (d.grid[ti]?.[si] ? 1 : 0)));
+      $id('bpmInp').value = setBpm(d.bpm);
+      if (Number.isFinite(d.swing)) $id('swingRng').value = d.swing;
+      if (['sawtooth', 'triangle', 'square', 'sine'].includes(d.wave)) $id('synthWave').value = d.wave;
+      for (const k in FX_IDS) {
+        if (!Number.isFinite(d.fx?.[k])) continue;
+        const el = $id(FX_IDS[k]);
+        el.value = d.fx[k];
+        el.dispatchEvent(new Event('input'));
+      }
+      if (Array.isArray(d.tracks)) TRACKS.forEach((t) => {
+        const s = d.tracks.find((x) => x?.key === t.key);
+        if (s) { t.mute = Boolean(s.mute); t.solo = Boolean(s.solo); }
+      });
+      renderSeq();
+    }
+
+    // Saves through the desktop app's dialog when there is one, so that success is
+    // only announced once the file is written. Returns null when cancelled.
+    async function saveBlob(blob, name) {
+      let host = null;
+      try { if (embedded) host = window.parent.__TAURI_INTERNALS__; } catch {}
+      if (host?.invoke) {
+        const ext = name.split('.').pop();
+        let path = await host.invoke('plugin:dialog|save', { options: { title: 'Enregistrer sous', defaultPath: name, filters: [{ name: `Fichier .${ext.toUpperCase()}`, extensions: [ext] }] } });
+        if (!path) return null;
+        if (!path.toLowerCase().endsWith(`.${ext}`)) path += `.${ext}`;
+        await host.invoke('fs_write_base64', { filePath: path, base64Data: await blobToBase64(blob) });
+        return path;
+      }
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = name; a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 2500);
+      return name;
+    }
+
+    function blobToBase64(blob) {
+      return new Promise((resolve, reject) => {
+        const fr = new FileReader();
+        fr.onload = () => resolve(String(fr.result).split(',')[1] || '');
+        fr.onerror = () => reject(fr.error);
+        fr.readAsDataURL(blob);
+      });
+    }
 
     function makeDistCurve(amount) {
       const n = 256, curve = new Float32Array(n);
@@ -450,30 +569,37 @@
       return buf;
     }
 
+    // Master chain, built the same way for live playback and for the WAV export.
+    function buildMaster(ctx) {
+      const val = (id) => Number($id(id).value);
+      const filter = ctx.createBiquadFilter(); filter.type = 'lowpass'; filter.frequency.value = val('fxCut');
+      const drive = ctx.createWaveShaper(); drive.curve = makeDistCurve(val('fxDrv'));
+      const comp = ctx.createDynamicsCompressor();
+      const rev = ctx.createConvolver(); rev.buffer = makeImpulse(ctx);
+      const revGain = ctx.createGain(); revGain.gain.value = val('fxRev');
+      const del = ctx.createDelay(0.6); del.delayTime.value = 0.25;
+      const fb = ctx.createGain(); fb.gain.value = 0.35;
+      const delGain = ctx.createGain(); delGain.gain.value = val('fxDel');
+      const master = ctx.createGain(); master.gain.value = val('fxVol');
+
+      filter.connect(drive);
+      drive.connect(comp);
+      drive.connect(rev); rev.connect(revGain); revGain.connect(comp);
+      drive.connect(del); del.connect(fb); fb.connect(del); del.connect(delGain); delGain.connect(comp);
+      comp.connect(master);
+      return { filter, drive, revGain, delGain, master };
+    }
+
     function ensureCtx() {
-      if (audioCtx) { if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {}); return audioCtx; }
+      if (audioCtx) { if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {}); startScope(); return audioCtx; }
       const AC = window.AudioContext || window.webkitAudioContext;
       audioCtx = new AC();
-      masterGain = audioCtx.createGain();
-      filterNode = audioCtx.createBiquadFilter(); filterNode.type = 'lowpass'; filterNode.frequency.value = Number(document.getElementById('fxCut').value);
-      driveNode = audioCtx.createWaveShaper(); driveNode.curve = makeDistCurve(Number(document.getElementById('fxDrv').value));
-      const comp = audioCtx.createDynamicsCompressor();
-      const rev = audioCtx.createConvolver(); rev.buffer = makeImpulse(audioCtx);
-      reverbGain = audioCtx.createGain(); reverbGain.gain.value = Number(document.getElementById('fxRev').value);
-      const del = audioCtx.createDelay(0.6); del.delayTime.value = 0.25;
-      const fb = audioCtx.createGain(); fb.gain.value = 0.35;
-      delayGain = audioCtx.createGain(); delayGain.gain.value = Number(document.getElementById('fxDel').value);
+      const m = buildMaster(audioCtx);
+      filterNode = m.filter; driveNode = m.drive; reverbGain = m.revGain; delayGain = m.delGain; masterGain = m.master;
       analyser = audioCtx.createAnalyser(); analyser.fftSize = 1024;
-
-      filterNode.connect(driveNode);
-      driveNode.connect(comp);
-      driveNode.connect(rev); rev.connect(reverbGain); reverbGain.connect(comp);
-      driveNode.connect(del); del.connect(fb); fb.connect(del); del.connect(delayGain); delayGain.connect(comp);
-      comp.connect(masterGain);
-      masterGain.gain.value = Number(document.getElementById('fxVol').value);
       masterGain.connect(analyser);
       analyser.connect(audioCtx.destination);
-      drawScope();
+      startScope();
       return audioCtx;
     }
 
@@ -550,8 +676,8 @@
           <button type="button" class="mini ${tr.mute ? 'on-mute' : ''}" data-m="${ti}">M</button>
           <button type="button" class="mini ${tr.solo ? 'on-solo' : ''}" data-s="${ti}">S</button>
         </span>`;
-        head.querySelector('[data-m]').onclick = () => { tr.mute = !tr.mute; renderSeq(); };
-        head.querySelector('[data-s]').onclick = () => { tr.solo = !tr.solo; renderSeq(); };
+        head.querySelector('[data-m]').onclick = () => { tr.mute = !tr.mute; renderSeq(); touch(); };
+        head.querySelector('[data-s]').onclick = () => { tr.solo = !tr.solo; renderSeq(); touch(); };
         row.appendChild(head);
         for (let si = 0; si < 16; si++) {
           const b = document.createElement('button');
@@ -559,49 +685,122 @@
           b.className = `step${Math.floor(si / 4) % 2 === 1 ? ' beat-alt' : ''}${grid[ti][si] ? ' on' : ''}`;
           b.dataset.trk = ti; b.dataset.step = si;
           b.onclick = () => {
+            pushGridUndo('case du séquenceur');
             grid[ti][si] = grid[ti][si] ? 0 : 1;
             b.classList.toggle('on', Boolean(grid[ti][si]));
+            touch();
             if (grid[ti][si]) { const ctx = ensureCtx(); trigSound(ctx, filterNode, tr.key, ctx.currentTime, tr.vol, si); }
           };
           row.appendChild(b);
         }
         wrap.appendChild(row);
       });
+      applyInlineStyles(wrap);
     }
 
-    function stepTick() {
+    // Length of a step in seconds, swing included (used by playback and export alike).
+    function stepSeconds(step) {
+      const swing = Number($id('swingRng').value) / 100;
+      return (60 / bpm / 4) * (step % 2 === 0 ? 1 + swing * 0.45 : 1 - swing * 0.45);
+    }
+
+    function audibleTracks() {
       const anySolo = TRACKS.some((t) => t.solo);
-      document.querySelectorAll('.step.playing').forEach((el) => el.classList.remove('playing'));
-      document.querySelectorAll(`.step[data-step="${curStep}"]`).forEach((el) => el.classList.add('playing'));
-      const ctx = ensureCtx();
-      TRACKS.forEach((tr, ti) => {
-        if (!grid[ti][curStep]) return;
-        if (tr.mute || (anySolo && !tr.solo)) return;
-        trigSound(ctx, filterNode, tr.key, ctx.currentTime, tr.vol, curStep);
-      });
-      const baseMs = (60 / bpm / 4) * 1000;
-      const swing = Number(document.getElementById('swingRng').value) / 100;
-      const delay = curStep % 2 === 0 ? baseMs * (1 + swing * 0.45) : baseMs * (1 - swing * 0.45);
-      curStep = (curStep + 1) % 16;
-      if (playing) timer = setTimeout(stepTick, Math.max(40, delay));
+      return TRACKS.map((tr, ti) => ({ tr, ti })).filter(({ tr }) => !tr.mute && (!anySolo || tr.solo));
     }
 
-    function togglePlay() {
-      playing = !playing;
-      document.getElementById('btnPlay').textContent = playing ? '⏹ Stop' : '▶ Lecture';
-      if (playing) { ensureCtx(); curStep = 0; stepTick(); }
-      else { clearTimeout(timer); document.querySelectorAll('.step.playing').forEach((el) => el.classList.remove('playing')); }
+    // Notes are placed ahead of time on the audio clock: a timer alone drifts and
+    // stutters as soon as the page is busy.
+    let nextTime = 0, loopStart = 0, runGain = null, takeGain = null, runSources = [], uiQueue = [];
+
+    function scheduler() {
+      clearTimeout(timer);
+      if (!playing) return;
+      const now = audioCtx.currentTime;
+      const ahead = document.hidden ? 1.6 : 0.12; // hidden windows only get about one timer per second
+      if (nextTime < now) nextTime = now + 0.02;
+      while (nextTime < now + ahead) {
+        if (curStep === 0) loopStart = nextTime;
+        audibleTracks().forEach(({ tr, ti }) => {
+          if (grid[ti][curStep]) trigSound(audioCtx, runGain, tr.key, nextTime, tr.vol, curStep);
+        });
+        uiQueue.push({ step: curStep, time: nextTime });
+        nextTime += stepSeconds(curStep);
+        curStep = (curStep + 1) % 16;
+      }
+      let shown = null;
+      while (uiQueue.length && uiQueue[0].time <= now) shown = uiQueue.shift();
+      if (shown) {
+        document.querySelectorAll('.step.playing').forEach((el) => el.classList.remove('playing'));
+        document.querySelectorAll(`.step[data-step="${shown.step}"]`).forEach((el) => el.classList.add('playing'));
+      }
+      timer = setTimeout(scheduler, 25);
     }
+    document.addEventListener('visibilitychange', () => { if (playing) scheduler(); });
+
+    function startPlay(withTakes = false) {
+      if (playing) stopPlay();
+      const ctx = ensureCtx();
+      stopPreview();
+      playing = true;
+      $id('btnPlay').textContent = '⏹ Stop';
+      runGain = ctx.createGain(); runGain.connect(filterNode);
+      curStep = 0; uiQueue = [];
+      nextTime = loopStart = ctx.currentTime + 0.08;
+      if (withTakes) {
+        takeGain = ctx.createGain(); takeGain.connect(masterGain);
+        runSources = scheduleTakes(ctx, takeGain, nextTime);
+      }
+      scheduler();
+    }
+
+    function stopPlay() {
+      playing = false;
+      clearTimeout(timer);
+      $id('btnPlay').textContent = '▶ Lecture';
+      const now = audioCtx.currentTime;
+      // Also silences the notes already placed ahead of time.
+      [runGain, takeGain].forEach((g) => {
+        if (!g) return;
+        g.gain.setValueAtTime(1, now);
+        g.gain.linearRampToValueAtTime(0, now + 0.03);
+        setTimeout(() => g.disconnect(), 120);
+      });
+      runSources.forEach((s) => { try { s.stop(now + 0.05); } catch {} });
+      runGain = takeGain = null; runSources = []; uiQueue = [];
+      document.querySelectorAll('.step.playing').forEach((el) => el.classList.remove('playing'));
+    }
+
+    function togglePlay() { if (playing) stopPlay(); else startPlay(); }
+
+    // "Fermer" only hides this page: without this check the beat and the
+    // microphone would stay on behind the app.
+    const isClosed = () => {
+      try { return Boolean(window.frameElement) && window.frameElement.getClientRects().length === 0; } catch { return false; }
+    };
+    setInterval(() => {
+      if ((!playing && !micRec && !preview) || !isClosed()) return;
+      if (micRec) stopRecording();
+      if (playing) stopPlay();
+      stopPreview();
+    }, 400);
 
     // Scope visualizer
     const scope = document.getElementById('scope');
     const sctx = scope.getContext('2d');
+    let scopeOn = false, scopeBuf = null;
+    function startScope() {
+      if (scopeOn) return;
+      scopeOn = true;
+      drawScope();
+    }
     function drawScope() {
+      if (isClosed()) { scopeOn = false; return; }
       requestAnimationFrame(drawScope);
       const W = scope.width, H = scope.height;
       sctx.fillStyle = '#06080d'; sctx.fillRect(0, 0, W, H);
       if (!analyser) return;
-      const buf = new Uint8Array(analyser.frequencyBinCount);
+      const buf = scopeBuf || (scopeBuf = new Uint8Array(analyser.frequencyBinCount));
       analyser.getByteTimeDomainData(buf);
       sctx.lineWidth = 2.5; sctx.strokeStyle = '#38bdf8';
       sctx.beginPath();
@@ -632,8 +831,16 @@
       piano.appendChild(b);
     });
     window.addEventListener('keydown', (e) => {
-      if (['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement?.tagName)) return;
-      if (e.code === 'Space') { e.preventDefault(); togglePlay(); return; }
+      if (e.key === 'Escape' && embedded) {
+        // The app only sees keys pressed outside this frame.
+        try { window.parent.dispatchEvent(new window.parent.KeyboardEvent('keydown', { key: 'Escape' })); } catch {}
+        return;
+      }
+      const act = document.activeElement;
+      if (['SELECT', 'TEXTAREA'].includes(act?.tagName) || (act?.tagName === 'INPUT' && act.type === 'number')) return;
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(); return; }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.code === 'Space') { e.preventDefault(); if (!e.repeat) togglePlay(); return; }
       const n = NOTES.find((x) => x[3].toLowerCase() === e.key.toLowerCase());
       if (n && !e.repeat) {
         playNote(n[1]);
@@ -660,52 +867,121 @@
       return new Blob([ab], { type: 'audio/wav' });
     }
 
-    document.getElementById('btnExpWav').onclick = async () => {
-      const bars = Number(document.getElementById('expBars').value) || 4;
-      const stepSec = 60 / bpm / 4;
-      const beatDur = bars * 16 * stepSec;
-      const maxTakeDur = vocalTakes.reduce((m, t) => t.muted ? m : Math.max(m, t.buffer ? t.buffer.duration : 0), 0);
-      const totalDur = Math.max(beatDur, maxTakeDur);
-      const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
-      status(`⏳ Rendu WAV stéréo 44.1 kHz (Beat + ${vocalTakes.filter((t) => !t.muted && t.buffer).length} prise(s) vocale(s))…`);
-      const oac = new OAC(2, Math.ceil((totalDur + 0.5) * 44100), 44100);
-      const out = oac.createGain(); out.gain.value = Number(document.getElementById('fxVol').value);
-      out.connect(oac.destination);
-      const anySolo = TRACKS.some((t) => t.solo);
-      for (let bar = 0; bar < bars; bar++) {
-        for (let si = 0; si < 16; si++) {
-          const t = (bar * 16 + si) * stepSec;
-          TRACKS.forEach((tr, ti) => {
-            if (!grid[ti][si] || tr.mute || (anySolo && !tr.solo)) return;
-            trigSound(oac, out, tr.key, t, tr.vol, si);
-          });
-        }
+    // Lowers the whole mix when it would clip once written as 16-bit. Returns true if it had to.
+    function tameClipping(buffer) {
+      let peak = 0;
+      for (let c = 0; c < buffer.numberOfChannels; c++) {
+        const d = buffer.getChannelData(c);
+        for (let i = 0; i < d.length; i++) { const v = Math.abs(d[i]); if (v > peak) peak = v; }
       }
-      // Mix active vocal/instrument takes into final master WAV!
-      vocalTakes.forEach((tk) => {
-        if (tk.muted || !tk.buffer) return;
-        const src = oac.createBufferSource();
-        src.buffer = tk.buffer;
-        const g = oac.createGain();
-        g.gain.value = tk.vol;
-        connectVocalFx(oac, src, g, tk.fx);
-        g.connect(out);
-        src.start(0);
-      });
-      const rendered = await oac.startRendering();
-      const blob = encodeWav(rendered);
-      const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
-      a.download = `toolityy-daw-mix-${bpm}bpm-${bars}mesures.wav`; a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 2500);
-      status(`✅ Exporté en .WAV (${(blob.size / 1048576).toFixed(2)} Mo) — Beat + voix mixés !`);
+      if (peak <= 1) return false;
+      const k = 0.98 / peak;
+      for (let c = 0; c < buffer.numberOfChannels; c++) {
+        const d = buffer.getChannelData(c);
+        for (let i = 0; i < d.length; i++) d[i] *= k;
+      }
+      return true;
+    }
+
+    let exporting = false;
+    document.getElementById('btnExpWav').onclick = async () => {
+      if (exporting) return;
+      const wantedBars = Number(document.getElementById('expBars').value) || 4;
+      let barDur = 0;
+      for (let si = 0; si < 16; si++) barDur += stepSeconds(si);
+      const tracks = audibleTracks();
+      const hasBeat = tracks.some(({ ti }) => grid[ti].some(Boolean));
+      const takes = vocalTakes.filter((t) => !t.muted && t.buffer);
+      if (!hasBeat && !takes.length) return status('⚠️ Rien à exporter : la grille est vide (ou muette) et il n’y a aucune prise active.');
+      const takesEnd = takes.reduce((m, t) => Math.max(m, t.offset + t.buffer.duration), 0);
+      // The beat loops under the voice while recording: keep it going in the file too.
+      const bars = hasBeat ? Math.max(wantedBars, Math.ceil(takesEnd / barDur - 0.001)) : 0;
+      const num = (id) => Number(document.getElementById(id).value);
+      const tail = num('fxRev') > 0 || num('fxDel') > 0 || takes.some((t) => t.fx === 'echo') ? 2 : 0.5;
+      const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+      exporting = true;
+      status(`⏳ Rendu WAV stéréo 44.1 kHz (Beat + ${takes.length} prise(s) vocale(s))…`);
+      try {
+        const oac = new OAC(2, Math.ceil((Math.max(bars * barDur, takesEnd) + tail) * 44100), 44100);
+        const m = buildMaster(oac);
+        m.master.connect(oac.destination);
+        let t = 0;
+        for (let bar = 0; bar < bars; bar++) {
+          for (let si = 0; si < 16; si++) {
+            tracks.forEach(({ tr, ti }) => { if (grid[ti][si]) trigSound(oac, m.filter, tr.key, t, tr.vol, si); });
+            t += stepSeconds(si);
+          }
+        }
+        scheduleTakes(oac, m.master, 0);
+        const rendered = await oac.startRendering();
+        const lowered = tameClipping(rendered);
+        const blob = encodeWav(rendered);
+        const saved = await saveBlob(blob, `toolityy-daw-mix-${bpm}bpm-${bars ? `${bars}mesures` : 'voix'}.wav`);
+        if (!saved) return status('Export annulé : aucun fichier créé.');
+        status(`✅ Exporté en .WAV (${(blob.size / 1048576).toFixed(2)} Mo)${bars > wantedBars ? ` — beat prolongé à ${bars} mesures pour couvrir la voix` : ''}${lowered ? ' — volume réduit pour éviter la saturation' : ''}.`);
+      } catch (err) {
+        status('❌ Export impossible : ' + String(err?.message || err));
+      } finally {
+        exporting = false;
+      }
     };
 
     // ==================== VOCAL / INSTRUMENT MULTI-TAKE RECORDER ====================
+    const VOICE_FX = ['clean', 'podcast', 'echo', 'phone'];
     let vocalTakes = [];
     let takeSeq = 1;
-    let micRec = null, micStream = null, micAnalyser = null, micRaf = 0, recStartTs = 0, recTimerInt = null;
+    let micRec = null, recBusy = false, micAnalyser = null, micRaf = 0, recTimerInt = null, preview = null;
     const micVu = document.getElementById('micVu');
     const micVuCtx = micVu.getContext('2d');
+
+    // IndexedDB: "takes" = finished takes, "live" = pieces of the take being recorded.
+    let dbPromise = null;
+    function db() {
+      return dbPromise || (dbPromise = new Promise((resolve, reject) => {
+        const rq = indexedDB.open('toolityy-daw', 1);
+        rq.onupgradeneeded = () => {
+          rq.result.createObjectStore('takes', { keyPath: 'id' });
+          rq.result.createObjectStore('live', { autoIncrement: true });
+        };
+        rq.onsuccess = () => resolve(rq.result);
+        rq.onerror = () => reject(rq.error);
+      }));
+    }
+    async function dbRun(store, mode, fn) {
+      const d = await db();
+      return new Promise((resolve, reject) => {
+        const tx = d.transaction(store, mode);
+        const rq = fn(tx.objectStore(store));
+        tx.oncomplete = () => resolve(rq?.result);
+        tx.onerror = tx.onabort = () => reject(tx.error);
+      });
+    }
+    async function storeTake(tk) {
+      const { id, name, blob, vol, fx, muted, offset } = tk;
+      try { await dbRun('takes', 'readwrite', (s) => s.put({ id, name, blob, vol, fx, muted, offset })); return true; } catch { return false; }
+    }
+    const forgetTake = (tk) => dbRun('takes', 'readwrite', (s) => s.delete(tk.id)).catch(() => {});
+    const clearLive = () => dbRun('live', 'readwrite', (s) => s.clear()).catch(() => {});
+
+    async function decode(blob) {
+      const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+      try { return await new OAC(2, 1, 44100).decodeAudioData(await blob.arrayBuffer()); } catch { return null; }
+    }
+
+    async function makeTake(blob, props = {}) {
+      const buffer = await decode(blob);
+      const num = (v, dflt) => (Number.isFinite(v) ? v : dflt);
+      return {
+        id: num(props.id, Date.now() + Math.random()),
+        name: String(props.name || `Prise ${takeSeq++}`),
+        blob, buffer,
+        dur: buffer ? buffer.duration : 0,
+        vol: num(props.vol, 1),
+        fx: VOICE_FX.includes(props.fx) ? props.fx : 'clean',
+        muted: Boolean(props.muted),
+        offset: num(props.offset, 0) // seconds between the start of the beat and the start of the take
+      };
+    }
 
     function connectVocalFx(ctx, src, dest, fx) {
       if (fx === 'podcast') {
@@ -726,6 +1002,32 @@
       }
     }
 
+    function takeSource(ctx, tk, dest) {
+      const src = ctx.createBufferSource(); src.buffer = tk.buffer;
+      const g = ctx.createGain(); g.gain.value = tk.vol;
+      connectVocalFx(ctx, src, g, tk.fx);
+      g.connect(dest);
+      return src;
+    }
+
+    // Places every active take where it was sung, relative to the start of the beat (t0).
+    function scheduleTakes(ctx, dest, t0) {
+      return vocalTakes.filter((tk) => !tk.muted && tk.buffer).map((tk) => {
+        const src = takeSource(ctx, tk, dest);
+        if (tk.offset >= 0) src.start(t0 + tk.offset);
+        else src.start(t0, Math.min(-tk.offset, tk.buffer.duration));
+        return src;
+      });
+    }
+
+    function stopPreview() {
+      if (!preview) return;
+      const p = preview;
+      preview = null;
+      try { p.src.stop(); } catch {}
+      p.btn.textContent = '▶';
+    }
+
     function drawMicVu() {
       micVuCtx.clearRect(0, 0, micVu.width, micVu.height);
       if (!micAnalyser) return;
@@ -742,30 +1044,34 @@
     }
 
     function renderTakes() {
+      stopPreview();
       const box = document.getElementById('takesList');
       if (!vocalTakes.length) {
         box.innerHTML = `<div style="font-size:0.78rem;color:var(--muted);padding:8px;border:1px dashed var(--border);border-radius:8px;text-align:center;">Aucune prise enregistrée pour l’instant. Cliquez sur <strong>🔴 Enregistrer</strong> pour poser votre voix ou instrument sur le beat !</div>`;
+        applyInlineStyles(box);
         return;
       }
       box.innerHTML = '';
-      vocalTakes.forEach((tk, idx) => {
+      vocalTakes.forEach((tk) => {
         const row = document.createElement('div');
         row.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:8px 10px;background:var(--panel-2);border:1px solid var(--border);border-radius:10px;';
         row.innerHTML = `
-          <button type="button" class="mini" data-play="${idx}" style="padding:4px 8px;font-size:0.74rem;color:#fff;">▶</button>
-          <span style="font-size:0.78rem;font-weight:700;min-width:92px;">${tk.name} <span style="color:var(--muted);font-weight:500;">(${tk.dur.toFixed(1)}s)</span></span>
+          <button type="button" class="mini" data-play style="padding:4px 8px;font-size:0.74rem;color:#fff;">▶</button>
+          <span style="font-size:0.78rem;font-weight:700;min-width:92px;"><span data-name></span> <span style="color:var(--muted);font-weight:500;">(${tk.buffer ? `${tk.dur.toFixed(1)}s` : 'illisible'})</span></span>
           <canvas width="200" height="28" style="background:#06080d;border:1px solid var(--border);border-radius:6px;height:28px;flex:1;min-width:120px;"></canvas>
-          <select class="mini" data-fx="${idx}" style="padding:3px 6px;font-size:0.7rem;">
+          <select class="mini" data-fx style="padding:3px 6px;font-size:0.7rem;">
             <option value="clean" ${tk.fx === 'clean' ? 'selected' : ''}>Naturelle</option>
             <option value="podcast" ${tk.fx === 'podcast' ? 'selected' : ''}>Podcast</option>
             <option value="echo" ${tk.fx === 'echo' ? 'selected' : ''}>Écho</option>
             <option value="phone" ${tk.fx === 'phone' ? 'selected' : ''}>Téléphone</option>
           </select>
-          <input type="range" min="0" max="1.8" step="0.05" value="${tk.vol}" data-vol="${idx}" style="width:74px;" title="Volume de la prise" />
-          <button type="button" class="mini ${tk.muted ? 'on-mute' : ''}" data-mut="${idx}">M</button>
-          <a class="mini" href="${tk.url}" download="${tk.name.replace(/\s+/g, '-')}.webm" style="text-decoration:none;color:#38bdf8;">⬇</a>
-          <button type="button" class="mini" data-del="${idx}" style="color:#fca5a5;">✕</button>
+          <input type="range" min="0" max="1.8" step="0.05" value="${tk.vol}" data-vol style="width:74px;" title="Volume de la prise" />
+          <label style="font-size:0.7rem;color:var(--muted);" title="Décale la prise par rapport au beat (négatif = plus tôt)">Calage <input type="number" step="10" value="${Math.round(tk.offset * 1000)}" data-off style="width:70px;padding:3px 5px;font-size:0.7rem;" /> ms</label>
+          <button type="button" class="mini ${tk.muted ? 'on-mute' : ''}" data-mut>M</button>
+          <button type="button" class="mini" data-dl style="color:#38bdf8;" title="Enregistrer cette prise seule">⬇</button>
+          <button type="button" class="mini" data-del style="color:#fca5a5;">✕</button>
         `;
+        row.querySelector('[data-name]').textContent = tk.name;
         const wcv = row.querySelector('canvas');
         const wcx = wcv.getContext('2d');
         if (tk.buffer) {
@@ -779,114 +1085,235 @@
             wcx.fillRect(i * 2.5, (28 - h) / 2, 1.8, h);
           }
         }
-        row.querySelector('[data-play]').onclick = () => {
-          if (!tk.buffer) return;
+        row.querySelector('[data-play]').onclick = (e) => {
+          const btn = e.currentTarget;
+          if (preview?.btn === btn) return stopPreview();
+          if (!tk.buffer) return status('❌ Cette prise ne peut pas être décodée. Utilisez ⬇ pour récupérer le fichier.');
+          stopPreview();
           const ctx = ensureCtx();
-          const s = ctx.createBufferSource(); s.buffer = tk.buffer;
-          const g = ctx.createGain(); g.gain.value = tk.vol;
-          connectVocalFx(ctx, s, g, tk.fx); g.connect(masterGain); s.start();
+          const src = takeSource(ctx, tk, masterGain);
+          preview = { src, btn };
+          btn.textContent = '⏹';
+          src.onended = () => { if (preview?.src === src) stopPreview(); };
+          src.start();
           status(`▶ Lecture : ${tk.name} (${tk.fx})`);
         };
-        row.querySelector('[data-fx]').onchange = (e) => { tk.fx = e.target.value; };
+        row.querySelector('[data-fx]').onchange = (e) => { tk.fx = e.target.value; storeTake(tk); };
         row.querySelector('[data-vol]').oninput = (e) => { tk.vol = Number(e.target.value); };
-        row.querySelector('[data-mut]').onclick = () => { tk.muted = !tk.muted; renderTakes(); };
-        row.querySelector('[data-del]').onclick = () => { URL.revokeObjectURL(tk.url); vocalTakes.splice(idx, 1); renderTakes(); };
+        row.querySelector('[data-vol]').onchange = () => storeTake(tk);
+        row.querySelector('[data-off]').onchange = (e) => {
+          const ms = Math.max(-10000, Math.min(600000, Number(e.target.value) || 0));
+          e.target.value = ms;
+          tk.offset = ms / 1000; storeTake(tk);
+        };
+        row.querySelector('[data-mut]').onclick = () => { tk.muted = !tk.muted; storeTake(tk); renderTakes(); };
+        row.querySelector('[data-dl]').onclick = async () => {
+          const ext = /mp4/.test(tk.blob.type) ? 'm4a' : /ogg/.test(tk.blob.type) ? 'ogg' : 'webm';
+          try {
+            const saved = await saveBlob(tk.blob, `${tk.name.replace(/[\\/:*?"<>|\s]+/g, '-')}.${ext}`);
+            status(saved ? `✅ ${tk.name} enregistrée.` : 'Enregistrement annulé.');
+          } catch (err) { status('❌ Enregistrement impossible : ' + String(err?.message || err)); }
+        };
+        row.querySelector('[data-del]').onclick = () => {
+          const at = vocalTakes.indexOf(tk);
+          vocalTakes.splice(at, 1); forgetTake(tk); renderTakes();
+          pushUndo(`suppression de ${tk.name}`, () => { vocalTakes.splice(at, 0, tk); storeTake(tk); renderTakes(); });
+          status(`🗑 ${tk.name} supprimée — « Annuler » pour la récupérer.`);
+        };
+        applyInlineStyles(row);
         box.appendChild(row);
       });
     }
 
+    function stopRecording() { if (micRec && micRec.state !== 'inactive') micRec.stop(); }
+
     document.getElementById('btnRecVocal').onclick = async () => {
       const btn = document.getElementById('btnRecVocal');
-      if (micRec) {
-        micRec.stop();
-        return;
-      }
+      if (micRec) return stopRecording();
+      if (recBusy) return;
+      recBusy = true;
+      let stream = null, srcNode = null, beatStartedHere = false, offset = 0, liveOk = true;
+      const release = () => {
+        cancelAnimationFrame(micRaf);
+        clearInterval(recTimerInt);
+        micAnalyser = null; micRec = null;
+        micVuCtx.clearRect(0, 0, micVu.width, micVu.height);
+        srcNode?.disconnect();
+        stream?.getTracks().forEach((t) => t.stop());
+        btn.textContent = '🔴 Enregistrer';
+        document.getElementById('recTimer').textContent = '00:00';
+      };
       try {
-        micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
         const ctx = ensureCtx();
-        const srcNode = ctx.createMediaStreamSource(micStream);
+        stopPreview();
+        srcNode = ctx.createMediaStreamSource(stream);
         micAnalyser = ctx.createAnalyser(); micAnalyser.fftSize = 256;
         srcNode.connect(micAnalyser);
 
         const chunks = [];
-        micRec = new MediaRecorder(micStream);
-        micRec.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
-        micRec.onstop = async () => {
-          cancelAnimationFrame(micRaf);
-          clearInterval(recTimerInt);
-          micAnalyser = null;
-          micVuCtx.clearRect(0, 0, micVu.width, micVu.height);
-          micStream?.getTracks().forEach((t) => t.stop());
-          const blob = new Blob(chunks, { type: micRec.mimeType || 'audio/webm' });
-          const url = URL.createObjectURL(blob);
-          micRec = null;
-          btn.textContent = '🔴 Enregistrer';
-          document.getElementById('recTimer').textContent = '00:00';
-          let buffer = null;
-          try { buffer = await ctx.decodeAudioData(await blob.arrayBuffer()); } catch {}
-          vocalTakes.push({
-            name: `Prise ${takeSeq++}`,
-            url,
-            buffer,
-            dur: buffer ? buffer.duration : 0,
-            vol: 1.0,
-            fx: document.getElementById('recFxSel').value || 'clean',
-            muted: false
-          });
-          renderTakes();
-          status(`✅ Prise vocale enregistrée ! Cliquez sur ⬇ Exporter .WAV pour mixer Beat + Voix.`);
+        const rec = new MediaRecorder(stream);
+        await clearLive();
+        rec.ondataavailable = (e) => {
+          if (!e.data.size) return;
+          chunks.push(e.data);
+          // Kept on disk as we go: a take survives the dialog or the app being closed.
+          dbRun('live', 'readwrite', (s) => s.add({ blob: e.data, offset })).catch(() => { liveOk = false; });
         };
-        if (document.getElementById('recWithBeat').checked && !playing) togglePlay();
-        micRec.start();
-        recStartTs = Date.now();
+        rec.onstart = () => {
+          if (document.getElementById('recWithBeat').checked && !playing) { startPlay(); beatStartedHere = true; }
+          // The singer follows what comes out of the speakers, slightly after the audio clock.
+          if (playing) offset = ctx.currentTime - loopStart - Math.min(0.3, (ctx.baseLatency || 0) + (ctx.outputLatency || 0));
+        };
+        rec.onstop = async () => {
+          release();
+          if (beatStartedHere && playing) stopPlay();
+          const blob = new Blob(chunks, { type: rec.mimeType || 'audio/webm' });
+          if (!blob.size) return status('❌ Aucun son reçu du micro : la prise est vide et n’a pas été gardée.');
+          const tk = await makeTake(blob, { fx: document.getElementById('recFxSel').value, offset });
+          vocalTakes.push(tk);
+          renderTakes();
+          const kept = await storeTake(tk);
+          if (kept) clearLive();
+          if (!tk.buffer) status('⚠️ Prise enregistrée mais illisible ici : elle ne sera pas dans l’export. Utilisez ⬇ pour récupérer le fichier.');
+          else if (!kept || !liveOk) status('⚠️ Prise enregistrée, mais la sauvegarde automatique a échoué : utilisez ⬇ ou 💾 Projet avant de fermer.');
+          else status('✅ Prise vocale enregistrée ! 🎧 Écouter le mix, ou ⬇ Exporter .WAV pour mixer Beat + Voix.');
+        };
+        rec.onerror = () => stopRecording();
+        micRec = rec;
+        rec.start(2000);
+        const startedAt = Date.now();
         btn.textContent = '⏹ Arrêter';
         recTimerInt = setInterval(() => {
-          const s = Math.floor((Date.now() - recStartTs) / 1000);
+          const s = Math.floor((Date.now() - startedAt) / 1000);
           document.getElementById('recTimer').textContent = `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
         }, 250);
         drawMicVu();
         status('🔴 Enregistrement en cours… parlez ou chantez !');
       } catch (err) {
+        release();
         status('❌ Micro inaccessible : ' + String(err.message || err));
+      } finally {
+        recBusy = false;
       }
     };
 
     // Controls
     document.getElementById('btnPlay').onclick = togglePlay;
-    document.getElementById('bpmInp').oninput = (e) => { bpm = Math.max(60, Math.min(180, Number(e.target.value) || 124)); };
+    document.getElementById('btnMix').onclick = () => {
+      startPlay(true);
+      const n = vocalTakes.filter((t) => !t.muted && t.buffer).length;
+      status(n ? `🎧 Beat + ${n} prise(s) depuis le début.` : '🎧 Aucune prise active : seul le beat est joué.');
+    };
+    document.getElementById('btnUndo').onclick = undo;
+    document.getElementById('bpmInp').oninput = (e) => { setBpm(e.target.value); };
+    document.getElementById('bpmInp').onchange = (e) => { e.target.value = bpm; };
     document.getElementById('presetSel').onchange = (e) => {
       const p = PRESETS[e.target.value];
       if (!p) return;
+      pushGridUndo('chargement du rythme');
       bpm = p.bpm; document.getElementById('bpmInp').value = bpm;
       grid = p.grid.map((r) => [...r]); renderSeq(); status(`Preset chargé : ${e.target.value} (${bpm} BPM)`);
     };
     document.getElementById('btnRand').onclick = () => {
+      pushGridUndo('rythme aléatoire');
       grid = TRACKS.map((_, ti) => Array.from({ length: 16 }, (__, si) => Math.random() < (ti === 0 ? (si % 4 === 0 ? 0.85 : 0.15) : ti === 2 ? 0.55 : 0.25) ? 1 : 0));
-      renderSeq(); status('🎲 Nouveau rythme aléatoire généré !');
+      renderSeq(); touch(); status('🎲 Nouveau rythme aléatoire généré !');
     };
-    document.getElementById('btnClear').onclick = () => { grid = TRACKS.map(() => Array(16).fill(0)); renderSeq(); };
+    document.getElementById('btnClear').onclick = () => {
+      pushGridUndo('effacement de la grille');
+      grid = TRACKS.map(() => Array(16).fill(0)); renderSeq(); touch();
+      status('🗑 Grille effacée — « Annuler » pour la récupérer.');
+    };
     document.getElementById('fxVol').oninput = (e) => { if (masterGain) masterGain.gain.value = Number(e.target.value); };
     document.getElementById('fxCut').oninput = (e) => { if (filterNode) filterNode.frequency.value = Number(e.target.value); };
     document.getElementById('fxRev').oninput = (e) => { if (reverbGain) reverbGain.gain.value = Number(e.target.value); };
     document.getElementById('fxDel').oninput = (e) => { if (delayGain) delayGain.gain.value = Number(e.target.value); };
     document.getElementById('fxDrv').oninput = (e) => { if (driveNode) driveNode.curve = makeDistCurve(Number(e.target.value)); };
-    document.getElementById('btnSaveProj').onclick = () => {
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(new Blob([JSON.stringify({ bpm, grid }, null, 2)], { type: 'application/json' }));
-      a.download = `projet-daw-${bpm}bpm.json`; a.click();
+    document.getElementById('btnSaveProj').onclick = async () => {
+      try {
+        const takes = [];
+        for (const { name, vol, fx, muted, offset, blob } of vocalTakes) {
+          takes.push({ name, vol, fx, muted, offset, type: blob.type, data: await blobToBase64(blob) });
+        }
+        const json = JSON.stringify({ ...projectData(), takes }, null, 2);
+        const saved = await saveBlob(new Blob([json], { type: 'application/json' }), `projet-daw-${bpm}bpm.json`);
+        status(saved ? `💾 Projet enregistré (rythme, réglages et ${takes.length} prise(s)).` : 'Enregistrement annulé.');
+      } catch (err) {
+        status('❌ Projet non enregistré : ' + String(err?.message || err));
+      }
     };
     document.getElementById('btnLoadProj').onclick = () => document.getElementById('projFile').click();
     document.getElementById('projFile').onchange = async (e) => {
       const f = e.target.files?.[0]; if (!f) return;
       try {
         const d = JSON.parse(await f.text());
-        if (d.bpm) { bpm = d.bpm; document.getElementById('bpmInp').value = bpm; }
-        if (Array.isArray(d.grid)) grid = d.grid;
-        renderSeq(); status('📂 Projet DAW chargé !');
+        const before = projectData(), oldTakes = vocalTakes;
+        applyProject(d);
+        let bad = 0;
+        if (Array.isArray(d.takes)) {
+          const loaded = [];
+          for (const t of d.takes) {
+            try {
+              const bytes = Uint8Array.from(atob(t.data), (c) => c.charCodeAt(0));
+              loaded.push(await makeTake(new Blob([bytes], { type: String(t.type || 'audio/webm') }), { ...t, id: undefined }));
+            } catch { bad++; }
+          }
+          vocalTakes = loaded;
+          oldTakes.forEach(forgetTake);
+          loaded.forEach(storeTake);
+          renumberTakes();
+          renderTakes();
+        }
+        pushUndo('ouverture du projet', () => {
+          applyProject(before);
+          if (vocalTakes === oldTakes) return;
+          vocalTakes.forEach(forgetTake);
+          vocalTakes = oldTakes;
+          oldTakes.forEach(storeTake);
+          renderTakes();
+        });
+        touch();
+        status(bad ? `⚠️ Projet chargé, mais ${bad} prise(s) illisible(s).` : '📂 Projet DAW chargé !');
       } catch { status('❌ Fichier projet invalide.'); }
+      finally { e.target.value = ''; } // allows opening the same file again
     };
 
+    function renumberTakes() {
+      vocalTakes.forEach((t) => { takeSeq = Math.max(takeSeq, (Number(/^Prise (\d+)/.exec(t.name)?.[1]) || 0) + 1); });
+    }
+
+    async function restoreSession() {
+      let restored = false;
+      try {
+        const raw = localStorage.getItem(SESSION_KEY);
+        if (raw) { applyProject(JSON.parse(raw)); restored = true; }
+      } catch {}
+      try {
+        const saved = await dbRun('takes', 'readonly', (s) => s.getAll());
+        const old = [];
+        for (const t of saved) old.push(await makeTake(t.blob, t));
+        vocalTakes = [...old, ...vocalTakes];
+        renumberTakes();
+        const live = micRec ? [] : await dbRun('live', 'readonly', (s) => s.getAll());
+        if (live.length) {
+          const tk = await makeTake(new Blob(live.map((l) => l.blob), { type: live[0].blob.type }), { name: `Prise ${takeSeq++} (récupérée)`, offset: live[live.length - 1].offset });
+          vocalTakes.push(tk);
+          if (await storeTake(tk)) clearLive();
+        }
+        if (vocalTakes.length) { restored = true; renderTakes(); }
+      } catch {}
+      if (restored) status('↺ Votre dernière session a été restaurée (rythme, réglages et prises).');
+    }
+
+    if (embedded) {
+      // These links lead to the website; inside the app they would replace the studio.
+      document.querySelectorAll('header a.btn').forEach((a) => a.remove());
+      document.querySelector('header .brand')?.removeAttribute('href');
+    }
+    applyInlineStyles(document);
     renderSeq();
+    restoreSession();
   })();
   </script>
 </body>

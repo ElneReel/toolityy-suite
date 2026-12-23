@@ -155,6 +155,12 @@ export interface SupportedExt {
   desc: string;
 }
 
+export interface VaultImportReport {
+  added: number;
+  already_there: number;
+  ignored: number;
+}
+
 export interface VaultEntry {
   id?: string;
   title: string;
@@ -243,6 +249,7 @@ export interface DiskSpaceReport {
   topSubfolders: { name: string; path: string; bytes: number; pct: number }[];
   byCategory: { category: string; bytes: number; pct: number; count: number }[];
   largestFiles: { name: string; path: string; ext: string; bytes: number }[];
+  unreadable?: number;
 }
 
 export interface QuickDropStatus {
@@ -278,6 +285,9 @@ export interface DupScanResult {
   reclaimableBytes: number;
   elapsedMs: number;
   groups: { hash: string; size: number; files: { path: string; name: string; size: number }[] }[];
+  truncated?: boolean;
+  skippedFolders?: number;
+  cloudOnlyFiles?: number;
 }
 
 export interface FolderFileEntry {
@@ -302,7 +312,7 @@ export interface TaskManagerSnapshot {
   uptimeSec: number;
   gpus: { name: string; usagePct?: number | null; vramUsedMb?: number | null; vramTotalMb?: number | null; tempC?: number | null }[];
   disks: { name: string; mount: string; totalBytes: number; availBytes: number; usedPct: number }[];
-  processes: { pid: number; name: string; cpu: number; memoryBytes: number; status: string }[];
+  processes: { pid: number; name: string; cpu: number; memoryBytes: number; status: string; critical?: boolean }[];
   processCount: number;
 }
 
@@ -442,13 +452,13 @@ export const rustApi = {
   openAppDataFolder: () => invoke<boolean>('sys_open_appdata'),
   showItemInFolder: (filePath: string) => invoke<boolean>('sys_show_in_folder', { filePath }),
   trashItem: (filePath: string) => invoke<boolean>('sys_trash_item', { filePath }),
-  trashItems: (filePaths: string[]) => invoke<number>('sys_trash_items', { filePaths }),
+  trashDuplicates: (groups: { keep: string; remove: string[] }[]) => invoke<{ trashed: string[]; errors: { path: string; error: string }[] }>('fs_trash_duplicates', { groups }),
   getSupportedExtensions: () => invoke<SupportedExt[]>('sys_supported_extensions'),
   registerDefaultApps: () => invoke<{ ok: boolean; registeredCount: number; exePath: string }>('sys_register_defaults'),
   openDefaultAppsSettings: () => invoke<boolean>('sys_open_defaults_settings'),
   getSystemMonitor: () => invoke<SystemMonitor>('sys_monitor'),
   getTaskManager: (includeGpu: boolean) => invoke<TaskManagerSnapshot>('sys_task_manager', { includeGpu }),
-  killProcess: (pid: number) => invoke<boolean>('sys_kill_process', { pid }),
+  killProcess: (pid: number, name: string) => invoke<boolean>('sys_kill_process', { pid, name }),
   listSiblingMedia: (filePath: string) => invoke<{ dir: string; files: FolderFileEntry[]; index: number; subtitles: FolderFileEntry[] }>('fs_list_sibling_media', { filePath }),
   readTextFile: (filePath: string) => invoke<string>('fs_read_text', { filePath }),
   searchSubtitles: (query: string, lang: string, videoPath?: string) => invoke<SubtitleSearchHit[]>('media_search_subtitles', { query, lang, videoPath: videoPath || null }),
@@ -460,6 +470,8 @@ export const rustApi = {
   mediaInstallFfmpeg: () => invoke<string>('media_install_ffmpeg'),
   mediaTranscodeCompatible: (filePath: string, forceFullVideo = false) => invoke<string>('media_transcode_compatible', { filePath, forceFullVideo }),
   copyText: (text: string) => invoke<boolean>('sys_copy_text', { text }),
+  /** Copies a password: kept out of the histories and erased after the returned number of seconds. */
+  copySecret: (text: string) => invoke<number>('sys_copy_secret', { text }),
   readClipboard: () => invoke<string>('sys_read_clipboard'),
   takeStartupFile: () => invoke<FileReadDto | null>('sys_take_startup_file'),
   openExternal: (url: string) => openUrl(url),
@@ -521,10 +533,29 @@ export const rustApi = {
   vaultList: () => invoke<VaultEntry[]>('vault_list'),
   vaultSave: (entry: VaultEntry) => invoke<VaultEntry[]>('vault_save', { entry }),
   vaultDelete: (id: string) => invoke<VaultEntry[]>('vault_delete', { id }),
+  vaultExport: (filePath: string, password: string) => invoke<number>('vault_export', { filePath, password }),
+  vaultImportBackup: (filePath: string, password: string) => invoke<VaultImportReport>('vault_import_backup', { filePath, password }),
+  vaultImportCsv: (filePath: string) => invoke<VaultImportReport>('vault_import_csv', { filePath }),
+  vaultLock: () => invoke<void>('vault_lock'),
   vaultAuthenticate: (reason: string) => invoke<boolean>('vault_authenticate', { reason }),
   vaultHasPin: () => invoke<boolean>('vault_has_pin'),
   vaultSetPin: (pin: string) => invoke<boolean>('vault_set_pin', { pin }),
   vaultVerifyPin: (pin: string) => invoke<boolean>('vault_verify_pin', { pin }),
+
+  // PC care: cleaner, file recovery, system image
+  careAnalyze: () => invoke<CareCategory[]>('care_analyze'),
+  careClean: (ids: string[]) => invoke<CareReport>('care_clean', { ids }),
+  careStartupList: () => invoke<StartupItem[]>('care_startup_list'),
+  careStartupSet: (source: string, name: string, enabled: boolean) => invoke<boolean>('care_startup_set', { source, name, enabled }),
+  carePrograms: () => invoke<InstalledProgram[]>('care_programs'),
+  careUninstall: (id: string) => invoke<boolean>('care_uninstall', { id }),
+  careRegistryIssues: () => invoke<RegistryIssue[]>('care_registry_issues'),
+  careRegistryFix: (issues: RegistryIssue[]) => invoke<[number, string]>('care_registry_fix', { issues }),
+  imagePreflight: () => invoke<ImagePreflight>('image_preflight'),
+  jobStart: (kind: JobKind, payload: unknown) => invoke<string>('job_start', { kind, payload }),
+  jobStatus: (id: string) => invoke<JobStatus>('job_status', { id }),
+  jobResult: <T>(id: string) => invoke<T>('job_result', { id }),
+  jobCancel: (id: string) => invoke<boolean>('job_cancel', { id }),
 
   // Native Rust Mail IMAP/SMTP
   mailProviders: () => invoke<Record<string, MailProvider>>('mail_providers'),
@@ -559,6 +590,9 @@ export const rustApi = {
   lanMediaStart: (folders: string[], port: number, name: string) => invoke<LanServerStatus>('lan_media_start', { folders, port, name }),
   lanMediaStop: () => invoke<LanServerStatus>('lan_media_stop'),
   analyzeDiskSpace: (folderPath: string) => invoke<DiskSpaceReport>('fs_analyze_space', { folderPath }),
+  spaceProgress: () => invoke<[number, number]>('fs_space_progress'),
+  spaceCancel: () => invoke<void>('fs_space_cancel'),
+  shredFolderSecure: (folderPath: string) => invoke<{ files: number; errors: { path: string; error: string }[] }>('fs_shred_folder', { folderPath }),
   shredFileSecure: (filePath: string) => invoke<boolean>('fs_shred_file', { filePath }),
   dropStatus: () => invoke<QuickDropStatus>('drop_status'),
   dropStart: (port = 8098) => invoke<QuickDropStatus>('drop_start', { port }),
@@ -570,6 +604,7 @@ export const rustApi = {
   updaterDownloadAndRun: (downloadUrl: string) => invoke<string>('updater_download_and_run', { downloadUrl }),
   videoExportStatus: () => invoke<VideoExportStatus>('video_export_status'),
   videoExportCancel: () => invoke<boolean>('video_export_cancel'),
+  videoDeleteTempBlobs: (paths: string[]) => invoke<void>('video_delete_temp_blobs', { paths }),
   videoSaveTempBlob: (bytes: number[], ext: string) => invoke<string>('video_save_temp_blob', { bytes, ext }),
   videoExportFfmpeg: (args: {
     inputPath: string; outputPath: string; format: string; width: number; height: number; fps: number; crf: number; durationSec: number; cleanupInput: boolean;
@@ -602,3 +637,16 @@ export const rustApi = {
   photoBatchConvert: (jobs: PhotoBatchJob[]) => invoke<PhotoBatchReport>('photo_batch_convert', { jobs }),
   photoOpenFolder: (dirPath: string) => invoke<boolean>('photo_open_folder', { dirPath })
 };
+
+export type JobKind = 'clean' | 'startup' | 'wipe' | 'scan' | 'recover' | 'image';
+export interface JobStatus { id: string; kind: string; state: 'running' | 'done' | 'error' | 'cancelled'; pct: number; message: string; updatedAt: number; }
+export interface CareCategory { id: string; group: string; label: string; hint: string; admin: boolean; selected: boolean; blockedBy: string | null; bytes: number; files: number; known: boolean; }
+export interface CareReport { bytes: number; files: number; skipped: number; notes: string[]; }
+export interface StartupItem { source: string; name: string; command: string; enabled: boolean; admin: boolean; }
+export interface InstalledProgram { id: string; name: string; version: string; publisher: string; size: number; installDate: string; }
+export interface RegistryIssue { kind: string; key: string; value: string; missing: string; }
+export interface FoundFile { kind: 'mft' | 'raw'; name: string; folder: string; size: number; pos: number; seq: number; condition: string; changed: number; }
+export interface ScanResult { volume: string; items: FoundFile[]; total: number; partialTable: boolean; }
+export interface RecoverResult { recovered: number; bytes: number; failed: { name: string; error: string }[]; dest: string; }
+export interface ImagePreflight { systemDrive: string; used: number; rootFolders: string[]; programFolders: string[]; drives: { letter: string; label: string; fs: string; free: number; usable: boolean }[]; }
+export interface ImageResult { folder: string; size: number; excluded: string[]; unsureExclusions: boolean; }

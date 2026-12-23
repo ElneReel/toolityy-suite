@@ -30,7 +30,7 @@
 
 ### Prerequisites
 
-- **Node.js** 20+ and **npm**
+- **Node.js** 22+ and **npm**
 - **Rust** stable toolchain (`cargo`, `rustc`)
 - Platform build deps for **Tauri v2** (WebView2 on Windows, Xcode Command Line Tools on macOS, WebKitGTK 4.1 on Linux)
 

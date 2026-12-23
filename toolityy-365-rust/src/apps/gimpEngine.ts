@@ -50,12 +50,92 @@ export function applyMaskClippedEdit(
       out[i + 2] = after[i + 2];
       out[i + 3] = after[i + 3];
     } else {
-      const inv = 1 - a;
-      out[i] = Math.round(before[i] * inv + after[i] * a);
-      out[i + 1] = Math.round(before[i + 1] * inv + after[i + 1] * a);
-      out[i + 2] = Math.round(before[i + 2] * inv + after[i + 2] * a);
-      out[i + 3] = Math.round(before[i + 3] * inv + after[i + 3] * a);
+      // Weight colours by alpha: a transparent pixel has no colour to contribute.
+      const wb = (1 - a) * before[i + 3];
+      const wa = a * after[i + 3];
+      const sum = wb + wa;
+      if (sum <= 0) continue;
+      out[i] = Math.round((before[i] * wb + after[i] * wa) / sum);
+      out[i + 1] = Math.round((before[i + 1] * wb + after[i + 1] * wa) / sum);
+      out[i + 2] = Math.round((before[i + 2] * wb + after[i + 2] * wa) / sum);
+      out[i + 3] = Math.round(sum);
     }
+  }
+  return out;
+}
+
+/**
+ * Convertit une sélection du repère d'un calque vers un autre repère : le pixel (x, y)
+ * du résultat vaut le pixel (x + dx, y + dy) de la source, 0 en dehors.
+ */
+export function shiftSelection(mask: SelectionMask, dx: number, dy: number, width: number, height: number): SelectionMask {
+  if (dx === 0 && dy === 0 && width === mask.width && height === mask.height) return mask;
+  const data = new Uint8Array(width * height);
+  const x0 = Math.max(0, -dx), x1 = Math.min(width, mask.width - dx);
+  if (x1 > x0) {
+    for (let y = Math.max(0, -dy); y < Math.min(height, mask.height - dy); y++) {
+      const row = (y + dy) * mask.width;
+      data.set(mask.data.subarray(row + x0 + dx, row + x1 + dx), y * width + x0);
+    }
+  }
+  return { width, height, data };
+}
+
+/** Plus petit rectangle contenant les pixels non transparents, ou null si tout est vide. */
+export function getAlphaBounds(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number
+): { x: number; y: number; w: number; h: number } | null {
+  let minX = width, minY = height, maxX = -1, maxY = -1;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (data[(y * width + x) * 4 + 3] === 0) continue;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+  }
+  return maxX < 0 ? null : { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 };
+}
+
+/** Remplissage par diffusion ; la couleur est composée au-dessus des pixels selon `opacity` (0..1). */
+export function applyFloodFill(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+  startX: number,
+  startY: number,
+  color: [number, number, number],
+  opacity: number,
+  tolerance: number
+): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(data);
+  const sx = Math.floor(startX), sy = Math.floor(startY);
+  if (sx < 0 || sy < 0 || sx >= width || sy >= height) return out;
+  const i0 = (sy * width + sx) * 4;
+  const visited = new Uint8Array(width * height);
+  const stack = [sy * width + sx];
+  while (stack.length) {
+    const p = stack.pop()!;
+    if (visited[p]) continue;
+    visited[p] = 1;
+    const i = p * 4;
+    let near = true;
+    for (let c = 0; c < 4; c++) if (Math.abs(data[i + c] - data[i0 + c]) > tolerance) near = false;
+    if (!near) continue;
+    const ab = (data[i + 3] / 255) * (1 - opacity);
+    const ao = opacity + ab;
+    if (ao > 0) {
+      for (let c = 0; c < 3; c++) out[i + c] = Math.round((color[c] * opacity + data[i + c] * ab) / ao);
+      out[i + 3] = Math.round(ao * 255);
+    }
+    const x = p % width, y = (p / width) | 0;
+    if (x > 0 && !visited[p - 1]) stack.push(p - 1);
+    if (x < width - 1 && !visited[p + 1]) stack.push(p + 1);
+    if (y > 0 && !visited[p - width]) stack.push(p - width);
+    if (y < height - 1 && !visited[p + width]) stack.push(p + width);
   }
   return out;
 }
@@ -512,7 +592,8 @@ export function applyGaussianBlur(
   mask?: SelectionMask | null
 ): Uint8ClampedArray {
   const r = Math.max(1, Math.min(25, Math.round(radius)));
-  const temp = new Uint8ClampedArray(data.length);
+  // Premultiplied by alpha (0..65025), so that transparent pixels do not bleed black into edges.
+  const temp = new Uint16Array(data.length);
   const out = new Uint8ClampedArray(data.length);
   const win = r * 2 + 1;
 
@@ -521,20 +602,22 @@ export function applyGaussianBlur(
     let sr = 0, sg = 0, sb = 0, sa = 0;
     for (let k = -r; k <= r; k++) {
       const si = (row + Math.max(0, Math.min(width - 1, k))) * 4;
-      sr += data[si]; sg += data[si + 1]; sb += data[si + 2]; sa += data[si + 3];
+      const a = data[si + 3];
+      sr += data[si] * a; sg += data[si + 1] * a; sb += data[si + 2] * a; sa += a * 255;
     }
     for (let x = 0; x < width; x++) {
       const di = (row + x) * 4;
-      temp[di] = (sr / win) | 0;
-      temp[di + 1] = (sg / win) | 0;
-      temp[di + 2] = (sb / win) | 0;
-      temp[di + 3] = (sa / win) | 0;
+      temp[di] = sr / win + 0.5;
+      temp[di + 1] = sg / win + 0.5;
+      temp[di + 2] = sb / win + 0.5;
+      temp[di + 3] = sa / win + 0.5;
       const addI = (row + Math.min(width - 1, x + r + 1)) * 4;
       const subI = (row + Math.max(0, x - r)) * 4;
-      sr += data[addI] - data[subI];
-      sg += data[addI + 1] - data[subI + 1];
-      sb += data[addI + 2] - data[subI + 2];
-      sa += data[addI + 3] - data[subI + 3];
+      const aa = data[addI + 3], as = data[subI + 3];
+      sr += data[addI] * aa - data[subI] * as;
+      sg += data[addI + 1] * aa - data[subI + 1] * as;
+      sb += data[addI + 2] * aa - data[subI + 2] * as;
+      sa += (aa - as) * 255;
     }
   }
 
@@ -546,10 +629,12 @@ export function applyGaussianBlur(
     }
     for (let y = 0; y < height; y++) {
       const di = (y * width + x) * 4;
-      out[di] = (sr / win) | 0;
-      out[di + 1] = (sg / win) | 0;
-      out[di + 2] = (sb / win) | 0;
-      out[di + 3] = (sa / win) | 0;
+      if (sa > 0) {
+        out[di] = Math.round((sr / sa) * 255);
+        out[di + 1] = Math.round((sg / sa) * 255);
+        out[di + 2] = Math.round((sb / sa) * 255);
+        out[di + 3] = Math.round(sa / win / 255);
+      }
       const addI = (Math.min(height - 1, y + r + 1) * width + x) * 4;
       const subI = (Math.max(0, y - r) * width + x) * 4;
       sr += temp[addI] - temp[subI];
@@ -637,10 +722,12 @@ export function applyPixelate(
       for (let y = by; y < maxY; y++) {
         for (let x = bx; x < maxX; x++) {
           const i = (y * width + x) * 4;
-          sr += data[i]; sg += data[i + 1]; sb += data[i + 2]; cnt++;
+          const a = data[i + 3];
+          sr += data[i] * a; sg += data[i + 1] * a; sb += data[i + 2] * a; cnt += a;
         }
       }
-      const ar = (sr / cnt) | 0, ag = (sg / cnt) | 0, ab = (sb / cnt) | 0;
+      if (cnt === 0) continue;
+      const ar = Math.round(sr / cnt), ag = Math.round(sg / cnt), ab = Math.round(sb / cnt);
       for (let y = by; y < maxY; y++) {
         for (let x = bx; x < maxX; x++) {
           const i = (y * width + x) * 4;
@@ -746,7 +833,12 @@ export function applyHslByHueRange(
   for (let i = 0; i < out.length; i += 4) {
     if (out[i + 3] === 0) continue;
     const [h, s, l] = rgbToHsl(out[i], out[i + 1], out[i + 2]);
-    const w = hueRangeWeight(h, targetRange);
+    let w = hueRangeWeight(h, targetRange);
+    // Greys report hue 0: without this they would be edited along with the reds.
+    if (targetRange !== 'all') {
+      const chroma = Math.max(out[i], out[i + 1], out[i + 2]) - Math.min(out[i], out[i + 1], out[i + 2]);
+      w *= Math.min(1, chroma / 20);
+    }
     if (w <= 0) continue;
     const nh = h + hueShiftDeg * w;
     const ns = Math.max(0, Math.min(1, s * (1 + (satDeltaPct / 100) * w)));
@@ -767,9 +859,10 @@ export function applyTemperatureAndClarity(
   temp: number,
   vibrance: number,
   clarity: number,
-  mask?: SelectionMask | null
+  mask?: SelectionMask | null,
+  clarityRadius = 3
 ): Uint8ClampedArray {
-  const blurred = clarity !== 0 ? applyGaussianBlur(data, width, height, 3, null) : data;
+  const blurred = clarity !== 0 ? applyGaussianBlur(data, width, height, clarityRadius, null) : data;
   const out = new Uint8ClampedArray(data);
   const clarFactor = clarity / 100;
   const vibFactor = vibrance / 100;
@@ -841,9 +934,10 @@ export function applySpotHealAt(
       const sy = Math.max(0, Math.min(height - 1, Math.round(cy + (dy >= 0 ? ringIn : -ringIn))));
       const si = (sy * width + sx) * 4;
       const di = (py * width + px) * 4;
-      const tr = ar * 0.55 + data[si] * 0.45;
-      const tg = ag * 0.55 + data[si + 1] * 0.45;
-      const tb = ab * 0.55 + data[si + 2] * 0.45;
+      const near = data[si + 3] > 0 ? 0.45 : 0;
+      const tr = ar * (1 - near) + data[si] * near;
+      const tg = ag * (1 - near) + data[si + 1] * near;
+      const tb = ab * (1 - near) + data[si + 2] * near;
       out[di] = clamp255(Math.round(data[di] * (1 - w) + tr * w));
       out[di + 1] = clamp255(Math.round(data[di + 1] * (1 - w) + tg * w));
       out[di + 2] = clamp255(Math.round(data[di + 2] * (1 - w) + tb * w));
@@ -876,12 +970,14 @@ export function applyMotionBlur(
         const sx = Math.max(0, Math.min(width - 1, Math.round(x + ux * k)));
         const sy = Math.max(0, Math.min(height - 1, Math.round(y + uy * k)));
         const si = (sy * width + sx) * 4;
-        sr += data[si]; sg += data[si + 1]; sb += data[si + 2]; cnt++;
+        const a = data[si + 3];
+        sr += data[si] * a; sg += data[si + 1] * a; sb += data[si + 2] * a; cnt += a;
       }
+      if (cnt === 0) continue;
       const di = (y * width + x) * 4;
-      out[di] = (sr / cnt) | 0;
-      out[di + 1] = (sg / cnt) | 0;
-      out[di + 2] = (sb / cnt) | 0;
+      out[di] = Math.round(sr / cnt);
+      out[di + 1] = Math.round(sg / cnt);
+      out[di + 2] = Math.round(sb / cnt);
     }
   }
   return applyMaskClippedEdit(data, out, mask);
@@ -979,10 +1075,12 @@ export function applyRadialBlur(
         const sx = Math.max(0, Math.min(width - 1, Math.round(cx + (x - cx) * (1 - k * 0.14) - dx * k)));
         const sy = Math.max(0, Math.min(height - 1, Math.round(cy + (y - cy) * (1 - k * 0.14) - dy * k)));
         const si = (sy * width + sx) * 4;
-        sr += data[si]; sg += data[si + 1]; sb += data[si + 2]; cnt++;
+        const a = data[si + 3];
+        sr += data[si] * a; sg += data[si + 1] * a; sb += data[si + 2] * a; cnt += a;
       }
+      if (cnt === 0) continue;
       const di = (y * width + x) * 4;
-      out[di] = (sr / cnt) | 0; out[di + 1] = (sg / cnt) | 0; out[di + 2] = (sb / cnt) | 0;
+      out[di] = Math.round(sr / cnt); out[di + 1] = Math.round(sg / cnt); out[di + 2] = Math.round(sb / cnt);
     }
   }
   return applyMaskClippedEdit(data, out, mask);
@@ -1010,6 +1108,7 @@ export function applyOilPaint(
         for (let kx = -r; kx <= r; kx++) {
           const px = Math.max(0, Math.min(width - 1, x + kx));
           const i = (py * width + px) * 4;
+          if (data[i + 3] === 0) continue;
           const lum = ((data[i] + data[i + 1] + data[i + 2]) / 3 / 255) * (levels - 1);
           const bin = Math.max(0, Math.min(levels - 1, lum | 0));
           count[bin]++; sumR[bin] += data[i]; sumG[bin] += data[i + 1]; sumB[bin] += data[i + 2];
@@ -1019,6 +1118,7 @@ export function applyOilPaint(
       for (let b = 0; b < levels; b++) {
         if (count[b] > bestC) { bestC = count[b]; best = b; }
       }
+      if (bestC <= 0) continue;
       const di = (y * width + x) * 4;
       out[di] = (sumR[best] / bestC) | 0;
       out[di + 1] = (sumG[best] / bestC) | 0;
@@ -1175,11 +1275,14 @@ export function applyAutoBackgroundRemove(
 ): Uint8ClampedArray {
   const out = new Uint8ClampedArray(data);
   const seeds = [0, width - 1, (height - 1) * width, height * width - 1];
-  let br = 0, bg = 0, bb = 0;
+  let br = 0, bg = 0, bb = 0, corners = 0;
   for (const s of seeds) {
-    const i = s * 4; br += data[i]; bg += data[i + 1]; bb += data[i + 2];
+    const i = s * 4;
+    if (data[i + 3] === 0) continue; // already cut out: no colour to learn from
+    br += data[i]; bg += data[i + 1]; bb += data[i + 2]; corners++;
   }
-  br /= 4; bg /= 4; bb /= 4;
+  if (!corners) return out;
+  br /= corners; bg /= corners; bb /= corners;
   const maxDist = tolerance * 3.1;
   const visited = new Uint8Array(width * height);
   const stack: number[] = [];
@@ -1191,7 +1294,7 @@ export function applyAutoBackgroundRemove(
     if (visited[p]) continue;
     visited[p] = 1;
     const i = p * 4;
-    const dist = Math.abs(out[i] - br) + Math.abs(out[i + 1] - bg) + Math.abs(out[i + 2] - bb);
+    const dist = out[i + 3] === 0 ? 0 : Math.abs(out[i] - br) + Math.abs(out[i + 1] - bg) + Math.abs(out[i + 2] - bb);
     if (dist <= maxDist) {
       out[i + 3] = 0;
       const x = p % width, y = (p / width) | 0;

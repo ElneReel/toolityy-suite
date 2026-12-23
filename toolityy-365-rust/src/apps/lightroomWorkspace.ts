@@ -9,6 +9,8 @@ import {
 import { computeHistogram } from './gimpEngine';
 import {
   applyPresetToRecipe,
+  base64ToBytes,
+  bytesToBase64,
   CatalogFilterOptions,
   COLOR_LABELS,
   ColorLabel,
@@ -20,27 +22,40 @@ import {
   DevelopPreset,
   DevelopRecipe,
   DevelopSyncMask,
+  encodeUncompressedImage,
+  extractJpegExif,
+  extractRawPreview,
   filterAndSortCatalog,
   FlagStatus,
   formatBatchOutputName,
   hasDevelopEdits,
+  insertJpegExif,
   LIGHTROOM_PRESETS,
   normalizeRecipe,
   PhotoCatalogRecord,
   PhotoCatalogState,
   PhotoCollection,
   renderDevelopedCanvas,
+  reserveFreeName,
   syncRecipeWithMask,
 } from './lightroomEngine';
 
 const CATALOG_STORE_KEY = 'photo_lightroom_catalog_v1';
+const RAW_EXTS = ['cr2', 'cr3', 'nef', 'arw', 'dng', 'raf', 'orf', 'rw2', 'pef', 'srw'];
+/** Formats the web view cannot decode: the Rust engine converts them first. */
+const RUST_ONLY_EXTS = ['tif', 'tiff', 'tga'];
+const MAX_DIR_ITEMS = 1500;
+
+/** Sample or imported photo that has no file on disk. */
+const isVirtualPath = (p: string) => p.startsWith('demo://') || p.startsWith('mem://');
 
 export type LightroomTabMode = 'library' | 'develop' | 'batch';
 export type LibrarySubView = 'grid' | 'loupe' | 'compare';
 
 export interface LightroomWorkspaceCallbacks {
   showToast: (m: string) => void;
-  downloadBlob: (b: Blob, n: string) => Promise<void>;
+  /** false: cancelled or failed, and already reported to the user. */
+  downloadBlob: (b: Blob, n: string) => Promise<boolean | void>;
   onSendToStudio: (canvas: HTMLCanvasElement, name: string, path: string | null) => void;
   onSendToViewer: (path: string, name: string, base64DataUri?: string) => void;
   onTitleChange: (title: string) => void;
@@ -52,6 +67,8 @@ export interface LightroomWorkspaceController {
   handleKeydown(e: KeyboardEvent): boolean;
   getFocusedRecipe(): DevelopRecipe | null;
   getFocusedItem(): PhotoCatalogRecord | null;
+  /** Full resolution pixels of a file the web view cannot decode itself (TIFF, TGA, RAW). */
+  decodeFile(path: string, name: string): Promise<HTMLCanvasElement>;
 }
 
 function esc(s: unknown): string {
@@ -195,7 +212,11 @@ export function mountLightroomWorkspace(
   // Browser virtual files + decoded caches
   const thumbCache = new Map<string, string>();
   const previewSourceCache = new Map<string, HTMLCanvasElement>();
+  const sourceLoads = new Map<string, Promise<HTMLCanvasElement>>();
   let thumbQueueActive = false;
+  let thumbWanted: string[] = [];
+  const thumbFailed = new Set<string>();
+  let rawNoticeShown = false;
 
   // Selection & Focus state
   let selectedPaths = new Set<string>();
@@ -229,6 +250,7 @@ export function mountLightroomWorkspace(
   let batchCancelRequested = false;
   let batchSourceMode: 'selection' | 'picks' | 'filtered' = 'selection';
   let batchOutDir = '';
+  let batchOutDirChosen = false;
   let batchFormat = 'webp';
   let batchQuality = 90;
   let batchResizeMode: 'orig' | 'maxEdge' | 'scale' | 'exact' = 'orig';
@@ -244,12 +266,93 @@ export function mountLightroomWorkspace(
   let batchWatermarkPos: 'br' | 'bl' | 'center' = 'br';
   let batchLastSummary = '';
 
+  // Until the saved catalogue has been read, writing would replace it with an empty one.
+  let catalogReady = false;
+  let saveErrorShown = false;
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
-  function scheduleCatalogSave() {
+  function saveCatalogNow() {
     if (saveTimer) clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => {
-      rustApi.storeSet(CATALOG_STORE_KEY, catalog).catch(() => {});
-    }, 600);
+    saveTimer = null;
+    // Photos dropped in from memory cannot be found again after a restart.
+    const records = Object.fromEntries(Object.entries(catalog.records).filter(([p]) => !p.startsWith('mem://')));
+    rustApi.storeSet(CATALOG_STORE_KEY, { ...catalog, records }).catch((e) => {
+      if (!isTauriRuntime() || saveErrorShown) return;
+      saveErrorShown = true;
+      showToast('Le catalogue photo n’a pas pu être enregistré : ' + (e?.message || e));
+    });
+  }
+  function scheduleCatalogSave() {
+    if (!catalogReady) return;
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(saveCatalogNow, 600);
+  }
+  window.addEventListener('beforeunload', () => { if (saveTimer) saveCatalogNow(); });
+
+  // Undo / redo of the develop settings (one entry = one user action, on one or many photos)
+  type RecipeChange = { path: string; recipe: DevelopRecipe }[];
+  let recipeUndo: RecipeChange[] = [];
+  let recipeRedo: RecipeChange[] = [];
+  let sliderGesture = false;
+
+  const captureRecipes = (paths: string[]): RecipeChange =>
+    paths.filter((p) => catalog.records[p]).map((p) => ({ path: p, recipe: { ...catalog.records[p].recipe } }));
+
+  function rememberRecipes(paths: string[]) {
+    const change = captureRecipes(paths);
+    if (!change.length) return;
+    recipeUndo.push(change);
+    if (recipeUndo.length > 100) recipeUndo.shift();
+    recipeRedo = [];
+    updateRecipeHistoryUi();
+  }
+
+  /** Records the state once per slider drag, not once per pixel moved. */
+  function rememberSliderGesture(path: string) {
+    if (sliderGesture) return;
+    sliderGesture = true;
+    rememberRecipes([path]);
+  }
+
+  function updateRecipeHistoryUi() {
+    $<HTMLButtonElement>('#lrDevUndoBtn').disabled = !recipeUndo.length;
+    $<HTMLButtonElement>('#lrDevRedoBtn').disabled = !recipeRedo.length;
+  }
+
+  function stepRecipeHistory(from: RecipeChange[], to: RecipeChange[]) {
+    const change = from.pop();
+    if (!change) return;
+    sliderGesture = false;
+    to.push(captureRecipes(change.map((c) => c.path)));
+    change.forEach((c) => {
+      const rec = catalog.records[c.path];
+      if (!rec) return;
+      rec.recipe = { ...c.recipe };
+      rec.updatedAt = new Date().toISOString();
+    });
+    scheduleCatalogSave();
+    updateRecipeHistoryUi();
+    renderCatalogTree();
+    if (activeTab === 'develop') {
+      renderPresetDropdowns();
+      renderDevelopSliders();
+      renderDevelopPreview();
+      renderDevelopFilmstrip();
+    } else if (activeTab === 'batch') {
+      renderBatchWorkspace();
+    } else {
+      renderLibraryGrid();
+    }
+  }
+
+  const presetNameOf = (id: string | null | undefined) =>
+    [...LIGHTROOM_PRESETS, ...catalog.presets].find((p) => p.id === id)?.name;
+
+  /** Photos a bulk action applies to: the visible part of the selection, or the active photo. */
+  function getTargetPaths(): string[] {
+    const sel = getActivePoolRecords().map((x) => x.path).filter((p) => selectedPaths.has(p));
+    if (sel.length) return sel;
+    const focus = getFocusedItem();
+    return focus ? [focus.path] : [];
   }
 
   host.innerHTML = `
@@ -419,6 +522,9 @@ export function mountLightroomWorkspace(
               <button class="t-btn t-btn-sm" id="lrDevPrevBtn">‹ Préc.</button>
               <button class="t-btn t-btn-sm" id="lrDevNextBtn">Suiv. ›</button>
               <span class="lr-vsep"></span>
+              <button class="t-btn t-btn-sm" id="lrDevUndoBtn" title="Annuler la retouche (Ctrl+Z)" disabled>↶</button>
+              <button class="t-btn t-btn-sm" id="lrDevRedoBtn" title="Rétablir (Ctrl+Y)" disabled>↷</button>
+              <span class="lr-vsep"></span>
               <button class="t-btn t-btn-sm" id="lrDevAutoToneBtn">Ton Auto</button>
               <button class="t-btn t-btn-sm" id="lrDevSplitBtn" title="Vue Avant / Après (\)">${ICONS.split} Avant / Après</button>
               <button class="t-btn t-btn-sm" id="lrDevHoldOrigBtn" title="Maintenir pour voir l’original">Original</button>
@@ -488,7 +594,7 @@ export function mountLightroomWorkspace(
                   <option value="bmp">BMP (.bmp) — Bitmap brut</option>
                   <option value="ico">ICO (.ico) — Icône Windows (≤256px)</option>
                   <option value="tga">TGA (.tga) — Graphisme / Textures</option>
-                  <option value="pdf">PDF (.pdf) — Planche contact / Album</option>
+                  <option value="pdf">PDF (.pdf) — Album, une photo par page</option>
                 </select>
               </div>
 
@@ -526,7 +632,7 @@ export function mountLightroomWorkspace(
               </div>
 
               <div class="lr-form-group" id="lrBatchExactWrap" style="display:none">
-                <label class="lr-lbl">Largeur × Hauteur (px)</label>
+                <label class="lr-lbl">Largeur × Hauteur (px) — étire l’image si les proportions diffèrent</label>
                 <div style="display:flex;gap:6px">
                   <input type="number" class="t-input" id="lrBatchExactW" value="1920" min="16" max="8000" />
                   <input type="number" class="t-input" id="lrBatchExactH" value="1080" min="16" max="8000" />
@@ -562,7 +668,7 @@ export function mountLightroomWorkspace(
 
             <div class="lr-batch-checks">
               <label><input type="checkbox" id="lrBatchApplyDevChk" checked /> Appliquer les retouches du catalogue</label>
-              <label><input type="checkbox" id="lrBatchStripExifChk" checked /> Supprimer métadonnées EXIF / GPS privées</label>
+              <label><input type="checkbox" id="lrBatchStripExifChk" checked /> Supprimer métadonnées EXIF / GPS privées (décoché : conservées de JPEG vers JPEG uniquement)</label>
               <label><input type="checkbox" id="lrBatchOverwriteChk" /> Écraser si le fichier existe déjà</label>
             </div>
 
@@ -617,7 +723,16 @@ export function mountLightroomWorkspace(
 
   function ensureRecord(entry: PhotoFileEntry): PhotoCatalogRecord {
     const existing = catalog.records[entry.path];
+    // The file header gives the sensor size: swap it when EXIF says the photo is turned a quarter.
+    if (entry.exif.orientation >= 5) {
+      entry = { ...entry, width: entry.height, height: entry.width };
+    }
     if (existing) {
+      if (entry.modifiedTs && (existing.modifiedTs !== entry.modifiedTs || existing.size !== entry.size) && !isVirtualPath(entry.path)) {
+        previewSourceCache.delete(entry.path);
+        thumbCache.delete(entry.path);
+        thumbFailed.delete(entry.path);
+      }
       existing.name = entry.name;
       existing.ext = entry.ext;
       existing.size = entry.size;
@@ -718,6 +833,7 @@ export function mountLightroomWorkspace(
         const p = allPresets.find((x) => x.id === b.dataset.presetId);
         const item = getFocusedItem();
         if (!p || !item) return;
+        rememberRecipes([item.path]);
         item.recipe = applyPresetToRecipe(p, item.recipe);
         item.updatedAt = new Date().toISOString();
         scheduleCatalogSave();
@@ -858,9 +974,12 @@ export function mountLightroomWorkspace(
     });
 
     treeEl.querySelectorAll<HTMLButtonElement>('[data-del-album]').forEach((b) => {
-      b.addEventListener('click', (e) => {
+      b.addEventListener('click', async (e) => {
         e.stopPropagation();
         const id = b.dataset.delAlbum || '';
+        const album = catalog.collections.find((c) => c.id === id);
+        // In the desktop app this dialog is asynchronous.
+        if (!album || !(await confirm(`Supprimer l’album « ${album.name} » ? Les photos ne sont pas effacées.`))) return;
         catalog.collections = catalog.collections.filter((c) => c.id !== id);
         Object.values(catalog.records).forEach((r) => {
           r.collections = r.collections.filter((cid) => cid !== id);
@@ -874,23 +993,60 @@ export function mountLightroomWorkspace(
     });
   }
 
+  /** WebP, GIF or AVIF files arrive whole as "thumbnails": keep a small copy instead. */
+  async function shrinkThumb(url: string): Promise<string> {
+    if (url.length < 150_000) return url;
+    try {
+      return makeThumb(await decodeImage(url));
+    } catch {
+      return url;
+    }
+  }
+
+  function makeThumb(source: HTMLCanvasElement): string {
+    return renderDevelopedCanvas(source, defaultRecipe(), { maxEdge: 300 }).toDataURL('image/webp', 0.82);
+  }
+
+  /** Puts freshly loaded thumbnails in place of the grid and filmstrip placeholders. */
+  function showThumbs(paths: string[]) {
+    const wanted = new Set(paths);
+    host.querySelectorAll<HTMLElement>('[data-thumb-path]').forEach((el) => {
+      const p = el.dataset.thumbPath || '';
+      const url = wanted.has(p) ? thumbCache.get(p) : '';
+      if (!url) return;
+      if (el instanceof HTMLImageElement) {
+        el.src = url;
+        return;
+      }
+      const img = document.createElement('img');
+      img.alt = '';
+      img.dataset.thumbPath = p;
+      img.src = url;
+      el.replaceWith(img);
+    });
+  }
+
   async function ensureThumbnailsForPaths(paths: string[]) {
-    if (thumbQueueActive) return;
-    const missing = paths.filter((p) => !thumbCache.has(p) && !p.startsWith('demo://') && !p.startsWith('mem://'));
-    if (!missing.length || !isTauriRuntime()) return;
+    // Always aim at the latest view: the user may change folder while the previous one loads.
+    thumbWanted = paths;
+    if (thumbQueueActive || !isTauriRuntime()) return;
     thumbQueueActive = true;
     try {
-      for (let i = 0; i < missing.length; i += 24) {
-        const chunk = missing.slice(i, i + 24);
-        const map = await rustApi.photoGetThumbnails(chunk, 300);
-        for (const [k, v] of Object.entries(map)) {
-          thumbCache.set(k, v);
-          const imgEl = host.querySelector<HTMLImageElement>(`img[data-thumb-path="${CSS.escape(k)}"]`);
-          if (imgEl && imgEl.src !== v) imgEl.src = v;
+      for (;;) {
+        const chunk = thumbWanted.filter((p) => !thumbCache.has(p) && !thumbFailed.has(p) && !isVirtualPath(p)).slice(0, 24);
+        if (!chunk.length) break;
+        let map: Record<string, string> = {};
+        try {
+          map = await rustApi.photoGetThumbnails(chunk, 300);
+        } catch {
+          /* the whole chunk is marked as failed below */
         }
+        for (const p of chunk) {
+          if (map[p]) thumbCache.set(p, await shrinkThumb(map[p]));
+          else thumbFailed.add(p);
+        }
+        showThumbs(chunk);
       }
-    } catch {
-      /* ignore missing thumb errors */
     } finally {
       thumbQueueActive = false;
     }
@@ -910,7 +1066,7 @@ export function mountLightroomWorkspace(
     const totalMb = items.reduce((s, x) => s + (x.size || 0), 0);
     $('#lrLibraryStatus').textContent = loadingDir
       ? 'Analyse du dossier en cours…'
-      : `${items.length} photo(s) affichée(s) · ${fmtBytes(totalMb)}${currentListing?.rawCount ? ` · ${currentListing.rawCount} fichier(s) RAW détecté(s)` : ''}`;
+      : `${items.length} photo(s) affichée(s) · ${fmtBytes(totalMb)}${currentListing?.rawCount ? ` · ${currentListing.rawCount} fichier(s) RAW détecté(s)` : ''}${currentListing?.truncated && catalogScope === 'folder' ? ` · liste limitée aux ${MAX_DIR_ITEMS} premiers fichiers` : ''}`;
 
     if (subView === 'loupe') {
       renderLibraryLoupe(items);
@@ -1051,20 +1207,81 @@ export function mountLightroomWorkspace(
     updateBatchCounts();
   }
 
-  async function loadFullSourceCanvas(item: PhotoCatalogRecord): Promise<HTMLCanvasElement> {
-    const cached = previewSourceCache.get(item.path);
-    if (cached) return cached;
+  async function decodeImage(url: string, label = ''): Promise<HTMLCanvasElement> {
+    const img = new Image();
+    await new Promise<void>((res, rej) => {
+      img.onload = () => res();
+      img.onerror = () => rej(new Error(`Format non décodable dans la visionneuse (${label})`));
+      img.src = url;
+    });
+    const c = document.createElement('canvas');
+    c.width = img.naturalWidth;
+    c.height = img.naturalHeight;
+    c.getContext('2d')!.drawImage(img, 0, 0);
+    return c;
+  }
 
+  // One conversion at a time: they all go through the same temporary file.
+  let rustDecodeChain: Promise<unknown> = Promise.resolve();
+  function decodeWithRust(path: string): Promise<HTMLCanvasElement> {
+    const run = async () => {
+      const { appDataDir } = await rustApi.getSystemInfo();
+      for (const format of ['png', 'jpg']) {
+        const destPath = joinPath(joinPath(appDataDir, 'photo-thumbs'), `apercu_studio.${format}`);
+        const report = await rustApi.photoBatchConvert([{ srcPath: path, destPath, format, quality: 98, overwrite: true }]);
+        const res = report.results[0];
+        if (!res?.ok) throw new Error(res?.error || 'Conversion impossible');
+        const dto = await rustApi.readFileDirect(destPath);
+        // Files over 80 MB come back empty: try again with a lighter format.
+        if (dto.base64) return decodeImage(`data:image/${format === 'jpg' ? 'jpeg' : 'png'};base64,${dto.base64}`, format);
+      }
+      throw new Error('Image trop volumineuse pour être ouverte');
+    };
+    const result = rustDecodeChain.then(run);
+    rustDecodeChain = result.catch(() => {});
+    return result;
+  }
+
+  function loadFullSourceCanvas(item: PhotoCatalogRecord): Promise<HTMLCanvasElement> {
+    const cached = previewSourceCache.get(item.path);
+    if (cached) return Promise.resolve(cached);
+    // The inspector and the preview ask for the same photo together: decode it once.
+    const pending = sourceLoads.get(item.path);
+    if (pending) return pending;
+    const load = readSourceCanvas(item).finally(() => sourceLoads.delete(item.path));
+    sourceLoads.set(item.path, load);
+    return load;
+  }
+
+  async function readSourceCanvas(item: PhotoCatalogRecord): Promise<HTMLCanvasElement> {
+    const ext = item.ext.toLowerCase();
     let dataUrl = '';
-    if (item.path.startsWith('demo://') || item.path.startsWith('mem://')) {
+    let c: HTMLCanvasElement | null = null;
+    if (isVirtualPath(item.path)) {
       dataUrl = thumbCache.get(item.path) || '';
     } else if (isTauriRuntime()) {
-      const dto = await rustApi.readFileDirect(item.path);
-      const ext = item.ext.toLowerCase();
-      if (ext === 'tiff' || ext === 'tif' || ext === 'tga') {
-        const thumbs = await rustApi.photoGetThumbnails([item.path], 1600);
-        dataUrl = thumbs[item.path] || `data:image/tiff;base64,${dto.base64}`;
+      if (ext === 'toolityy-img') throw new Error('Projet à calques : ouvrez-le avec « Calques Pro ».');
+      if (RUST_ONLY_EXTS.includes(ext)) {
+        c = await decodeWithRust(item.path);
       } else {
+        const dto = await rustApi.readFileDirect(item.path);
+        if (!dto.base64) throw new Error('Fichier trop volumineux (plus de 80 Mo) ou vide.');
+        if (RAW_EXTS.includes(ext)) {
+          const preview = extractRawPreview(base64ToBytes(dto.base64));
+          if (!preview) throw new Error('Aucun aperçu exploitable dans ce fichier RAW.');
+          const url = URL.createObjectURL(new Blob([preview as BlobPart], { type: 'image/jpeg' }));
+          try {
+            c = await decodeImage(url, ext);
+          } finally {
+            URL.revokeObjectURL(url);
+          }
+          thumbCache.set(item.path, makeThumb(c));
+          showThumbs([item.path]);
+          if (!rawNoticeShown) {
+            rawNoticeShown = true;
+            showToast(`Fichier RAW : la retouche porte sur l’aperçu JPEG intégré (${c.width} × ${c.height}).`);
+          }
+        } else {
         const mime =
           ext === 'png'
             ? 'image/png'
@@ -1080,21 +1297,18 @@ export function mountLightroomWorkspace(
                       ? 'image/avif'
                       : 'image/jpeg';
         dataUrl = `data:${mime};base64,${dto.base64}`;
+        }
       }
     }
 
-    if (!dataUrl) throw new Error('Source image introuvable');
-    const img = new Image();
-    await new Promise<void>((res, rej) => {
-      img.onload = () => res();
-      img.onerror = () => rej(new Error(`Format non décodable dans la visionneuse (${item.ext})`));
-      img.src = dataUrl;
-    });
-
-    const c = document.createElement('canvas');
-    c.width = img.naturalWidth;
-    c.height = img.naturalHeight;
-    c.getContext('2d')!.drawImage(img, 0, 0);
+    if (!c) {
+      if (!dataUrl) throw new Error('Source image introuvable');
+      c = await decodeImage(dataUrl, item.ext);
+    }
+    if (!item.width || !item.height) {
+      item.width = c.width;
+      item.height = c.height;
+    }
     previewSourceCache.set(item.path, c);
     // Bound the cache by total pixels, not just by count: 16 full-res
     // canvases from a 50 MP camera would otherwise exceed several GB of RAM.
@@ -1118,17 +1332,17 @@ export function mountLightroomWorkspace(
       return;
     }
     loupe.innerHTML = `<div class="lr-loupe-card"><canvas id="lrLoupeCanvas"></canvas><div class="lr-loupe-caption">${esc(focus.name)} · ${focus.width}×${focus.height}</div></div>`;
+    const lc = loupe.querySelector<HTMLCanvasElement>('#lrLoupeCanvas')!;
     try {
       const src = await loadFullSourceCanvas(focus);
+      if (!lc.isConnected) return;
       const rendered = renderDevelopedCanvas(src, focus.recipe, { maxEdge: 1600 });
-      const lc = loupe.querySelector<HTMLCanvasElement>('#lrLoupeCanvas');
-      if (lc) {
-        lc.width = rendered.width;
-        lc.height = rendered.height;
-        lc.getContext('2d')!.drawImage(rendered, 0, 0);
-      }
-    } catch {
-      /* fallback thumbnail */
+      lc.width = rendered.width;
+      lc.height = rendered.height;
+      lc.getContext('2d')!.drawImage(rendered, 0, 0);
+    } catch (e: any) {
+      const cap = lc.parentElement?.querySelector('.lr-loupe-caption');
+      if (cap) cap.textContent = `${focus.name} — ${e?.message || 'Aperçu indisponible'}`;
     }
   }
 
@@ -1160,8 +1374,9 @@ export function mountLightroomWorkspace(
           c.height = out.height;
           c.getContext('2d')!.drawImage(out, 0, 0);
         }
-      } catch {
-        /* ignore */
+      } catch (e: any) {
+        const head = box.querySelector('.lr-cmp-head span');
+        if (head) head.textContent = `${item.name} — ${e?.message || 'Aperçu indisponible'}`;
       }
     };
 
@@ -1216,7 +1431,9 @@ export function mountLightroomWorkspace(
     drawCh(hist.luma, 'rgba(245,242,237,0.45)');
   }
 
+  let inspectorSeq = 0;
   async function renderInspector() {
+    const seq = ++inspectorSeq;
     const focus = getFocusedItem();
     const metaEl = $('#lrMetaDetails');
     const tagBox = $('#lrQuickTagBox');
@@ -1261,7 +1478,7 @@ export function mountLightroomWorkspace(
 
     tagBox.querySelectorAll<HTMLButtonElement>('[data-set-color]').forEach((b) => {
       b.addEventListener('click', () => {
-        const targets = selectedPaths.size > 0 && selectedPaths.has(focus.path) ? Array.from(selectedPaths) : [focus.path];
+        const targets = selectedPaths.has(focus.path) ? getTargetPaths() : [focus.path];
         const col = (b.dataset.setColor || 'none') as ColorLabel;
         targets.forEach((p) => {
           if (catalog.records[p]) {
@@ -1285,7 +1502,7 @@ export function mountLightroomWorkspace(
     const addTagAction = () => {
       const val = $<HTMLInputElement>('#lrAddTagInp')?.value.trim();
       if (!val) return;
-      const targets = selectedPaths.size > 0 && selectedPaths.has(focus.path) ? Array.from(selectedPaths) : [focus.path];
+      const targets = selectedPaths.has(focus.path) ? getTargetPaths() : [focus.path];
       targets.forEach((p) => {
         const rec = catalog.records[p];
         if (rec && !rec.tags.includes(val)) rec.tags.push(val);
@@ -1317,7 +1534,9 @@ export function mountLightroomWorkspace(
 
     const bindQ = (id: string, key: 'exposure' | 'contrast' | 'temp' | 'vibrance') => {
       const inp = quickDevEl.querySelector<HTMLInputElement>(id);
+      inp?.addEventListener('change', () => { sliderGesture = false; });
       inp?.addEventListener('input', () => {
+        rememberSliderGesture(focus.path);
         focus.recipe[key] = Number(inp.value);
         focus.updatedAt = new Date().toISOString();
         scheduleCatalogSave();
@@ -1333,6 +1552,7 @@ export function mountLightroomWorkspace(
 
     try {
       const src = await loadFullSourceCanvas(focus);
+      if (seq !== inspectorSeq) return;
       drawHistogram(host.querySelector<HTMLCanvasElement>('#lrLibHistCanvas'), renderDevelopedCanvas(src, focus.recipe, { maxEdge: 320 }));
     } catch {
       /* ignore histogram fail */
@@ -1407,6 +1627,7 @@ export function mountLightroomWorkspace(
       inp.addEventListener('dblclick', () => {
         const item = getFocusedItem();
         if (!item) return;
+        rememberRecipes([item.path]);
         (item.recipe as any)[key] = 0;
         inp.value = '0';
         const valSpan = container.querySelector<HTMLElement>(`[data-sval="${key}"]`);
@@ -1414,9 +1635,11 @@ export function mountLightroomWorkspace(
         scheduleCatalogSave();
         scheduleDevelopPreview();
       });
+      inp.addEventListener('change', () => { sliderGesture = false; });
       inp.addEventListener('input', () => {
         const item = getFocusedItem();
         if (!item) return;
+        rememberSliderGesture(item.path);
         const v = Number(inp.value);
         (item.recipe as any)[key] = v;
         item.updatedAt = new Date().toISOString();
@@ -1430,6 +1653,7 @@ export function mountLightroomWorkspace(
     container.querySelector<HTMLInputElement>('#lrDevBwChk')?.addEventListener('change', (ev) => {
       const item = getFocusedItem();
       if (!item) return;
+      rememberRecipes([item.path]);
       item.recipe.blackAndWhite = (ev.target as HTMLInputElement).checked;
       item.updatedAt = new Date().toISOString();
       scheduleCatalogSave();
@@ -1468,12 +1692,16 @@ export function mountLightroomWorkspace(
 
   let devPreviewRaf = 0;
   let devRenderSeq = 0;
+  let devSettleTimer: ReturnType<typeof setTimeout> | undefined;
   function scheduleDevelopPreview() {
     cancelAnimationFrame(devPreviewRaf);
-    devPreviewRaf = requestAnimationFrame(() => renderDevelopPreview());
+    devPreviewRaf = requestAnimationFrame(() => renderDevelopPreview(true));
+    // At 100% a slider drag shows a lighter version, then the real pixels once it stops.
+    clearTimeout(devSettleTimer);
+    if (devZoom !== 'fit') devSettleTimer = setTimeout(() => renderDevelopPreview(), 350);
   }
 
-  async function renderDevelopPreview() {
+  async function renderDevelopPreview(quick = false) {
     const seq = ++devRenderSeq;
     const focus = getFocusedItem();
     const cv = $<HTMLCanvasElement>('#lrDevCanvas');
@@ -1496,7 +1724,7 @@ export function mountLightroomWorkspace(
       emptyEl.style.display = 'none';
       cv.style.display = 'block';
 
-      const maxPreview = devZoom === 'fit' ? 1400 : 2400;
+      const maxPreview = devZoom === 'fit' ? 1400 : quick ? 1800 : undefined;
       const afterCanvas = renderDevelopedCanvas(src, focus.recipe, { maxEdge: maxPreview });
       const w = afterCanvas.width;
       const h = afterCanvas.height;
@@ -1519,7 +1747,6 @@ export function mountLightroomWorkspace(
         ctx.drawImage(beforeOnly, 0, 0, w, h);
         ctx.restore();
         handle.style.display = 'flex';
-        handle.style.left = `${Math.round(splitRatio * 100)}%`;
       } else {
         ctx.drawImage(afterCanvas, 0, 0);
         handle.style.display = 'none';
@@ -1531,11 +1758,16 @@ export function mountLightroomWorkspace(
         cv.style.maxWidth = '100%';
         cv.style.maxHeight = '100%';
       } else {
+        const quarter = focus.recipe.rotateDeg === 90 || focus.recipe.rotateDeg === 270;
         cv.style.maxWidth = 'none';
         cv.style.maxHeight = 'none';
-        cv.style.width = `${w}px`;
-        cv.style.height = `${h}px`;
+        cv.style.width = `${quarter ? src.height : src.width}px`;
+        cv.style.height = `${quarter ? src.width : src.height}px`;
       }
+      // The handle is positioned in the stage, the split in the picture: use the picture's box.
+      handle.style.left = cv.clientWidth
+        ? `${Math.round(cv.offsetLeft + cv.clientWidth * splitRatio)}px`
+        : `${Math.round(splitRatio * 100)}%`;
 
       drawHistogram($<HTMLCanvasElement>('#lrDevHistCanvas'), showOriginalHold ? src : afterCanvas);
     } catch (e: any) {
@@ -1554,7 +1786,7 @@ export function mountLightroomWorkspace(
         const selected = selectedPaths.has(item.path);
         const url = thumbCache.get(item.path) || '';
         return `<button class="lr-film-item ${active ? 'active' : ''} ${selected ? 'selected' : ''}" data-film-path="${esc(item.path)}" title="${esc(item.name)}">
-          ${url ? `<img src="${url}" alt="" />` : `<span>${esc(item.ext.toUpperCase())}</span>`}
+          ${url ? `<img src="${url}" alt="" data-thumb-path="${esc(item.path)}" />` : `<span data-thumb-path="${esc(item.path)}">${esc(item.ext.toUpperCase())}</span>`}
           <span class="lr-film-name">${esc(item.name)}</span>
           ${hasDevelopEdits(item.recipe) ? '<span class="lr-edited-dot"></span>' : ''}
         </button>`;
@@ -1595,14 +1827,15 @@ export function mountLightroomWorkspace(
     const q = getBatchQueueItems();
     $('#lrBatchQueueCount').textContent = String(q.length);
     const first = q[0]?.name || 'photo.jpg';
-    const presetName = LIGHTROOM_PRESETS.find((p) => p.id === q[0]?.recipe.presetId)?.name || 'custom';
+    const presetName = presetNameOf(q[0]?.recipe.presetId) || 'custom';
     $('#lrBatchNamePreview').textContent = `${first} → ${formatBatchOutputName(batchNameTpl, first, 1, batchFormat, presetName)}`;
     $('#lrBatchQualRange').parentElement!.style.display = batchFormat === 'jpg' || batchFormat === 'webp' ? 'flex' : 'none';
     $('#lrBatchMaxEdgeWrap').style.display = batchResizeMode === 'maxEdge' ? 'flex' : 'none';
     $('#lrBatchScaleWrap').style.display = batchResizeMode === 'scale' ? 'flex' : 'none';
     $('#lrBatchExactWrap').style.display = batchResizeMode === 'exact' ? 'flex' : 'none';
 
-    if (isTauriRuntime() && !batchOutDir && currentDir && !currentDir.startsWith('demo://') && !currentDir.startsWith('mem://')) {
+    // The default destination follows the open folder until the user picks one.
+    if (isTauriRuntime() && !batchOutDirChosen && !batchRunning && currentDir && !isVirtualPath(currentDir)) {
       batchOutDir = joinPath(currentDir, 'Export_Toolityy');
       $<HTMLInputElement>('#lrBatchOutDirInp').value = batchOutDir;
     }
@@ -1611,7 +1844,7 @@ export function mountLightroomWorkspace(
     listEl.innerHTML = q.length
       ? q
           .map((item, idx) => {
-            const outName = formatBatchOutputName(batchNameTpl, item.name, idx + 1, batchFormat, LIGHTROOM_PRESETS.find((p) => p.id === item.recipe.presetId)?.name);
+            const outName = formatBatchOutputName(batchNameTpl, item.name, idx + 1, batchFormat, presetNameOf(item.recipe.presetId));
             const url = thumbCache.get(item.path) || '';
             return `<div class="lr-q-row">
               ${url ? `<img src="${url}" class="lr-q-thumb" alt="" />` : `<div class="lr-q-thumb">${esc(item.ext.toUpperCase())}</div>`}
@@ -1632,73 +1865,172 @@ export function mountLightroomWorkspace(
     }
   }
 
+  /** Encoded picture, or an error when the web view cannot write that format. */
+  async function canvasToBytes(c: HTMLCanvasElement, mime: string, quality: number): Promise<Uint8Array> {
+    const blob = await new Promise<Blob | null>((res) => c.toBlob(res, mime, quality));
+    if (!blob) throw new Error('Encodage impossible (image trop grande ?)');
+    // Unknown formats silently fall back to PNG: do not save that under another extension.
+    if (blob.type && blob.type !== mime) throw new Error(`Ce système ne sait pas encoder en ${mime.replace('image/', '').toUpperCase()}`);
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+
+  async function encodeBatchItem(out: HTMLCanvasElement, item: PhotoCatalogRecord): Promise<Uint8Array> {
+    if (batchFormat === 'tiff' || batchFormat === 'bmp' || batchFormat === 'tga') {
+      const rgba = out.getContext('2d')!.getImageData(0, 0, out.width, out.height).data;
+      return encodeUncompressedImage(batchFormat, rgba, out.width, out.height);
+    }
+    const mime = batchFormat === 'webp' ? 'image/webp' : batchFormat === 'jpg' ? 'image/jpeg' : 'image/png';
+    const bytes = await canvasToBytes(out, mime, batchQuality / 100);
+    if (batchFormat !== 'jpg' || batchStripExif || !/^jpe?g$/i.test(item.ext)) return bytes;
+    const b64 = isVirtualPath(item.path)
+      ? (thumbCache.get(item.path) || '').split(',')[1] || ''
+      : (await rustApi.readFileDirect(item.path)).base64;
+    const exif = extractJpegExif(base64ToBytes(b64));
+    return exif ? insertJpegExif(bytes, exif) : bytes;
+  }
+
+  /**
+   * Output names for the whole batch: no two photos share one, an existing file is only replaced
+   * when the user asked for it, and a photo of the batch is never replaced.
+   */
+  async function planBatchNames(queue: PhotoCatalogRecord[], outDir: string): Promise<string[]> {
+    const norm = (p: string) => p.replace(/\//g, '\\').toLowerCase();
+    const sources = new Set(queue.map((x) => norm(x.path)));
+    const taken = new Set<string>();
+    let listingComplete = true;
+    if (outDir && !batchOverwrite) {
+      try {
+        const listing = await rustApi.photoListDir(outDir, false, 5000);
+        listing.photos.forEach((p) => taken.add(p.name.toLowerCase()));
+        listingComplete = !listing.truncated;
+      } catch (e: any) {
+        // A destination that does not exist yet is empty.
+        listingComplete = String(e?.message || e).includes('introuvable');
+      }
+    }
+    const exists = async (path: string) => {
+      try {
+        await rustApi.hashDiskFile(path);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const names: string[] = [];
+    for (let i = 0; i < queue.length; i++) {
+      const wanted = formatBatchOutputName(batchNameTpl, queue[i].name, i + 1, batchFormat, presetNameOf(queue[i].recipe.presetId));
+      let name = reserveFreeName(wanted, taken);
+      while (
+        outDir &&
+        (sources.has(norm(joinPath(outDir, name))) ||
+          // Listings leave out names starting with "." or "$".
+          (!batchOverwrite && (!listingComplete || /^[.$]/.test(name)) && (await exists(joinPath(outDir, name)))))
+      ) {
+        name = reserveFreeName(wanted, taken);
+      }
+      names.push(name);
+    }
+    return names;
+  }
+
   async function runBatchConversion() {
     if (batchRunning) return;
     const queue = getBatchQueueItems();
     if (!queue.length) return showToast('Aucune photo à convertir.');
+    const PDFLib = (window as any).PDFLib;
+    if (batchFormat === 'pdf' && !PDFLib) return showToast('Le module PDF n’est pas chargé : export PDF impossible.');
 
     batchRunning = true;
     batchCancelRequested = false;
     $('#lrCancelBatchBtn').style.display = 'inline-flex';
     $('#lrRunBatchBtn').setAttribute('disabled', 'true');
-    const progWrap = $('#lrBatchProgressWrap');
-    const progBar = $('#lrBatchProgBar');
     const progLbl = $('#lrBatchProgLabel');
-    const progPct = $('#lrBatchProgPct');
-    progWrap.style.display = 'block';
+    $('#lrBatchProgressWrap').style.display = 'block';
+    const setProgress = (done: number) => {
+      const pct = Math.round((done / queue.length) * 100);
+      $('#lrBatchProgBar').style.width = `${pct}%`;
+      $('#lrBatchProgPct').textContent = `${pct}%`;
+    };
+    setProgress(0);
     batchLastSummary = '';
 
     let succeeded = 0;
-    let failed = 0;
     let bytesBefore = 0;
     let bytesAfter = 0;
-    const outDir = batchOutDir || (currentDir && !currentDir.startsWith('demo://') ? joinPath(currentDir, 'Export_Toolityy') : '');
+    const errors: string[] = [];
+    const outDir = isTauriRuntime()
+      ? batchOutDir || (currentDir && !isVirtualPath(currentDir) ? joinPath(currentDir, 'Export_Toolityy') : '')
+      : '';
+    const flat = batchFormat === 'jpg' || batchFormat === 'bmp' || batchFormat === 'pdf';
+
+    const renderItem = async (item: PhotoCatalogRecord) => {
+      const src = await loadFullSourceCanvas(item);
+      return renderDevelopedCanvas(src, batchApplyDevelop ? item.recipe : defaultRecipe(), {
+        maxEdge: batchResizeMode === 'maxEdge' ? batchMaxEdge : undefined,
+        scalePct: batchResizeMode === 'scale' ? batchScalePct : undefined,
+        exactWidth: batchResizeMode === 'exact' ? batchExactW : undefined,
+        exactHeight: batchResizeMode === 'exact' ? batchExactH : undefined,
+        watermarkText: batchWatermark,
+        watermarkPos: batchWatermarkPos,
+        background: flat ? '#ffffff' : undefined,
+      });
+    };
+    /** Runs `fn` on each photo; one failure does not stop the others and is reported at the end. */
+    const forEachItem = async (fn: (item: PhotoCatalogRecord, i: number) => Promise<void>) => {
+      for (let i = 0; i < queue.length && !batchCancelRequested; i++) {
+        progLbl.textContent = `Traitement ${i + 1} / ${queue.length} : ${queue[i].name}`;
+        // Let the window repaint and the Cancel button react between two photos.
+        await new Promise((res) => setTimeout(res));
+        if (batchCancelRequested) break;
+        try {
+          await fn(queue[i], i);
+          succeeded++;
+        } catch (e: any) {
+          errors.push(`${queue[i].name} : ${e?.message || e}`);
+        }
+        setProgress(i + 1);
+      }
+    };
 
     try {
-      // PDF Planche contact export
-      if (batchFormat === 'pdf' && (window as any).PDFLib) {
-        progLbl.textContent = 'Création du PDF album / planche contact…';
-        const pdf = await (window as any).PDFLib.PDFDocument.create();
-        for (let i = 0; i < queue.length; i++) {
-          if (batchCancelRequested) break;
-          const item = queue[i];
-          const src = await loadFullSourceCanvas(item);
-          const out = renderDevelopedCanvas(src, batchApplyDevelop ? item.recipe : defaultRecipe(), {
-            maxEdge: batchResizeMode === 'maxEdge' ? batchMaxEdge : 1800,
-            watermarkText: batchWatermark,
-            watermarkPos: batchWatermarkPos,
-          });
-          const jpgBytes = await new Promise<ArrayBuffer>((res) => out.toBlob((b) => b!.arrayBuffer().then(res), 'image/jpeg', batchQuality / 100));
-          const emb = await pdf.embedJpg(jpgBytes);
+      if (batchFormat === 'pdf') {
+        const pdf = await PDFLib.PDFDocument.create();
+        await forEachItem(async (item) => {
+          const out = await renderItem(item);
+          const emb = await pdf.embedJpg(await canvasToBytes(out, 'image/jpeg', batchQuality / 100));
           const pg = pdf.addPage([out.width, out.height]);
           pg.drawImage(emb, { x: 0, y: 0, width: out.width, height: out.height });
-          succeeded++;
-          const pct = Math.round(((i + 1) / queue.length) * 100);
-          progBar.style.width = `${pct}%`;
-          progPct.textContent = `${pct}%`;
+        });
+        if (succeeded && !batchCancelRequested) {
+          const saved = await downloadBlob(new Blob([await pdf.save()], { type: 'application/pdf' }), formatBatchOutputName(batchNameTpl, 'Album', 1, 'pdf'));
+          if (saved === false) {
+            batchLastSummary = '<strong>Album PDF non enregistré.</strong>';
+            return;
+          }
         }
-        const pdfBytes = await pdf.save();
-        await downloadBlob(new Blob([pdfBytes], { type: 'application/pdf' }), formatBatchOutputName(batchNameTpl, 'Album', 1, 'pdf'));
-        batchLastSummary = `Album PDF généré (${succeeded} page(s)).`;
+        batchLastSummary = batchCancelRequested ? '<strong>Album PDF annulé.</strong>' : `Album PDF préparé : ${succeeded} page(s).`;
       } else {
-        // Fast pure Rust path when no develop edits AND format natively handled by Rust AND no watermark
-        const nativeRustFmts = ['jpg', 'png', 'bmp', 'tiff', 'ico', 'tga'];
+        const names = await planBatchNames(queue, outDir);
+        // Pure Rust path: no develop edits, no watermark, a format Rust reads and writes, no
+        // transparency to flatten (Rust would turn it black) and no EXIF to keep.
         const canUseFastRust =
-          isTauriRuntime() &&
           outDir &&
           !batchWatermark.trim() &&
-          nativeRustFmts.includes(batchFormat) &&
-          queue.every((it) => (!batchApplyDevelop || !hasDevelopEdits(it.recipe)) && ['jpg', 'jpeg', 'png', 'bmp', 'tif', 'tiff', 'ico', 'tga'].includes(it.ext.toLowerCase()));
+          ['jpg', 'png', 'bmp', 'tiff', 'ico', 'tga'].includes(batchFormat) &&
+          (batchFormat !== 'jpg' || batchStripExif) &&
+          queue.every(
+            (it) =>
+              !isVirtualPath(it.path) &&
+              (!batchApplyDevelop || !hasDevelopEdits(it.recipe)) &&
+              (flat ? ['jpg', 'jpeg', 'bmp'] : ['jpg', 'jpeg', 'png', 'bmp', 'tif', 'tiff', 'ico', 'tga']).includes(it.ext.toLowerCase())
+          );
 
         if (canUseFastRust) {
-          progLbl.textContent = `Conversion native multi-cœurs de ${queue.length} photo(s)…`;
-          progBar.style.width = '45%';
-          const jobs: PhotoBatchJob[] = queue.map((item, idx) => {
-            const pName = LIGHTROOM_PRESETS.find((p) => p.id === item.recipe.presetId)?.name;
-            const outName = formatBatchOutputName(batchNameTpl, item.name, idx + 1, batchFormat, pName);
-            return {
+          for (let i = 0; i < queue.length && !batchCancelRequested; i += 8) {
+            progLbl.textContent = `Conversion native multi-cœurs : ${i} / ${queue.length} photo(s)…`;
+            const jobs: PhotoBatchJob[] = queue.slice(i, i + 8).map((item, k) => ({
               srcPath: item.path,
-              destPath: joinPath(outDir, outName),
+              destPath: joinPath(outDir, names[i + k]),
               format: batchFormat,
               quality: batchQuality,
               maxEdge: batchResizeMode === 'maxEdge' ? batchMaxEdge : null,
@@ -1706,89 +2038,69 @@ export function mountLightroomWorkspace(
               exactWidth: batchResizeMode === 'exact' ? batchExactW : null,
               exactHeight: batchResizeMode === 'exact' ? batchExactH : null,
               overwrite: batchOverwrite,
-            };
-          });
-          const report = await rustApi.photoBatchConvert(jobs);
-          succeeded = report.succeeded;
-          failed = report.failed;
-          bytesBefore = report.bytesBefore;
-          bytesAfter = report.bytesAfter;
-          progBar.style.width = '100%';
-          progPct.textContent = '100%';
-        } else {
-          // Canvas non-destructive pipeline + Rust or Blob write
-          for (let i = 0; i < queue.length; i++) {
-            if (batchCancelRequested) break;
-            const item = queue[i];
-            progLbl.textContent = `Traitement ${i + 1} / ${queue.length} : ${item.name}`;
-            bytesBefore += item.size || 0;
-            try {
-              const src = await loadFullSourceCanvas(item);
-              const out = renderDevelopedCanvas(src, batchApplyDevelop ? item.recipe : defaultRecipe(), {
-                maxEdge: batchResizeMode === 'maxEdge' ? batchMaxEdge : undefined,
-                scalePct: batchResizeMode === 'scale' ? batchScalePct : undefined,
-                exactWidth: batchResizeMode === 'exact' ? batchExactW : undefined,
-                exactHeight: batchResizeMode === 'exact' ? batchExactH : undefined,
-                watermarkText: batchWatermark,
-                watermarkPos: batchWatermarkPos,
-              });
-              const pName = LIGHTROOM_PRESETS.find((p) => p.id === item.recipe.presetId)?.name;
-              const outName = formatBatchOutputName(batchNameTpl, item.name, i + 1, batchFormat, pName);
-
-              if (isTauriRuntime() && outDir) {
-                const destPath = joinPath(outDir, outName);
-                if (['tiff', 'bmp', 'ico', 'tga', 'jpg', 'png'].includes(batchFormat)) {
-                  const rgba = out.getContext('2d')!.getImageData(0, 0, out.width, out.height).data;
-                  const encRes = await rustApi.photoEncodeRgbaToFile({
-                    rgbaBytes: Array.from(rgba),
-                    width: out.width,
-                    height: out.height,
-                    outputPath: destPath,
-                    format: batchFormat,
-                    quality: batchQuality,
-                  });
-                  bytesAfter += encRes.size;
-                } else {
-                  const mime = batchFormat === 'webp' ? 'image/webp' : batchFormat === 'jpg' ? 'image/jpeg' : 'image/png';
-                  const blob = await new Promise<Blob>((res) => out.toBlob((b) => res(b!), mime, batchQuality / 100));
-                  const buf = new Uint8Array(await blob.arrayBuffer());
-                  let bin = '';
-                  for (let k = 0; k < buf.length; k += 8192) bin += String.fromCharCode(...buf.subarray(k, k + 8192));
-                  const b64 = btoa(bin);
-                  bytesAfter += await rustApi.writeBase64File(destPath, b64);
-                }
-              } else {
-                const mime = batchFormat === 'webp' ? 'image/webp' : batchFormat === 'jpg' ? 'image/jpeg' : 'image/png';
-                const blob = await new Promise<Blob>((res) => out.toBlob((b) => res(b!), mime, batchQuality / 100));
-                bytesAfter += blob.size;
-                await downloadBlob(blob, outName);
-              }
-              succeeded++;
-            } catch {
-              failed++;
-            }
-            const pct = Math.round(((i + 1) / queue.length) * 100);
-            progBar.style.width = `${pct}%`;
-            progPct.textContent = `${pct}%`;
+            }));
+            const report = await rustApi.photoBatchConvert(jobs);
+            succeeded += report.succeeded;
+            bytesBefore += report.bytesBefore;
+            bytesAfter += report.bytesAfter;
+            report.results.filter((r) => !r.ok).forEach((r) => errors.push(`${r.srcPath.split(/[\\/]/).pop()} : ${r.error || 'échec'}`));
+            setProgress(Math.min(queue.length, i + 8));
           }
+        } else {
+          await forEachItem(async (item, i) => {
+            const out = await renderItem(item);
+            let written: number;
+            if (batchFormat === 'ico') {
+              if (!outDir) throw new Error('le format ICO demande l’application de bureau et un dossier de destination');
+              const icon = renderDevelopedCanvas(out, defaultRecipe(), { maxEdge: 256 });
+              const rgba = icon.getContext('2d')!.getImageData(0, 0, icon.width, icon.height).data;
+              written = (await rustApi.photoEncodeRgbaToFile({
+                rgbaBytes: Array.from(rgba),
+                width: icon.width,
+                height: icon.height,
+                outputPath: joinPath(outDir, names[i]),
+                format: 'ico',
+              })).size;
+            } else {
+              const bytes = await encodeBatchItem(out, item);
+              if (outDir) await rustApi.writeBase64File(joinPath(outDir, names[i]), bytesToBase64(bytes));
+              else if (await downloadBlob(new Blob([bytes as BlobPart]), names[i]) === false) throw new Error('non enregistrée');
+              written = bytes.length;
+            }
+            bytesBefore += item.size || 0;
+            bytesAfter += written;
+          });
         }
         const diffPct = bytesBefore > 0 ? Math.round(((bytesAfter - bytesBefore) / bytesBefore) * 100) : 0;
-        batchLastSummary = `<strong>Conversion terminée :</strong> ${succeeded} réussie(s), ${failed} échouée(s) · Avant ${fmtBytes(bytesBefore)} → Après ${fmtBytes(bytesAfter)} (${diffPct > 0 ? `+${diffPct}` : diffPct}%)`;
-        if (isTauriRuntime() && outDir) {
-          $('#lrOpenBatchOutDirBtn').style.display = 'inline-flex';
-        }
+        batchLastSummary = `<strong>${batchCancelRequested ? 'Lot annulé' : 'Conversion terminée'} :</strong> ${succeeded} réussie(s) sur ${queue.length}, ${errors.length} échouée(s) · Avant ${fmtBytes(bytesBefore)} → Après ${fmtBytes(bytesAfter)} (${diffPct > 0 ? `+${diffPct}` : diffPct}%)`;
+        if (outDir && succeeded) $('#lrOpenBatchOutDirBtn').style.display = 'inline-flex';
       }
-      showToast(`Lot terminé : ${succeeded} photo(s) exportée(s)`);
+      showToast(
+        batchCancelRequested
+          ? `Lot annulé : ${succeeded} photo(s) traitée(s) sur ${queue.length}`
+          : errors.length
+            ? `Lot terminé avec ${errors.length} échec(s) : ${succeeded} photo(s) traitée(s)`
+            : `Lot terminé : ${succeeded} photo(s) traitée(s)`
+      );
+    } catch (e: any) {
+      errors.push(String(e?.message || e));
+      batchLastSummary = `<strong>Lot interrompu :</strong> ${succeeded} photo(s) traitée(s) sur ${queue.length}`;
+      showToast('Lot interrompu : ' + (e?.message || e));
     } finally {
+      if (errors.length) {
+        batchLastSummary += `<ul style="margin:6px 0 0;padding-left:18px">${errors.slice(0, 20).map((x) => `<li>${esc(x)}</li>`).join('')}${errors.length > 20 ? `<li>… et ${errors.length - 20} autre(s)</li>` : ''}</ul>`;
+      }
       batchRunning = false;
       $('#lrCancelBatchBtn').style.display = 'none';
       $('#lrRunBatchBtn').removeAttribute('disabled');
       renderBatchWorkspace();
     }
   }
-
+  let dirLoadSeq = 0;
   async function loadDirectory(dirPath: string) {
     if (dirPath === 'demo://Studio') {
+      dirLoadSeq++;
+      loadingDir = false;
       const demo = buildBrowserDemoPhotos();
       demo.records.forEach((r) => {
         if (!catalog.records[r.path]) catalog.records[r.path] = r;
@@ -1835,10 +2147,13 @@ export function mountLightroomWorkspace(
       return;
     }
 
+    const seq = ++dirLoadSeq;
     loadingDir = true;
     $('#lrLibraryStatus').textContent = 'Lecture du dossier…';
     try {
-      const listing = await rustApi.photoListDir(dirPath, includeSubfolders, 1500);
+      const listing = await rustApi.photoListDir(dirPath, includeSubfolders, MAX_DIR_ITEMS);
+      // Another folder was opened meanwhile: keep that one.
+      if (seq !== dirLoadSeq) return;
       currentListing = listing;
       currentDir = listing.dir;
       catalog.lastFolder = listing.dir;
@@ -1849,13 +2164,39 @@ export function mountLightroomWorkspace(
       }
       scheduleCatalogSave();
     } catch (e: any) {
-      showToast(e?.message || String(e));
+      if (seq === dirLoadSeq) showToast(e?.message || String(e));
     } finally {
-      loadingDir = false;
-      renderRootsAndFolders();
-      renderCatalogTree();
-      renderLibraryGrid();
+      if (seq === dirLoadSeq) {
+        loadingDir = false;
+        renderRootsAndFolders();
+        renderCatalogTree();
+        renderLibraryGrid();
+      }
     }
+  }
+
+  /** Makes sure a file is in the catalogue, even when the folder listing left it out. */
+  function ensureListed(path: string, name = path.split(/[\\/]/).pop() || path) {
+    if (catalog.records[path]) return;
+    ensureRecord({
+      path,
+      name,
+      ext: (name.split('.').pop() || 'png').toLowerCase(),
+      size: 0,
+      modifiedTs: 0,
+      modifiedLabel: '',
+      width: 0,
+      height: 0,
+      isRaw: false,
+      isProject: false,
+      exif: { camera: '', dateTaken: '', iso: '', fNumber: '', shutter: '', focalLength: '', orientation: 1 },
+    });
+  }
+
+  function setSubView(mode: LibrarySubView) {
+    subView = mode;
+    host.querySelectorAll<HTMLElement>('[data-subview]').forEach((x) => x.classList.toggle('active', x.dataset.subview === mode));
+    renderLibraryGrid();
   }
 
   function setTab(mode: LightroomTabMode) {
@@ -1881,7 +2222,7 @@ export function mountLightroomWorkspace(
   }
 
   function openSyncModal() {
-    const targets = Array.from(selectedPaths);
+    const targets = getTargetPaths();
     if (targets.length < 2) {
       showToast('Sélectionnez au moins 2 photos pour synchroniser les retouches.');
       return;
@@ -1903,7 +2244,24 @@ export function mountLightroomWorkspace(
       }
     });
 
-    $('#lrImportFilesBtn').addEventListener('click', () => $<HTMLInputElement>('#lrHiddenFileInput').click());
+    $('#lrImportFilesBtn').addEventListener('click', async () => {
+      if (!isTauriRuntime()) return $<HTMLInputElement>('#lrHiddenFileInput').click();
+      // Real paths, not in-memory copies: otherwise ratings and edits would be lost on restart.
+      const picked = await rustApi.pickFile(
+        [{ name: 'Photos', extensions: ['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'tif', 'tiff', 'tga', 'avif', 'svg', 'ico', ...RAW_EXTS] }],
+        true
+      );
+      if (!picked.length) return;
+      catalogScope = 'folder';
+      filters.collectionId = 'all';
+      await loadDirectory(dirnameOf(picked[0]));
+      picked.forEach((p) => ensureListed(p));
+      focusedPath = picked[0];
+      selectedPaths = new Set(picked);
+      renderCatalogTree();
+      renderLibraryGrid();
+      showToast(`${picked.length} photo(s) ouverte(s) et sélectionnée(s) dans leur dossier`);
+    });
 
     $<HTMLInputElement>('#lrHiddenFileInput').addEventListener('change', async (ev) => {
       const files = Array.from((ev.target as HTMLInputElement).files || []);
@@ -1970,6 +2328,7 @@ export function mountLightroomWorkspace(
       }
     });
     $('#lrRefreshDirBtn').addEventListener('click', () => {
+      thumbFailed.clear();
       if (currentDir) loadDirectory(currentDir);
     });
     $('#lrRevealDirBtn').addEventListener('click', () => {
@@ -2021,11 +2380,7 @@ export function mountLightroomWorkspace(
     });
 
     host.querySelectorAll<HTMLButtonElement>('[data-subview]').forEach((b) => {
-      b.addEventListener('click', () => {
-        subView = (b.dataset.subview || 'grid') as LibrarySubView;
-        host.querySelectorAll('[data-subview]').forEach((x) => x.classList.toggle('active', x === b));
-        renderLibraryGrid();
-      });
+      b.addEventListener('click', () => setSubView((b.dataset.subview || 'grid') as LibrarySubView));
     });
 
     $('#lrSelAllBtn').addEventListener('click', () => {
@@ -2042,7 +2397,8 @@ export function mountLightroomWorkspace(
       if (!pid) return;
       const preset = [...LIGHTROOM_PRESETS, ...catalog.presets].find((p) => p.id === pid);
       if (!preset) return;
-      const targets = selectedPaths.size ? Array.from(selectedPaths) : focusedPath ? [focusedPath] : [];
+      const targets = getTargetPaths();
+      rememberRecipes(targets);
       targets.forEach((p) => {
         const rec = catalog.records[p];
         if (rec) {
@@ -2059,7 +2415,7 @@ export function mountLightroomWorkspace(
     $<HTMLSelectElement>('#lrBatchAddAlbumSel').addEventListener('change', (ev) => {
       const cid = (ev.target as HTMLSelectElement).value;
       if (!cid) return;
-      const targets = selectedPaths.size ? Array.from(selectedPaths) : focusedPath ? [focusedPath] : [];
+      const targets = getTargetPaths();
       targets.forEach((p) => {
         const rec = catalog.records[p];
         if (rec && !rec.collections.includes(cid)) rec.collections.push(cid);
@@ -2071,7 +2427,7 @@ export function mountLightroomWorkspace(
     });
 
     $('#lrBatchRate5Btn').addEventListener('click', () => {
-      const targets = selectedPaths.size ? Array.from(selectedPaths) : focusedPath ? [focusedPath] : [];
+      const targets = getTargetPaths();
       targets.forEach((p) => {
         if (catalog.records[p]) catalog.records[p].rating = 5;
       });
@@ -2081,7 +2437,7 @@ export function mountLightroomWorkspace(
     });
 
     $('#lrBatchPickBtn').addEventListener('click', () => {
-      const targets = selectedPaths.size ? Array.from(selectedPaths) : focusedPath ? [focusedPath] : [];
+      const targets = getTargetPaths();
       targets.forEach((p) => {
         if (catalog.records[p]) catalog.records[p].flag = 'pick';
       });
@@ -2092,7 +2448,8 @@ export function mountLightroomWorkspace(
 
     const pasteToSelection = () => {
       if (!copiedRecipe) return;
-      const targets = selectedPaths.size ? Array.from(selectedPaths) : focusedPath ? [focusedPath] : [];
+      const targets = getTargetPaths();
+      rememberRecipes(targets);
       targets.forEach((p) => {
         const rec = catalog.records[p];
         if (rec) {
@@ -2137,9 +2494,11 @@ export function mountLightroomWorkspace(
         transform: $<HTMLInputElement>('#lrSyncTransform').checked,
       };
       let count = 0;
-      selectedPaths.forEach((p) => {
+      const targets = getTargetPaths().filter((p) => p !== focus.path);
+      rememberRecipes(targets);
+      targets.forEach((p) => {
         const rec = catalog.records[p];
-        if (rec && p !== focus.path) {
+        if (rec) {
           rec.recipe = syncRecipeWithMask(rec.recipe, focus.recipe, mask);
           rec.updatedAt = new Date().toISOString();
           count++;
@@ -2162,6 +2521,7 @@ export function mountLightroomWorkspace(
         smp.height = Math.max(24, Math.round((src.height / Math.max(1, src.width)) * 240));
         smp.getContext('2d')!.drawImage(src, 0, 0, smp.width, smp.height);
         const data = smp.getContext('2d')!.getImageData(0, 0, smp.width, smp.height).data;
+        rememberRecipes([focus.path]);
         focus.recipe = computeAutoToneRecipe(data, focus.recipe);
         focus.updatedAt = new Date().toISOString();
         scheduleCatalogSave();
@@ -2169,14 +2529,15 @@ export function mountLightroomWorkspace(
         renderDevelopPreview();
         renderDevelopFilmstrip();
         showToast('Ton Auto appliqué');
-      } catch {
-        /* ignore */
+      } catch (e: any) {
+        showToast(e?.message || 'Ton Auto impossible sur cette photo');
       }
     });
 
     $('#lrDevResetBtn').addEventListener('click', () => {
       const focus = getFocusedItem();
       if (!focus) return;
+      rememberRecipes([focus.path]);
       focus.recipe = defaultRecipe();
       scheduleCatalogSave();
       renderPresetDropdowns();
@@ -2262,6 +2623,7 @@ export function mountLightroomWorkspace(
     $('#lrDevRotLBtn').addEventListener('click', () => {
       const f = getFocusedItem();
       if (!f) return;
+      rememberRecipes([f.path]);
       f.recipe.rotateDeg = (((f.recipe.rotateDeg - 90) % 360 + 360) % 360) as any;
       scheduleCatalogSave();
       renderDevelopPreview();
@@ -2269,6 +2631,7 @@ export function mountLightroomWorkspace(
     $('#lrDevRotRBtn').addEventListener('click', () => {
       const f = getFocusedItem();
       if (!f) return;
+      rememberRecipes([f.path]);
       f.recipe.rotateDeg = ((f.recipe.rotateDeg + 90) % 360) as any;
       scheduleCatalogSave();
       renderDevelopPreview();
@@ -2276,10 +2639,16 @@ export function mountLightroomWorkspace(
     $('#lrDevFlipHBtn').addEventListener('click', () => {
       const f = getFocusedItem();
       if (!f) return;
-      f.recipe.flipH = !f.recipe.flipH;
+      rememberRecipes([f.path]);
+      // Flips are applied before the rotation: on a photo turned a quarter, the visible
+      // horizontal mirror is the vertical one.
+      if (f.recipe.rotateDeg === 90 || f.recipe.rotateDeg === 270) f.recipe.flipV = !f.recipe.flipV;
+      else f.recipe.flipH = !f.recipe.flipH;
       scheduleCatalogSave();
       renderDevelopPreview();
     });
+    $('#lrDevUndoBtn').addEventListener('click', () => stepRecipeHistory(recipeUndo, recipeRedo));
+    $('#lrDevRedoBtn').addEventListener('click', () => stepRecipeHistory(recipeRedo, recipeUndo));
     $('#lrDevFitBtn').addEventListener('click', () => {
       devZoom = 'fit';
       renderDevelopPreview();
@@ -2292,10 +2661,11 @@ export function mountLightroomWorkspace(
     const sendFocusToStudio = async () => {
       const f = getFocusedItem();
       if (!f) return;
+      if (f.ext === 'toolityy-img') return sendFocusToViewer();
       try {
         const src = await loadFullSourceCanvas(f);
         const baked = renderDevelopedCanvas(src, f.recipe);
-        onSendToStudio(baked, f.name, f.path.startsWith('demo://') || f.path.startsWith('mem://') ? null : f.path);
+        onSendToStudio(baked, f.name, isVirtualPath(f.path) ? null : f.path);
       } catch (e: any) {
         showToast(e?.message || 'Impossible de charger dans Studio Calques');
       }
@@ -2370,6 +2740,7 @@ export function mountLightroomWorkspace(
       const picked = await rustApi.pickFolder();
       if (picked) {
         batchOutDir = picked;
+        batchOutDirChosen = true;
         $<HTMLInputElement>('#lrBatchOutDirInp').value = picked;
       }
     });
@@ -2382,10 +2753,9 @@ export function mountLightroomWorkspace(
     });
   }
 
-  async function init() {
-    bindUi();
-    renderColorFilterDots();
-    renderPresetDropdowns();
+  let externalRequested = false;
+
+  async function loadCatalog() {
     try {
       const saved = await rustApi.storeGet<PhotoCatalogState | null>(CATALOG_STORE_KEY, null);
       if (saved && saved.records) {
@@ -2397,13 +2767,23 @@ export function mountLightroomWorkspace(
           lastFolder: saved.lastFolder || '',
         };
       }
+      catalogReady = true;
     } catch {
-      /* start fresh */
+      // Never write over a catalogue that could not be read.
+      if (isTauriRuntime()) showToast('Catalogue photo illisible : les notes et retouches de cette session ne seront pas enregistrées.');
     }
+  }
 
+  async function init() {
+    await catalogLoaded;
     if (isTauriRuntime()) {
       try {
         roots = await rustApi.photoExplorerRoots();
+        if (externalRequested) {
+          renderRootsAndFolders();
+          renderPresetDropdowns();
+          return;
+        }
         const startDir = catalog.lastFolder || roots.find((r) => r.id === 'pictures')?.path || roots[0]?.path || '';
         if (startDir) {
           await loadDirectory(startDir);
@@ -2420,26 +2800,14 @@ export function mountLightroomWorkspace(
   }
 
   async function openExternalPath(path: string, name: string, dataUrl?: string) {
-    if (dataUrl) thumbCache.set(path, dataUrl);
+    if (!isVirtualPath(path) && isTauriRuntime()) externalRequested = true;
+    else if (dataUrl) thumbCache.set(path, dataUrl);
+    await catalogLoaded;
     const parent = path ? dirnameOf(path) : '';
     if (parent && parent !== currentDir && !path.startsWith('demo://') && isTauriRuntime()) {
       await loadDirectory(parent);
     }
-    if (!catalog.records[path]) {
-      ensureRecord({
-        path,
-        name,
-        ext: (name.split('.').pop() || 'png').toLowerCase(),
-        size: 0,
-        modifiedTs: 0,
-        modifiedLabel: '',
-        width: 0,
-        height: 0,
-        isRaw: false,
-        isProject: false,
-        exif: { camera: '', dateTaken: '', iso: '', fNumber: '', shutter: '', focalLength: '', orientation: 1 },
-      });
-    }
+    ensureListed(path, name);
     focusedPath = path;
     selectedPaths = new Set([path]);
     setTab('develop');
@@ -2464,10 +2832,18 @@ export function mountLightroomWorkspace(
       $('#lrBatchPasteBtn').click();
       return true;
     }
+    if ((e.ctrlKey || e.metaKey) && (k === 'z' || k === 'y')) {
+      e.preventDefault();
+      if (k === 'y' || e.shiftKey) stepRecipeHistory(recipeRedo, recipeUndo);
+      else stepRecipeHistory(recipeUndo, recipeRedo);
+      return true;
+    }
+    // Ctrl+C, Ctrl+P… are not rating shortcuts, and the batch tab does not show ratings.
+    if (e.ctrlKey || e.metaKey || e.altKey || activeTab === 'batch') return false;
     if (['0', '1', '2', '3', '4', '5'].includes(k) && focus) {
       e.preventDefault();
       const rating = Number(k) as 0 | 1 | 2 | 3 | 4 | 5;
-      const targets = selectedPaths.size ? Array.from(selectedPaths) : [focus.path];
+      const targets = getTargetPaths();
       targets.forEach((p) => {
         if (catalog.records[p]) catalog.records[p].rating = rating;
       });
@@ -2484,7 +2860,7 @@ export function mountLightroomWorkspace(
     if ((k === 'p' || k === 'x' || k === 'u') && focus) {
       e.preventDefault();
       const f: FlagStatus = k === 'p' ? 'pick' : k === 'x' ? 'reject' : 'none';
-      const targets = selectedPaths.size ? Array.from(selectedPaths) : [focus.path];
+      const targets = getTargetPaths();
       targets.forEach((p) => {
         if (catalog.records[p]) catalog.records[p].flag = f;
       });
@@ -2505,8 +2881,8 @@ export function mountLightroomWorkspace(
       renderDevelopPreview();
       return true;
     }
-    if (k === 'g') {
-      subView = 'grid';
+    if (k === 'g' || k === 'e') {
+      setSubView(k === 'g' ? 'grid' : 'loupe');
       setTab('library');
       return true;
     }
@@ -2515,8 +2891,7 @@ export function mountLightroomWorkspace(
       return true;
     }
     if (k === 'c' && activeTab === 'library') {
-      subView = subView === 'compare' ? 'grid' : 'compare';
-      renderLibraryGrid();
+      setSubView(subView === 'compare' ? 'grid' : 'compare');
       return true;
     }
     if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
@@ -2540,6 +2915,10 @@ export function mountLightroomWorkspace(
     return false;
   }
 
+  bindUi();
+  renderColorFilterDots();
+  renderPresetDropdowns();
+  const catalogLoaded = loadCatalog();
   init();
 
   return {
@@ -2548,5 +2927,9 @@ export function mountLightroomWorkspace(
     handleKeydown,
     getFocusedRecipe,
     getFocusedItem,
+    decodeFile: (path, name) => {
+      ensureListed(path, name);
+      return loadFullSourceCanvas(catalog.records[path]);
+    },
   };
 }

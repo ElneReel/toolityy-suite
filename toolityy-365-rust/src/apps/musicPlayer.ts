@@ -1,7 +1,7 @@
 import { rustApi } from '../api/tauriBridge';
 
 export interface MusicPlayerController {
-  openAudioPath: (filePath: string) => Promise<void>;
+  openAudioPath: (filePath: string, startAtSec?: number) => Promise<void>;
 }
 
 const esc = (s: string) =>
@@ -70,6 +70,37 @@ function createImpulseResponse(ctx: AudioContext, durationSec = 2.1, decay = 2.6
   return buf;
 }
 
+/** Level (0..1) of a deck at position x (0..1) of a fade. "smooth" keeps the total power constant. */
+export function fadeLevel(x: number, curve: 'linear' | 'smooth', dir: 'in' | 'out'): number {
+  const p = dir === 'in' ? x : 1 - x;
+  return curve === 'smooth' ? Math.sin((p * Math.PI) / 2) : p;
+}
+
+/** File name order as people number tracks: "2 - x" before "10 - x". */
+export function byName(a: { name: string }, b: { name: string }): number {
+  return a.name.localeCompare(b.name, 'fr', { numeric: true, sensitivity: 'base' });
+}
+
+/** Covers all live in one settings file, rewritten at each change: keep them small. */
+function shrinkCover(dataUrl: string, max = 600): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onerror = () => reject(new Error('image'));
+    img.onload = () => {
+      const k = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight, 1));
+      if (k === 1 && dataUrl.length < 400_000) return resolve(dataUrl);
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round(img.naturalWidth * k));
+      c.height = Math.max(1, Math.round(img.naturalHeight * k));
+      const cx = c.getContext('2d');
+      if (!cx) return resolve(dataUrl);
+      cx.drawImage(img, 0, 0, c.width, c.height);
+      resolve(c.toDataURL('image/webp', 0.9));
+    };
+    img.src = dataUrl;
+  });
+}
+
 export function mountMusicPlayer(
   root: HTMLElement,
   opts: { showToast: (m: string) => void; openInToolbox: (tab: string) => void }
@@ -90,7 +121,6 @@ export function mountMusicPlayer(
   let loopA: number | null = null;
   let loopB: number | null = null;
   let sleepTimerId: number | null = null;
-  let sleepEndTs = 0;
   let crossfadingNow = false;
   let vinylSpin = true;
 
@@ -140,7 +170,7 @@ export function mountMusicPlayer(
         <button type="button" class="t-btn t-btn-sm" id="muAddFolderBtn">📁 Ajouter un dossier</button>
         <span id="muFormatPill" class="t365-local-pill" style="display:none;">FLAC • HI-FI</span>
         <div class="t-row" style="margin-left:auto;">
-          <button type="button" class="t-btn t-btn-sm" id="muBypassBtn" title="Couper tout traitement DSP pour une écoute Bit-Perfect">✨ Puriste : DSP actif</button>
+          <button type="button" class="t-btn t-btn-sm" id="muBypassBtn" title="Couper l’égaliseur, les effets et la vitesse (le volume reste actif)">✨ Puriste : DSP actif</button>
           <select class="t-select" id="muSleepSel" style="width:auto;padding:4px 8px;font-size:0.76rem;" title="Minuterie de sommeil">
             <option value="0">⏱ Minuterie : Off</option>
             <option value="15">⏱ Arrêt dans 15 min</option>
@@ -254,7 +284,7 @@ export function mountMusicPlayer(
               <label class="t-label">Durée de transition : <strong id="muXfLbl">3 s</strong></label>
               <input type="range" id="muXfRange" min="0" max="12" step="0.5" value="3" style="width:100%;" />
               <div class="t-muted" style="font-size:0.74rem;margin-top:5px;">
-                <strong>0 s</strong> = Enchaînement <em>Gapless</em> sans coupure (idéal albums live / concerts).<br>
+                <strong>0 s</strong> = Enchaînement direct, sans fondu (piste suivante préchargée ; une très courte coupure reste possible).<br>
                 <strong>2–6 s</strong> = Transition fluide façon DJ / radio entre les chansons.
               </div>
             </div>
@@ -305,12 +335,30 @@ export function mountMusicPlayer(
     updateNowPlayingCard();
   }).catch(() => {});
 
-  function saveMeta() {
-    rustApi.storeSet('music_meta', metaMap).catch(() => {});
+  // Saves one track at a time on top of what is stored: writing the whole in-memory
+  // map erased the entries of another window, or everything if loading had failed.
+  let metaQueue: Promise<unknown> = Promise.resolve();
+  function updateMeta(path: string, patch: MusicTrackMeta): Promise<boolean> {
+    metaMap[path] = { ...(metaMap[path] || {}), ...patch };
+    const job = metaQueue.then(async () => {
+      try {
+        const stored = await rustApi.storeGet<Record<string, MusicTrackMeta>>('music_meta', {});
+        const all = stored && typeof stored === 'object' ? stored : {};
+        all[path] = { ...(all[path] || {}), ...patch };
+        await rustApi.storeSet('music_meta', all);
+        return true;
+      } catch (err) {
+        showToast(`Modification non enregistrée : ${String(err)}`);
+        return false;
+      }
+    });
+    metaQueue = job;
+    return job;
   }
 
+  let audioFailed = false;
   function initAudioGraph() {
-    if (audioReady) return;
+    if (audioReady || audioFailed) return;
     try {
       audioCtx = new AudioContext();
       const srcA = audioCtx.createMediaElementSource(deckA);
@@ -379,10 +427,22 @@ export function mountMusicPlayer(
       audioReady = true;
       applyDspSettings();
       startVisualizer();
-    } catch {}
+    } catch {
+      audioFailed = true;
+      audioCtx?.close().catch(() => {});
+      audioCtx = null;
+      showToast('Moteur audio indisponible : égaliseur, effets et fondus désactivés.');
+      applyDspSettings();
+    }
+  }
+
+  function applyRate(d: HTMLAudioElement) {
+    d.playbackRate = puristBypass ? 1 : playbackSpeed;
+    (d as any).preservesPitch = preservePitch;
   }
 
   function applyDspSettings() {
+    [deckA, deckB].forEach((d) => { applyRate(d); if (audioFailed) d.volume = Math.min(1, masterVolPct / 100); });
     if (!audioCtx || !preampNode || !masterGain || !panNode || !dryGain || !wetGain || !compNode) return;
     if (puristBypass) {
       preampNode.gain.value = 1;
@@ -400,11 +460,8 @@ export function mountMusicPlayer(
       wetGain.gain.value = w;
       compNode.ratio.value = compressorOn ? 6 : 1;
     }
+    masterGain.gain.cancelScheduledValues(0); // a sleep-timer fade may be running
     masterGain.gain.value = masterVolPct / 100;
-    [deckA, deckB].forEach((d) => {
-      d.playbackRate = playbackSpeed;
-      (d as any).preservesPitch = preservePitch;
-    });
   }
 
   let vizRunning = false;
@@ -512,11 +569,11 @@ export function mountMusicPlayer(
     const extUpper = (tr.name.split('.').pop() || 'AUDIO').toUpperCase();
     $('#muTrackExt').textContent = extUpper;
     $('#muFormatPill').style.display = 'inline-flex';
-    $('#muFormatPill').textContent = `${extUpper} • ${puristBypass ? 'PURISTE BIT-PERFECT' : 'EQ 10 BANDES'}`;
+    $('#muFormatPill').textContent = `${extUpper} • ${puristBypass ? 'SANS EFFETS' : 'EQ 10 BANDES'}`;
     $('#muFavBtn').textContent = meta.favorite ? '❤️ Favori' : '🤍 Favori';
 
     if (meta.coverDataUrl) {
-      coverBox.innerHTML = `<img src="${meta.coverDataUrl}" alt="Pochette" style="width:100%;height:100%;object-fit:cover;border-radius:inherit;" />`;
+      coverBox.innerHTML = `<img src="${esc(meta.coverDataUrl)}" alt="Pochette" style="width:100%;height:100%;object-fit:cover;border-radius:inherit;" />`;
     } else {
       coverBox.innerHTML = '🎵';
     }
@@ -524,109 +581,234 @@ export function mountMusicPlayer(
     coverBox.classList.toggle('spinning', playing && vinylSpin);
   }
 
-  function renderTrackList() {
-    const list = $('#muTrackList');
-    const filtered = playlist
+  function visibleTracks() {
+    const q = searchQ.toLowerCase();
+    return playlist
       .map((t, idx) => ({ t, idx, meta: metaMap[t.path] || {} }))
       .filter(({ t, meta }) => {
         if (onlyFavs && !meta.favorite) return false;
-        if (searchQ && !`${t.name} ${meta.title || ''} ${meta.artist || ''} ${meta.album || ''}`.toLowerCase().includes(searchQ.toLowerCase())) return false;
+        if (q && !`${t.name} ${meta.title || ''} ${meta.artist || ''} ${meta.album || ''}`.toLowerCase().includes(q)) return false;
         return true;
       });
+  }
+
+  // Very large libraries are shown in slices: thousands of rows froze the view.
+  const LIST_SLICE = 400;
+  let listMax = LIST_SLICE;
+
+  function renderTrackList() {
+    const list = $('#muTrackList');
+    const filtered = visibleTracks();
     $('#muLibCount').textContent = `${filtered.length} piste${filtered.length > 1 ? 's' : ''}`;
     if (!filtered.length) {
-      list.innerHTML = '<p class="t-muted" style="color:#94a3b8;font-size:0.78rem;">Cliquez sur « Ouvrir musiques » pour charger vos fichiers FLAC, WAV, MP3…</p>';
+      list.innerHTML = `<p class="t-muted" style="color:#94a3b8;font-size:0.78rem;">${playlist.length
+        ? 'Aucune piste ne correspond à ce filtre.'
+        : 'Cliquez sur « Ouvrir musiques » pour charger vos fichiers FLAC, WAV, MP3…'}</p>`;
       return;
     }
-    list.innerHTML = filtered.map(({ t, idx, meta }) => `
+    const max = Math.max(listMax, filtered.findIndex((x) => x.idx === currentIdx) + 20);
+    list.innerHTML = filtered.slice(0, max).map(({ t, idx, meta }) => `
       <button type="button" class="mp-pl-item ${idx === currentIdx ? 'active' : ''}" data-midx="${idx}" title="${esc(t.name)}">
         ${idx === currentIdx ? '▶ ' : ''}${meta.favorite ? '❤️ ' : ''}${esc(meta.title || t.name.replace(/\.[^.]+$/, ''))}
       </button>
-    `).join('');
-    list.querySelectorAll<HTMLButtonElement>('[data-midx]').forEach((b) => {
-      b.addEventListener('click', () => playIndex(Number(b.dataset.midx), crossfadeSec > 0));
+    `).join('') + (filtered.length > max ? `<button type="button" class="t-btn t-btn-sm" data-mmore>Afficher plus (${filtered.length - max} restantes)</button>` : '');
+  }
+  $('#muTrackList').addEventListener('click', (e) => {
+    const el = e.target as HTMLElement;
+    if (el.closest('[data-mmore]')) { listMax += LIST_SLICE; renderTrackList(); return; }
+    const b = el.closest<HTMLElement>('[data-midx]');
+    if (b) playIndex(Number(b.dataset.midx), crossfadeSec > 0);
+  });
+
+  // ---- Remembered list (main window only: a detached player has its own) ----
+  const isMainWindow = !(window as any).__T365_LAUNCH__?.app;
+  let sessionTimer: number | undefined;
+  let resumeAt = 0;
+
+  function saveSession() {
+    if (!isMainWindow) return;
+    window.clearTimeout(sessionTimer);
+    sessionTimer = window.setTimeout(() => {
+      const a = getActiveAudio();
+      rustApi.storeSet('music_session', { playlist, index: currentIdx, at: a.src ? a.currentTime || 0 : resumeAt }).catch(() => {});
+    }, 400);
+  }
+
+  if (isMainWindow) {
+    rustApi.storeGet<{ playlist?: MusicTrackItem[]; index?: number; at?: number } | null>('music_session', null).then((s) => {
+      const items = Array.isArray(s?.playlist) ? s!.playlist.filter((t) => t && typeof t.path === 'string' && typeof t.name === 'string') : [];
+      if (!items.length || playlist.length || playSeq) return; // the user was faster
+      playlist = items;
+      currentIdx = Number.isInteger(s!.index) && s!.index! >= 0 && s!.index! < items.length ? s!.index! : -1;
+      resumeAt = currentIdx >= 0 ? Number(s!.at) || 0 : 0;
+      renderTrackList();
+      updateNowPlayingCard();
+    }).catch(() => {});
+  }
+
+  // ---- Deck switching ----
+  let playSeq = 0;
+  let fadeTimer: number | null = null;
+  let failStreak = 0;
+  let plannedNext: number | null = null;
+  let preloadPath: string | null = null;
+  let preloadReady = false;
+  let shuffleDone = new Set<string>();
+  let shuffleBack: string[] = [];
+
+  /** Forget the chosen next track: the list or the play order has changed. */
+  function resetPlan() { plannedNext = null; preloadPath = null; preloadReady = false; }
+
+  function setDeckLevels() {
+    if (!audioCtx || !deckAGain || !deckBGain) return;
+    const now = audioCtx.currentTime;
+    [deckAGain, deckBGain].forEach((g, i) => {
+      g.gain.cancelScheduledValues(now);
+      g.gain.setValueAtTime((i === 0) === (activeDeck === 'A') ? 1 : 0, now);
     });
   }
 
-  async function playIndex(idx: number, useCrossfade: boolean) {
+  /** Ends a fade at once: outgoing track stopped, current one at full level. */
+  function endFade() {
+    if (fadeTimer !== null) { window.clearTimeout(fadeTimer); fadeTimer = null; }
+    crossfadingNow = false;
+    getInactiveAudio().pause();
+    setDeckLevels();
+  }
+
+  function rampDeck(node: GainNode, dir: 'in' | 'out', now: number, dur: number) {
+    node.gain.cancelScheduledValues(now);
+    node.gain.setValueAtTime(fadeLevel(0, transitionCurve, dir), now);
+    for (let i = 1; i <= 32; i++) node.gain.linearRampToValueAtTime(fadeLevel(i / 32, transitionCurve, dir), now + (dur * i) / 32);
+  }
+
+  function pausePlayback() {
+    endFade();
+    getActiveAudio().pause();
+    syncPlayState();
+  }
+
+  function syncPlayState() {
+    $('#muPlayBtn').textContent = getActiveAudio().paused ? '▶ Lire' : '⏸ Pause';
+    updateNowPlayingCard();
+  }
+
+  async function playIndex(idx: number, useCrossfade: boolean, startAt = 0, goingBack = false) {
     if (idx < 0 || idx >= playlist.length) return;
+    const seq = ++playSeq;
     initAudioGraph();
     if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
 
     const tr = playlist[idx];
-    const url = await rustApi.mediaStreamUrl(tr.path);
-    currentIdx = idx;
-    loopA = null; loopB = null;
-    crossfadingNow = false;
-
-    const curAudio = getActiveAudio();
-    const nxtAudio = getInactiveAudio();
-    const curGain = activeDeck === 'A' ? deckAGain : deckBGain;
-    const nxtGain = activeDeck === 'A' ? deckBGain : deckAGain;
-
-    if (useCrossfade && crossfadeSec > 0 && !curAudio.paused && audioCtx && curGain && nxtGain) {
-      crossfadingNow = true;
-      nxtAudio.src = url;
-      nxtAudio.currentTime = 0;
-      nxtAudio.playbackRate = playbackSpeed;
-      (nxtAudio as any).preservesPitch = preservePitch;
-      await nxtAudio.play().catch(() => {});
-
-      const now = audioCtx.currentTime;
-      const dur = crossfadeSec;
-      curGain.gain.cancelScheduledValues(now);
-      nxtGain.gain.cancelScheduledValues(now);
-      curGain.gain.setValueAtTime(curGain.gain.value, now);
-      nxtGain.gain.setValueAtTime(0.0001, now);
-
-      if (transitionCurve === 'smooth') {
-        curGain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
-        nxtGain.gain.exponentialRampToValueAtTime(1.0, now + dur);
-      } else {
-        curGain.gain.linearRampToValueAtTime(0, now + dur);
-        nxtGain.gain.linearRampToValueAtTime(1, now + dur);
+    const preloaded = preloadReady && preloadPath === tr.path;
+    let url = '';
+    if (!preloaded) {
+      try {
+        url = await rustApi.mediaStreamUrl(tr.path);
+      } catch (err) {
+        if (seq === playSeq) { crossfadingNow = false; showToast(`Impossible d’ouvrir « ${tr.name} » : ${String(err)}`); }
+        return;
       }
-
-      const oldAudio = curAudio;
-      activeDeck = activeDeck === 'A' ? 'B' : 'A';
-      window.setTimeout(() => {
-        oldAudio.pause();
-        oldAudio.currentTime = 0;
-        crossfadingNow = false;
-      }, dur * 1000 + 80);
-    } else {
-      curAudio.pause();
-      nxtAudio.pause();
-      curAudio.src = url;
-      curAudio.currentTime = 0;
-      curAudio.playbackRate = playbackSpeed;
-      (curAudio as any).preservesPitch = preservePitch;
-      if (audioCtx && curGain && nxtGain) {
-        const now = audioCtx.currentTime;
-        curGain.gain.cancelScheduledValues(now);
-        nxtGain.gain.cancelScheduledValues(now);
-        curGain.gain.setValueAtTime(1, now);
-        nxtGain.gain.setValueAtTime(0, now);
-      }
-      await curAudio.play().catch(() => {});
+      if (seq !== playSeq) return; // another track was chosen meanwhile
     }
 
-    $('#muPlayBtn').textContent = '⏸ Pause';
+    endFade();
+    const previous = playlist[currentIdx];
+    if (previous && previous !== tr && !goingBack) { shuffleBack.push(previous.path); if (shuffleBack.length > 500) shuffleBack.shift(); }
+    shuffleDone.add(tr.path);
+    currentIdx = idx;
+    resumeAt = 0;
+    loopA = null; loopB = null;
+    resetPlan();
+
+    const fade = useCrossfade && crossfadeSec > 0 && !getActiveAudio().paused && Boolean(audioCtx && deckAGain && deckBGain);
+    if (fade || preloaded) activeDeck = activeDeck === 'A' ? 'B' : 'A';
+    const deck = getActiveAudio();
+    const old = getInactiveAudio();
+    if (fade) crossfadingNow = true;
+    else { old.pause(); setDeckLevels(); }
+    if (!preloaded) {
+      deck.src = url;
+      deck.currentTime = 0;
+      if (startAt > 0.2) deck.addEventListener('loadedmetadata', () => { if (seq === playSeq) deck.currentTime = startAt; }, { once: true });
+    }
+    applyRate(deck);
     renderTrackList();
     updateNowPlayingCard();
+    saveSession();
+
+    try {
+      await deck.play();
+    } catch {
+      // Unreadable files are reported by the "error" event; anything else just leaves it paused.
+      if (seq === playSeq) { endFade(); syncPlayState(); }
+      return;
+    }
+    if (seq !== playSeq) return;
+    if (fade && !deck.paused) {
+      const now = audioCtx!.currentTime;
+      const dur = crossfadeSec;
+      rampDeck((activeDeck === 'A' ? deckBGain : deckAGain)!, 'out', now, dur);
+      rampDeck((activeDeck === 'A' ? deckAGain : deckBGain)!, 'in', now, dur);
+      fadeTimer = window.setTimeout(() => {
+        fadeTimer = null;
+        crossfadingNow = false;
+        old.pause();
+        old.currentTime = 0;
+      }, dur * 1000 + 80);
+    }
+    syncPlayState();
   }
 
-  function nextIndex(): number {
+  /** manual = the user pressed "next": it must leave the track even when it is repeated. */
+  function nextIndex(manual = false): number {
     if (!playlist.length) return -1;
-    if (repeatMode === 'one') return currentIdx;
+    if (repeatMode === 'one' && !manual) return currentIdx;
+    if (plannedNext !== null && plannedNext < playlist.length) return plannedNext;
+    let n = -1;
     if (shuffle && playlist.length > 1) {
-      let n = currentIdx;
-      while (n === currentIdx) n = Math.floor(Math.random() * playlist.length);
-      return n;
-    }
-    if (currentIdx + 1 < playlist.length) return currentIdx + 1;
-    return repeatMode === 'all' ? 0 : -1;
+      const pool = (all: boolean) => playlist.map((_, i) => i).filter((i) => i !== currentIdx && (all || !shuffleDone.has(playlist[i].path)));
+      let left = pool(false);
+      if (!left.length) {
+        if (repeatMode === 'off' && !manual) return -1; // everything has been played once
+        shuffleDone = new Set();
+        left = pool(true);
+      }
+      n = left[Math.floor(Math.random() * left.length)];
+    } else if (currentIdx + 1 < playlist.length) n = currentIdx + 1;
+    else if (repeatMode !== 'off') n = 0;
+    if (n >= 0) plannedNext = n;
+    return n;
   }
+
+  // Without a crossfade the next file is loaded ahead of time in the idle deck.
+  async function preloadNext() {
+    const nxt = nextIndex();
+    if (nxt < 0 || nxt === currentIdx) return;
+    const path = playlist[nxt].path;
+    const deck = getInactiveAudio();
+    preloadPath = path;
+    const url = await rustApi.mediaStreamUrl(path).catch(() => '');
+    if (!url || preloadPath !== path || deck !== getInactiveAudio() || crossfadingNow) return;
+    deck.preload = 'auto';
+    deck.src = url;
+    deck.load();
+    preloadReady = true;
+  }
+
+  function onTrackError() {
+    const tr = playlist[currentIdx];
+    if (!tr) return;
+    showToast(`« ${tr.name} » ne peut pas être lu : fichier absent, abîmé ou format non pris en charge (WMA…). Essayez de l’ouvrir dans le Lecteur Vidéo.`);
+    failStreak++;
+    syncPlayState();
+    const nxt = failStreak < playlist.length && repeatMode !== 'one' ? nextIndex() : -1;
+    const seq = playSeq;
+    if (nxt >= 0) window.setTimeout(() => { if (seq === playSeq) playIndex(nxt, false); }, 1500);
+  }
+
+  // Off once the mini-player has been closed, until playback starts again.
+  let miniOn = false;
 
   function emitMiniState(active = true) {
     const tr = playlist[currentIdx];
@@ -654,17 +836,23 @@ export function mountMusicPlayer(
     else if (d.cmd === 'detach') {
       const tr = playlist[currentIdx];
       const at = getActiveAudio().currentTime || 0;
-      deckA.pause(); deckB.pause();
-      $('#muPlayBtn').textContent = '▶ Lire';
-      updateNowPlayingCard();
+      pausePlayback();
+      miniOn = false;
       emitMiniState(false);
-      rustApi.openAppWindow('music', tr ? tr.name : 'Musique Hi-Fi', tr ? tr.path : null, at, true).catch(() => {});
+      rustApi.openAppWindow('music', tr ? tr.name : 'Musique Hi-Fi', tr ? tr.path : null, at, true)
+        .catch((err) => showToast(`Fenêtre non ouverte : ${String(err)}`));
     }
-    else if (d.cmd === 'stop') { deckA.pause(); deckB.pause(); $('#muPlayBtn').textContent = '▶ Lire'; updateNowPlayingCard(); emitMiniState(false); }
+    else if (d.cmd === 'stop') { pausePlayback(); miniOn = false; emitMiniState(false); }
   });
 
   function bindDeckEvents(deck: HTMLAudioElement, tag: 'A' | 'B') {
-    deck.addEventListener('play', () => startVisualizer());
+    deck.addEventListener('play', () => { startVisualizer(); if (activeDeck === tag) { miniOn = true; syncPlayState(); } });
+    deck.addEventListener('playing', () => { if (activeDeck === tag) failStreak = 0; });
+    deck.addEventListener('pause', () => { if (activeDeck === tag) { syncPlayState(); saveSession(); } });
+    deck.addEventListener('error', () => {
+      if (activeDeck === tag) { if (deck.src) onTrackError(); }
+      else preloadReady = false;
+    });
     deck.addEventListener('timeupdate', () => {
       if (activeDeck !== tag) return;
       const t = deck.currentTime;
@@ -672,22 +860,28 @@ export function mountMusicPlayer(
       $('#muCurTime').textContent = fmtTime(t);
       $('#muDurTime').textContent = fmtTime(d);
       if (d > 0) $<HTMLInputElement>('#muSeek').value = String(Math.round((t / d) * 1000));
-      emitMiniState(true);
-      if (loopA !== null && loopB !== null && loopB > loopA && t >= loopB) {
-        deck.currentTime = loopA;
-        return;
+      // pause() also fires this event: it must not bring a closed mini-player back.
+      if (miniOn) emitMiniState(true);
+      if (loopA !== null && loopB !== null) {
+        if (t >= loopB) deck.currentTime = loopA;
+        return; // a looped passage never runs into the next track
       }
-      // Trigger seamless crossfade before track end!
-      if (!crossfadingNow && crossfadeSec > 0 && d > crossfadeSec + 2 && (d - t) <= crossfadeSec) {
-        const nxt = nextIndex();
-        if (nxt >= 0) playIndex(nxt, true);
-      }
+      if (deck.paused || crossfadingNow) return;
+      const left = (d - t) / (deck.playbackRate || 1);
+      if (crossfadeSec > 0) {
+        // Trigger seamless crossfade before track end!
+        if (d > crossfadeSec + 2 && left <= crossfadeSec) {
+          const nxt = nextIndex();
+          if (nxt >= 0) { crossfadingNow = true; playIndex(nxt, true); }
+        }
+      } else if (d > 0 && left < 10 && preloadPath === null) preloadNext();
     });
     deck.addEventListener('ended', () => {
-      if (activeDeck !== tag || crossfadingNow) return;
+      if (activeDeck !== tag) return;
+      if (loopA !== null && loopB !== null) { deck.currentTime = loopA; deck.play().catch(() => {}); return; }
       const nxt = nextIndex();
       if (nxt >= 0) playIndex(nxt, false);
-      else { $('#muPlayBtn').textContent = '▶ Lire'; updateNowPlayingCard(); }
+      else syncPlayState();
     });
   }
   bindDeckEvents(deckA, 'A');
@@ -697,22 +891,35 @@ export function mountMusicPlayer(
   new MutationObserver(() => { if (root.classList.contains('active')) startVisualizer(); })
     .observe(root, { attributes: true, attributeFilter: ['class'] });
 
-  async function openAudioPath(filePath: string) {
-    try {
-      const sibs = await rustApi.listSiblingMedia(filePath);
-      const audioFiles = (sibs.files || []).filter((f) => AUDIO_EXTS.includes((f.name.split('.').pop() || '').toLowerCase()));
-      if (audioFiles.length) {
-        playlist = audioFiles;
-        const idx = playlist.findIndex((x) => x.path === filePath);
-        await playIndex(idx >= 0 ? idx : 0, false);
-        return;
-      }
-    } catch {}
-    const name = filePath.split(/[\\/]/).pop() || filePath;
-    if (!playlist.some((x) => x.path === filePath)) {
-      playlist.push({ path: filePath, name, ext: (name.split('.').pop() || '').toLowerCase(), size: 0 });
+  const toItem = (p: string): MusicTrackItem => {
+    const name = p.split(/[\\/]/).pop() || p;
+    return { path: p, name, ext: (name.split('.').pop() || '').toLowerCase(), size: 0 };
+  };
+
+  let launchTimeUsed = false;
+  async function openAudioPath(filePath: string, startAtSec = 0) {
+    // A window detached from the mini-player resumes where the music was.
+    const launch = (window as any).__T365_LAUNCH__ as { media?: string; t?: number } | undefined;
+    if (!startAtSec && !launchTimeUsed && launch?.media === filePath) { startAtSec = Number(launch.t) || 0; launchTimeUsed = true; }
+
+    let idx = playlist.findIndex((x) => x.path === filePath);
+    if (idx < 0) {
+      try {
+        const sibs = await rustApi.listSiblingMedia(filePath);
+        const audioFiles = (sibs.files || []).filter((f) => AUDIO_EXTS.includes((f.name.split('.').pop() || '').toLowerCase()));
+        if (audioFiles.length) {
+          // The folder listing skips some formats (WMA): never play a neighbour instead.
+          if (!audioFiles.some((x) => x.path === filePath)) audioFiles.push(toItem(filePath));
+          playlist = audioFiles.sort(byName);
+          shuffleDone = new Set(); shuffleBack = [];
+          currentIdx = -1;
+        }
+      } catch {}
+      idx = playlist.findIndex((x) => x.path === filePath);
+      if (idx < 0) { playlist.push(toItem(filePath)); idx = playlist.length - 1; }
+      resetPlan();
     }
-    await playIndex(playlist.findIndex((x) => x.path === filePath), false);
+    await playIndex(idx, false, startAtSec);
   }
 
   // UI EVENTS
@@ -722,10 +929,10 @@ export function mountMusicPlayer(
     if (picked.length === 1) {
       await openAudioPath(picked[0]);
     } else {
-      playlist = picked.map((p) => {
-        const name = p.split(/[\\/]/).pop() || p;
-        return { path: p, name, ext: (name.split('.').pop() || '').toLowerCase(), size: 0 };
-      });
+      playlist = picked.map(toItem);
+      shuffleDone = new Set(); shuffleBack = [];
+      currentIdx = -1;
+      resetPlan();
       await playIndex(0, false);
     }
   });
@@ -733,34 +940,43 @@ export function mountMusicPlayer(
   $('#muAddFolderBtn').addEventListener('click', async () => {
     const dir = await rustApi.pickFolder();
     if (!dir) return;
-    const files = await rustApi.listFolderRename(dir, '');
-    const audioFiles = files.filter((f) => AUDIO_EXTS.includes(f.ext.toLowerCase()));
-    if (!audioFiles.length) return showToast('Aucun fichier audio trouvé dans ce dossier.');
-    for (const f of audioFiles) {
-      if (!playlist.some((x) => x.path === f.path)) playlist.push(f);
-    }
+    let files: MusicTrackItem[];
+    try { files = await rustApi.listFolderRename(dir, ''); }
+    catch (err) { return showToast(`Dossier illisible : ${String(err)}`); }
+    const audioFiles = files.filter((f) => AUDIO_EXTS.includes(f.ext.toLowerCase())).sort(byName);
+    if (!audioFiles.length) return showToast('Aucun fichier audio directement dans ce dossier (les sous-dossiers ne sont pas parcourus).');
+    const known = new Set(playlist.map((x) => x.path));
+    const added = audioFiles.filter((f) => !known.has(f.path));
+    playlist = playlist.concat(added);
+    resetPlan();
     renderTrackList();
-    showToast(`${audioFiles.length} piste(s) ajoutée(s) !`);
+    saveSession();
+    showToast(added.length ? `${added.length} piste(s) ajoutée(s) (sous-dossiers non parcourus).` : 'Toutes les pistes de ce dossier sont déjà dans la liste.');
     if (currentIdx < 0) await playIndex(0, false);
   });
 
   $('#muPlayBtn').addEventListener('click', () => {
     const a = getActiveAudio();
-    if (!a.src && playlist.length) { playIndex(0, false); return; }
-    if (!a.src) return;
+    if (!a.src) { if (playlist.length) playIndex(Math.max(0, currentIdx), false, resumeAt); return; }
     if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
-    if (a.paused) { a.play(); $('#muPlayBtn').textContent = '⏸ Pause'; }
-    else { a.pause(); $('#muPlayBtn').textContent = '▶ Lire'; }
-    updateNowPlayingCard();
+    if (a.paused) a.play().catch(() => { showToast('Lecture impossible pour cette piste.'); syncPlayState(); });
+    else pausePlayback();
   });
   $('#muPrevBtn').addEventListener('click', () => {
     const a = getActiveAudio();
     if (a.currentTime > 3) { a.currentTime = 0; return; }
-    if (playlist.length) playIndex((currentIdx - 1 + playlist.length) % playlist.length, crossfadeSec > 0);
+    if (!playlist.length) return;
+    while (shuffle && shuffleBack.length) {
+      const back = shuffleBack.pop();
+      const i = playlist.findIndex((x) => x.path === back);
+      if (i >= 0) { playIndex(i, crossfadeSec > 0, 0, true); return; }
+    }
+    playIndex(currentIdx > 0 ? currentIdx - 1 : playlist.length - 1, crossfadeSec > 0, 0, true);
   });
   $('#muNextBtn').addEventListener('click', () => {
-    const nxt = nextIndex();
+    const nxt = nextIndex(true);
     if (nxt >= 0) playIndex(nxt, crossfadeSec > 0);
+    else if (playlist.length) showToast('Fin de la liste.');
   });
   $('#muSeek').addEventListener('input', (e) => {
     const a = getActiveAudio();
@@ -773,17 +989,25 @@ export function mountMusicPlayer(
   });
   $('#muShufBtn').addEventListener('click', () => {
     shuffle = !shuffle;
+    shuffleDone = new Set(playlist[currentIdx] ? [playlist[currentIdx].path] : []);
+    shuffleBack = [];
+    resetPlan();
     $('#muShufBtn').style.borderColor = shuffle ? '#38bdf8' : '';
     showToast(shuffle ? 'Lecture aléatoire activée.' : 'Lecture aléatoire désactivée.');
   });
   $('#muRepBtn').addEventListener('click', () => {
     repeatMode = repeatMode === 'all' ? 'one' : (repeatMode === 'one' ? 'off' : 'all');
+    resetPlan();
     $('#muRepBtn').textContent = repeatMode === 'all' ? '🔁 Tous' : (repeatMode === 'one' ? '🔂 1 piste' : '➡️ Off');
   });
   $('#muABBtn').addEventListener('click', () => {
     const t = getActiveAudio().currentTime;
     if (loopA === null) { loopA = t; showToast(`Début boucle A : ${fmtTime(t)}`); }
-    else if (loopB === null) { loopB = t; showToast(`Boucle A→B active : ${fmtTime(loopA)} → ${fmtTime(loopB)}`); }
+    else if (loopB === null) {
+      if (Math.abs(t - loopA) < 0.5) return showToast('Passage trop court : avancez dans la piste avant de poser le point B.');
+      [loopA, loopB] = t > loopA ? [loopA, t] : [t, loopA];
+      showToast(`Boucle A→B active : ${fmtTime(loopA)} → ${fmtTime(loopB)}`);
+    }
     else { loopA = null; loopB = null; showToast('Boucle A→B effacée.'); }
   });
 
@@ -793,27 +1017,27 @@ export function mountMusicPlayer(
     if (!tr) return showToast('Ouvrez d’abord une musique.');
     const picked = await rustApi.pickFile([{ name: 'Pochette (JPG, PNG, WebP)', extensions: ['jpg', 'jpeg', 'png', 'webp'] }]);
     if (!picked[0]) return;
-    const f = await rustApi.readFileDirect(picked[0]);
-    const ext = (f.name.split('.').pop() || 'png').toLowerCase();
-    const mime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
-    const dataUrl = `data:${mime};base64,${f.base64}`;
-    metaMap[tr.path] = { ...(metaMap[tr.path] || {}), coverDataUrl: dataUrl };
-    saveMeta();
+    let dataUrl: string;
+    try {
+      const f = await rustApi.readFileDirect(picked[0]);
+      const ext = (f.name.split('.').pop() || 'png').toLowerCase();
+      const mime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
+      dataUrl = await shrinkCover(`data:${mime};base64,${f.base64}`);
+    } catch { return showToast('Cette image ne peut pas être lue.'); }
+    const ok = await updateMeta(tr.path, { coverDataUrl: dataUrl });
     updateNowPlayingCard();
-    showToast('Pochette d’album enregistrée !');
+    if (ok) showToast('Pochette d’album enregistrée !');
   });
 
   $('#muFavBtn').addEventListener('click', () => {
     const tr = playlist[currentIdx];
     if (!tr) return;
-    const cur = metaMap[tr.path] || {};
-    metaMap[tr.path] = { ...cur, favorite: !cur.favorite };
-    saveMeta();
+    updateMeta(tr.path, { favorite: !metaMap[tr.path]?.favorite });
     updateNowPlayingCard();
     renderTrackList();
   });
 
-  $('#muEditMetaBtn').addEventListener('click', () => {
+  $('#muEditMetaBtn').addEventListener('click', async () => {
     const tr = playlist[currentIdx];
     if (!tr) return;
     const cur = metaMap[tr.path] || {};
@@ -821,15 +1045,36 @@ export function mountMusicPlayer(
     if (title === null) return;
     const artist = prompt('Artiste :', cur.artist || '') ?? cur.artist;
     const album = prompt('Album :', cur.album || '') ?? cur.album;
-    metaMap[tr.path] = { ...cur, title: title.trim(), artist: (artist || '').trim(), album: (album || '').trim() };
-    saveMeta();
+    const saved = updateMeta(tr.path, { title: title.trim(), artist: (artist || '').trim(), album: (album || '').trim() });
     updateNowPlayingCard();
     renderTrackList();
+    if (await saved) showToast('Infos enregistrées dans Toolityy. Le fichier lui-même se modifie avec « Tags ID3 ».');
   });
 
-  $('#muSearch').addEventListener('input', (e) => { searchQ = (e.target as HTMLInputElement).value; renderTrackList(); });
+  let searchTimer: number | undefined;
+  $('#muSearch').addEventListener('input', (e) => {
+    searchQ = (e.target as HTMLInputElement).value;
+    listMax = LIST_SLICE;
+    window.clearTimeout(searchTimer);
+    searchTimer = window.setTimeout(renderTrackList, 120);
+  });
   $('#muFavFilter').addEventListener('click', () => { onlyFavs = !onlyFavs; $('#muFavFilter').style.borderColor = onlyFavs ? '#ef4444' : ''; renderTrackList(); });
-  $('#muClearPl').addEventListener('click', () => { playlist = []; currentIdx = -1; deckA.pause(); deckB.pause(); renderTrackList(); updateNowPlayingCard(); });
+  $('#muClearPl').addEventListener('click', () => {
+    playSeq++; // drops a track still being opened
+    playlist = []; currentIdx = -1; resumeAt = 0; listMax = LIST_SLICE;
+    shuffleDone = new Set(); shuffleBack = [];
+    loopA = null; loopB = null;
+    resetPlan();
+    pausePlayback();
+    [deckA, deckB].forEach((d) => { d.removeAttribute('src'); d.load(); });
+    miniOn = false;
+    emitMiniState(false);
+    $('#muCurTime').textContent = '00:00'; $('#muDurTime').textContent = '00:00';
+    $<HTMLInputElement>('#muSeek').value = '0';
+    renderTrackList();
+    syncPlayState();
+    saveSession();
+  });
   $('#muSpinChk').addEventListener('change', (e) => { vinylSpin = (e.target as HTMLInputElement).checked; updateNowPlayingCard(); });
   $('#muId3Btn').addEventListener('click', () => openInToolbox('exif'));
 
@@ -890,12 +1135,15 @@ export function mountMusicPlayer(
   // Transitions & Crossfade wiring
   $('#muXfRange').addEventListener('input', (e) => {
     crossfadeSec = Number((e.target as HTMLInputElement).value);
-    $('#muXfLbl').textContent = crossfadeSec === 0 ? '0 s (Gapless)' : `${crossfadeSec} s`;
+    resetPlan();
+    $('#muXfLbl').textContent = crossfadeSec === 0 ? '0 s (direct)' : `${crossfadeSec} s`;
   });
   $('#muXfCurve').addEventListener('change', (e) => { transitionCurve = (e.target as HTMLSelectElement).value as any; });
   $('#muTestFadeBtn').addEventListener('click', () => {
-    const nxt = nextIndex();
-    if (nxt < 0) return showToast('Chargez au moins 2 pistes pour tester la transition.');
+    if (playlist.length < 2) return showToast('Chargez au moins 2 pistes pour tester la transition.');
+    if (crossfadeSec > 0 && getActiveAudio().paused) return showToast('Lancez d’abord la lecture : le fondu mélange la piste en cours et la suivante.');
+    const nxt = nextIndex(true);
+    if (nxt < 0) return showToast('Fin de la liste : aucune piste suivante.');
     playIndex(nxt, true);
   });
 
@@ -930,29 +1178,36 @@ export function mountMusicPlayer(
   // Purist Bypass toggle
   $('#muBypassBtn').addEventListener('click', () => {
     puristBypass = !puristBypass;
-    $('#muBypassBtn').textContent = puristBypass ? '💎 Mode Puriste : BIT-PERFECT' : '✨ Puriste : DSP actif';
+    $('#muBypassBtn').textContent = puristBypass ? '💎 Mode Puriste : sans effets' : '✨ Puriste : DSP actif';
     $('#muBypassBtn').style.borderColor = puristBypass ? '#10b981' : '';
     applyDspSettings();
     updateNowPlayingCard();
-    showToast(puristBypass ? 'Mode Puriste activé : signal audio 100 % brut sans traitement.' : 'Égaliseur et effets DSP réactivés.');
+    showToast(puristBypass ? 'Mode Puriste activé : égaliseur, effets et vitesse coupés (le volume reste actif).' : 'Égaliseur et effets DSP réactivés.');
   });
 
   // Sleep timer
   $('#muSleepSel').addEventListener('change', (e) => {
     if (sleepTimerId) { window.clearTimeout(sleepTimerId); sleepTimerId = null; }
+    applyDspSettings(); // gives the volume back if the final fade had started
     const mins = Number((e.target as HTMLSelectElement).value);
     if (mins <= 0) { showToast('Minuterie de sommeil désactivée.'); return; }
-    sleepEndTs = Date.now() + mins * 60 * 1000;
     showToast(`La musique s’arrêtera en douceur dans ${mins} minutes.`);
+    const FADE_SEC = 8;
+    const finish = () => {
+      sleepTimerId = null;
+      pausePlayback();
+      applyDspSettings();
+      $<HTMLSelectElement>('#muSleepSel').value = '0';
+      showToast('⏱ Minuterie terminée — lecture mise en pause.');
+    };
     sleepTimerId = window.setTimeout(() => {
-      if (Date.now() >= sleepEndTs - 500) {
-        deckA.pause(); deckB.pause();
-        $('#muPlayBtn').textContent = '▶ Lire';
-        $<HTMLSelectElement>('#muSleepSel').value = '0';
-        updateNowPlayingCard();
-        showToast('⏱ Minuterie terminée — lecture mise en pause.');
-      }
-    }, mins * 60 * 1000);
+      if (!masterGain || !audioCtx || getActiveAudio().paused) return finish();
+      const now = audioCtx.currentTime;
+      masterGain.gain.cancelScheduledValues(now);
+      masterGain.gain.setValueAtTime(masterVolPct / 100, now);
+      masterGain.gain.linearRampToValueAtTime(0, now + FADE_SEC);
+      sleepTimerId = window.setTimeout(finish, FADE_SEC * 1000);
+    }, mins * 60 * 1000 - FADE_SEC * 1000);
   });
 
   return { openAudioPath };

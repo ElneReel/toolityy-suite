@@ -1,4 +1,4 @@
-import type { ClipKeyframe, SpeedRampKind, TransitionKind, VideoMaskKind, VideoVfxKind } from '../utils/projectFormat';
+import type { ClipKeyframe, SerializedVideoClip, SpeedRampKind, TransitionKind, VideoMaskKind, VideoVfxKind } from '../utils/projectFormat';
 
 export interface VideoLutPreset {
   id: string;
@@ -139,6 +139,147 @@ export function evaluateSpeedRamp(
   return localTimeSec * spd;
 }
 
+/** Instantaneous playback rate of a speed curve, within what a media element accepts. */
+export function speedRampRate(speed: number, ramp: SpeedRampKind | undefined, localTimeSec: number, durationSec: number): number {
+  const h = 0.02;
+  const t = Math.max(0, Math.min(Math.max(0, durationSec - h), localTimeSec));
+  const rate = (evaluateSpeedRamp(speed, ramp, t + h, durationSec) - evaluateSpeedRamp(speed, ramp, t, durationSec)) / h;
+  return Math.max(0.0625, Math.min(16, rate));
+}
+
+const usesSourceTime = (c: { mediaType: string }) => c.mediaType === 'video' || c.mediaType === 'audio';
+
+/** End of the last clip: the exact length of the edit (and of the export). */
+export function getContentEnd(clips: { startSec: number; durationSec: number }[]): number {
+  return clips.reduce((m, c) => Math.max(m, c.startSec + c.durationSec), 0);
+}
+
+/** Longest duration a clip may have before its source runs out. */
+export function maxClipDuration(c: { mediaType: string; inOffsetSec: number; speed: number }, mediaDurSec: number): number {
+  if (!usesSourceTime(c) || !Number.isFinite(mediaDurSec) || mediaDurSec <= 0) return Infinity;
+  return Math.max(0.05, (mediaDurSec - c.inOffsetSec) / Math.max(0.1, c.speed));
+}
+
+/** Multiplier (0..1) of the fade in / fade out, for the picture and the sound. */
+export function fadeLevel(c: { fadeInSec: number; fadeOutSec: number; durationSec: number }, localT: number): number {
+  let k = 1;
+  if (c.fadeInSec > 0 && localT < c.fadeInSec) k *= Math.max(0, localT / c.fadeInSec);
+  if (c.fadeOutSec > 0 && c.durationSec - localT < c.fadeOutSec) k *= Math.max(0, (c.durationSec - localT) / c.fadeOutSec);
+  return k;
+}
+
+const shiftKeyframes = (kfs: ClipKeyframe[] | undefined, delta: number) =>
+  kfs?.map((k) => ({ ...k, timeOffsetSec: k.timeOffsetSec + delta }));
+
+/**
+ * Changes to apply to a clip cut at `cut` seconds from its start, and the fields of the second half.
+ * Keyframes outside a half are kept: they still shape the curve inside it.
+ */
+export function splitClip(c: SerializedVideoClip, cut: number): { first: Partial<SerializedVideoClip>; second: Partial<SerializedVideoClip> } {
+  const rest = c.durationSec - cut;
+  const used = evaluateSpeedRamp(c.speed, c.speedRamp, cut, c.durationSec);
+  const total = evaluateSpeedRamp(c.speed, c.speedRamp, c.durationSec, c.durationSec);
+  const ramped = Boolean(c.speedRamp && c.speedRamp !== 'flat');
+  const first: Partial<SerializedVideoClip> = { durationSec: cut, fadeOutSec: 0 };
+  const second: Partial<SerializedVideoClip> = {
+    startSec: c.startSec + cut, durationSec: rest, fadeInSec: 0, transitionIn: 'none',
+    inOffsetSec: usesSourceTime(c) ? c.inOffsetSec + used : c.inOffsetSec,
+    keyframes: shiftKeyframes(c.keyframes, -cut)
+  };
+  if (ramped) {
+    // A curve cannot be cut in two: each half keeps its own images at their average speed.
+    first.speedRamp = 'flat'; first.speed = used / cut;
+    second.speedRamp = 'flat'; second.speed = (total - used) / rest;
+  }
+  return { first, second };
+}
+
+/** Moves the left edge of a clip; the right edge and the images under it stay in place. */
+export function trimClipStart(c: SerializedVideoClip, wantedStart: number, minDur = 0.2): Partial<SerializedVideoClip> {
+  const end = c.startSec + c.durationSec;
+  const src = usesSourceTime(c);
+  const lowest = src ? Math.max(0, c.startSec - c.inOffsetSec / Math.max(0.1, c.speed)) : 0;
+  const startSec = Math.max(lowest, Math.min(end - minDur, wantedStart));
+  const delta = startSec - c.startSec;
+  return {
+    startSec, durationSec: end - startSec,
+    inOffsetSec: src ? Math.max(0, c.inOffsetSec + delta * c.speed) : c.inOffsetSec,
+    keyframes: shiftKeyframes(c.keyframes, -delta)
+  };
+}
+
+/** Converts segments given in source time into pieces of the clip (trim and speed included). */
+export function mapSourceSegments(
+  c: { startSec: number; durationSec: number; inOffsetSec: number; speed: number },
+  segs: { start_sec: number; end_sec: number }[]
+): { startSec: number; durationSec: number; inOffsetSec: number }[] {
+  const spd = Math.max(0.1, c.speed), srcEnd = c.inOffsetSec + c.durationSec * spd;
+  const out: { startSec: number; durationSec: number; inOffsetSec: number }[] = [];
+  for (const s of segs) {
+    const a = Math.max(c.inOffsetSec, s.start_sec), b = Math.min(srcEnd, s.end_sec);
+    if (b - a < 0.05) continue;
+    out.push({ startSec: c.startSec + (a - c.inOffsetSec) / spd, durationSec: (b - a) / spd, inOffsetSec: a });
+  }
+  return out;
+}
+
+/** Adds or updates the keyframe at `t`, starting from the values currently shown there. */
+export function upsertKeyframe(kfs: ClipKeyframe[] | undefined, t: number, patch: Partial<InterpolatedTransform>, defaults: InterpolatedTransform): ClipKeyframe[] {
+  const off = Math.round(t * 100) / 100;
+  const cur = evaluateKeyframes(kfs, off, defaults);
+  return (kfs || []).filter((k) => Math.abs(k.timeOffsetSec - off) > 0.05).concat({ timeOffsetSec: off, ...cur, ...patch });
+}
+
+/** How much offsets must grow so that they stay on the same spot of the picture after a format change. */
+export function offsetScaleForResize(oldW: number, oldH: number, newW: number, newH: number, mediaW = 16, mediaH = 9): number {
+  return Math.min(newW / mediaW, newH / mediaH) / Math.min(oldW / mediaW, oldH / mediaH);
+}
+
+/**
+ * Splits a text into lines that fit `maxW`; the size is reduced only if a word is too wide or if there are too many lines.
+ * `measure` gives the width at `baseSize`.
+ */
+export function layoutSubtitle(text: string, baseSize: number, maxW: number, maxLines: number, measure: (s: string) => number): { size: number; lines: string[][] } {
+  const paragraphs = text.split('\n').map((p) => p.split(/\s+/).filter(Boolean)).filter((p) => p.length);
+  const limit = Math.max(maxLines, paragraphs.length);
+  let size = baseSize;
+  for (;;) {
+    const room = (maxW * baseSize) / size;
+    const lines: string[][] = [];
+    let tooWide = false;
+    for (const words of paragraphs) {
+      let line: string[] = [];
+      for (const w of words) {
+        if (line.length && measure([...line, w].join(' ')) > room) { lines.push(line); line = []; }
+        line.push(w);
+        if (line.length === 1 && measure(w) > room) tooWide = true;
+      }
+      if (line.length) lines.push(line);
+    }
+    if ((!tooWide && lines.length <= limit) || size <= baseSize * 0.3) return { size: Math.round(size), lines };
+    size *= 0.92;
+  }
+}
+
+/** Checks the path chosen for an export: known extension, and never a file used by the edit. */
+export function planExport(outPath: string, sourcePaths: (string | undefined)[]): { path: string; ext: string; error?: string } {
+  const name = outPath.split(/[\\/]/).pop() || '';
+  const found = /\.([a-z0-9]+)$/i.exec(name)?.[1].toLowerCase() || '';
+  const known = ['mp4', 'webm', 'gif', 'mp3', 'wav'].includes(found);
+  const path = known ? outPath : `${outPath}.mp4`;
+  const norm = (p: string) => p.replace(/\//g, '\\').toLowerCase();
+  const clash = sourcePaths.some((s) => s && norm(s) === norm(path));
+  return {
+    path, ext: known ? found : 'mp4',
+    error: clash ? 'Ce fichier est utilisé dans le montage : choisissez un autre nom pour ne pas l’écraser.' : undefined
+  };
+}
+
+/** File name without the characters Windows refuses. */
+export function safeFileName(name: string, fallback = 'Mon montage'): string {
+  return name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '-').replace(/[. ]+$/, '').trim() || fallback;
+}
+
 export interface TransitionFrameState {
   alphaMul: number;
   offsetX: number;
@@ -193,9 +334,12 @@ export function applyChromaKeyBuffer(
   const kr = (n >> 16) & 255, kg = (n >> 8) & 255, kb = n & 255;
   const maxDist = Math.max(15, tolerance * 2.6);
   const feather = maxDist * 1.25;
+  const featherSq = feather * feather;
   for (let i = 0; i < data.length; i += 4) {
-    const r = data[i], g = data[i + 1], b = data[i + 2];
-    const dist = Math.hypot(r - kr, g - kg, b - kb);
+    const dr = data[i] - kr, dg = data[i + 1] - kg, db = data[i + 2] - kb;
+    const sq = dr * dr + dg * dg + db * db;
+    if (sq >= featherSq) continue;
+    const dist = Math.sqrt(sq);
     if (dist < maxDist) {
       data[i + 3] = 0;
     } else if (dist < feather) {

@@ -40,6 +40,330 @@
     }));
   }
 
+  // =======================================================================
+  // PAGE GEOMETRY
+  // Items live in "display space": normalized 0..1, origin at the top-left of
+  // the page as shown (cropped + rotated). PDF space is the unrotated page box.
+  // =======================================================================
+  function normRot(r) {
+    return ((Math.round((Number(r) || 0) / 90) * 90) % 360 + 360) % 360;
+  }
+
+  // Visible box of a pdf-lib page: CropBox clipped to MediaBox, as pdf.js shows it.
+  function pageViewBox(page) {
+    const norm = (b) => ({
+      x: Math.min(b.x, b.x + b.width), y: Math.min(b.y, b.y + b.height),
+      width: Math.abs(b.width), height: Math.abs(b.height)
+    });
+    const m = norm(page.getMediaBox());
+    let c = m;
+    try { c = norm(page.getCropBox()); } catch {}
+    const x = Math.max(m.x, c.x);
+    const y = Math.max(m.y, c.y);
+    const width = Math.min(m.x + m.width, c.x + c.width) - x;
+    const height = Math.min(m.y + m.height, c.y + c.height) - y;
+    return width > 0 && height > 0 ? { x, y, width, height } : m;
+  }
+
+  function displayPointToPage(u, v, rot, box) {
+    const [fx, fy] = rot === 90 ? [v, u] : rot === 180 ? [1 - u, v] : rot === 270 ? [1 - v, 1 - u] : [u, 1 - v];
+    return { x: box.x + fx * box.width, y: box.y + fy * box.height };
+  }
+
+  function displayRectToPage(r, rot, box) {
+    const a = displayPointToPage(r.x, r.y, rot, box);
+    const b = displayPointToPage(r.x + r.w, r.y + r.h, rot, box);
+    return { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), width: Math.abs(a.x - b.x), height: Math.abs(a.y - b.y) };
+  }
+
+  // Normalized bounding box of an item, its own rotation included.
+  function itemCoverBox(it, W, H) {
+    const w = Math.abs(it.w || 0) * W;
+    const h = Math.abs(it.h || 0) * H;
+    const cx = (it.x + (it.w || 0) / 2) * W;
+    const cy = (it.y + (it.h || 0) / 2) * H;
+    const a = ((it.rotDeg || 0) * Math.PI) / 180;
+    const bw = Math.abs(Math.cos(a)) * w + Math.abs(Math.sin(a)) * h;
+    const bh = Math.abs(Math.sin(a)) * w + Math.abs(Math.cos(a)) * h;
+    return { x: (cx - bw / 2) / W, y: (cy - bh / 2) / H, w: bw / W, h: bh / H };
+  }
+
+  // How a text box is hidden by the masks above it: 'redacted' | 'masked' | ''.
+  function hiddenBy(box, masks) {
+    let state = '';
+    for (const m of masks) {
+      const ox = Math.min(box.x + box.w, m.x + m.w) - Math.max(box.x, m.x);
+      const oy = Math.min(box.y + box.h, m.y + m.h) - Math.max(box.y, m.y);
+      if (ox <= 0 || oy <= 0) continue;
+      // A redaction touching a run hides the whole run: glyph positions inside
+      // it are unknown, so keeping a part could leak the redacted word.
+      if (m.type === 'blackout' && oy >= box.h * 0.25) return 'redacted';
+      if (m.type === 'whiteout' && ox * oy >= box.w * box.h * 0.5) state = 'masked';
+    }
+    return state;
+  }
+
+  function normalizeUrl(raw) {
+    const u = String(raw || '').trim();
+    return /^(https?:\/\/|ftp:\/\/|mailto:|tel:)/i.test(u) ? u : `https://${u}`;
+  }
+
+  // pdf.js text item -> normalized display box, whatever the text direction.
+  function textItemBox(item, vp) {
+    const tx = window.pdfjsLib.Util.transform(vp.transform, item.transform);
+    const fh = Math.hypot(tx[2], tx[3]) || 12;
+    const bl = Math.hypot(tx[0], tx[1]) || 1;
+    const len = (item.width || 10) * vp.scale;
+    const ux = (tx[0] / bl) * len;
+    const uy = (tx[1] / bl) * len;
+    const xs = [], ys = [];
+    for (const k of [-0.27, 0.9]) {
+      xs.push(tx[4] + tx[2] * k, tx[4] + tx[2] * k + ux);
+      ys.push(tx[5] + tx[3] * k, tx[5] + tx[3] * k + uy);
+    }
+    const x1 = Math.max(0, Math.min(...xs) / vp.width);
+    const y1 = Math.max(0, Math.min(...ys) / vp.height);
+    return {
+      str: item.str,
+      eol: !!item.hasEOL,
+      x: x1,
+      y: y1,
+      w: Math.min(1, Math.max(0.004, Math.max(...xs) / vp.width - x1)),
+      h: Math.min(1, Math.max(0.004, Math.max(...ys) / vp.height - y1)),
+      fontSizeNorm: fh / vp.width
+    };
+  }
+
+  // =======================================================================
+  // PDF-LIB OUTPUT HELPERS
+  // =======================================================================
+  function eachPageDict(page, fn) {
+    const L = window.PDFLib;
+    const annots = page.node.Annots();
+    if (!annots) return;
+    for (let i = annots.size() - 1; i >= 0; i--) {
+      const d = annots.lookup(i);
+      if (d instanceof L.PDFDict) fn(d, annots.get(i), i, annots);
+    }
+  }
+
+  // Some producers share one Resources dict between all pages: keeping it whole
+  // would carry the images of removed / redacted pages into the output.
+  function pruneUnusedXObjects(doc, page) {
+    const L = window.PDFLib;
+    const N = (s) => L.PDFName.of(s);
+    const res = page.node.Resources();
+    const xobj = res && res.lookup(N('XObject'));
+    if (!(xobj instanceof L.PDFDict) || !xobj.keys().length) return;
+    const contents = page.node.Contents();
+    const streams = contents instanceof L.PDFArray
+      ? Array.from({ length: contents.size() }, (_, i) => contents.lookup(i))
+      : [contents].filter(Boolean);
+    const used = new Set();
+    const collect = (st) => {
+      if (!(st instanceof L.PDFRawStream)) return false;
+      const bytes = L.decodePDFRawStream(st).decode();
+      let txt = '';
+      for (let i = 0; i < bytes.length; i += 32768) txt += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768));
+      for (const m of txt.matchAll(/\/([^\s/<>[\](){}%]+)/g)) used.add(m[1].replace(/#([0-9a-f]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16))));
+      return true;
+    };
+    try {
+      if (!streams.every(collect)) return;
+      const keep = xobj.keys().filter((k) => used.has(k.decodeText()));
+      // Old-style forms without own Resources read the page's: leave those alone.
+      for (const k of keep) {
+        const x = xobj.lookup(k);
+        if (x instanceof L.PDFStream && x.dict.lookup(N('Subtype')) === N('Form') && !x.dict.has(N('Resources'))) return;
+      }
+      if (keep.length === xobj.keys().length) return;
+      const newX = doc.context.obj({});
+      keep.forEach((k) => newX.set(k, xobj.get(k)));
+      const newRes = res.clone(doc.context);
+      newRes.set(N('XObject'), newX);
+      page.node.set(N('Resources'), newRes);
+    } catch {}
+  }
+
+  // Like PDFDocument.copyPages(), which copies a page again each time a link or a
+  // widget points at it. Here the new references are known from the start, so they
+  // lead to the real page. pageRefs remembers them between two calls.
+  async function copyPagesLinked(outDoc, srcDoc, idxs, pageRefs) {
+    const L = window.PDFLib;
+    await srcDoc.flush();
+    const srcPages = srcDoc.getPages();
+    const copier = L.PDFObjectCopier.for(srcDoc.context, outDoc.context);
+    const refs = idxs.map(() => outDoc.context.nextRef());
+    pageRefs.forEach((ref, i) => copier.traversedObjects.set(srcPages[i].ref, ref));
+    idxs.forEach((i, k) => {
+      copier.traversedObjects.set(srcPages[i].ref, refs[k]);
+      if (!pageRefs.has(i)) pageRefs.set(i, refs[k]);
+    });
+    return idxs.map((i, k) => {
+      const node = copier.copy(srcPages[i].node);
+      outDoc.context.assign(refs[k], node);
+      return L.PDFPage.of(node, refs[k], outDoc);
+    });
+  }
+
+  // pdf-lib writes every object it holds, referenced or not: drop the orphans
+  // (widgets of redacted pages, replaced resources...) so nothing leaks.
+  function dropUnreachable(ctx) {
+    const L = window.PDFLib;
+    const seen = new Set();
+    const stack = [ctx.trailerInfo.Root, ctx.trailerInfo.Info];
+    while (stack.length) {
+      const o = stack.pop();
+      if (o instanceof L.PDFRef) {
+        if (seen.has(o)) continue;
+        seen.add(o);
+        stack.push(ctx.lookup(o));
+      } else if (o instanceof L.PDFDict) {
+        for (const [, v] of o.entries()) stack.push(v);
+      } else if (o instanceof L.PDFArray) {
+        for (let i = 0; i < o.size(); i++) stack.push(o.get(i));
+      } else if (o instanceof L.PDFStream) {
+        stack.push(o.dict);
+      }
+    }
+    for (const [ref] of ctx.enumerateIndirectObjects()) if (!seen.has(ref)) ctx.delete(ref);
+  }
+
+  // Page widgets are copied without the document's AcroForm: register their root
+  // fields again, otherwise the exported form can no longer be filled in.
+  function rebuildAcroForm(outDoc, srcDocs, usedNames) {
+    const L = window.PDFLib;
+    const N = (s) => L.PDFName.of(s);
+    const ctx = outDoc.context;
+    const kept = new Set();
+    const roots = new Set();
+    let signatures = 0;
+    for (const page of outDoc.getPages()) {
+      eachPageDict(page, (d, ref) => {
+        if (d.lookup(N('Subtype')) !== N('Widget') || !(ref instanceof L.PDFRef)) return;
+        let ft = null, cur = d, rootRef = ref;
+        for (let depth = 0; cur && depth < 40; depth++) {
+          ft = ft || cur.lookup(N('FT'));
+          const parent = cur.get(N('Parent'));
+          if (!(parent instanceof L.PDFRef) || !(ctx.lookup(parent) instanceof L.PDFDict)) break;
+          rootRef = parent;
+          cur = ctx.lookup(parent);
+        }
+        if (ft === N('Sig')) {
+          // A rewritten file cannot keep a valid digital signature.
+          if (d.has(N('V')) || cur.has(N('V'))) signatures++;
+          d.delete(N('V'));
+          return;
+        }
+        if (!ft) return;
+        kept.add(ref);
+        roots.add(rootRef);
+      });
+    }
+    if (!roots.size) return signatures;
+
+    const prune = (ref) => {
+      const d = ctx.lookup(ref);
+      if (!(d instanceof L.PDFDict)) return false;
+      const kids = d.lookup(N('Kids'));
+      if (!(kids instanceof L.PDFArray)) return kept.has(ref);
+      for (let i = kids.size() - 1; i >= 0; i--) if (!prune(kids.get(i))) kids.remove(i);
+      return kids.size() > 0;
+    };
+    const form = outDoc.getForm().acroForm;
+    for (const ref of roots) {
+      prune(ref);
+      const d = ctx.lookup(ref);
+      const t = d.lookup(N('T'));
+      const base = t && t.decodeText ? t.decodeText() : 'champ';
+      let name = base;
+      for (let k = 2; usedNames.has(name); k++) name = `${base}_${k}`;
+      if (name !== base || !t) d.set(N('T'), L.PDFHexString.fromText(name));
+      usedNames.add(name);
+      form.addField(ref);
+    }
+    // Default resources (fonts) and appearance used by the fields.
+    for (const src of srcDocs) {
+      const af = src.catalog.lookup(N('AcroForm'));
+      if (!(af instanceof L.PDFDict)) continue;
+      const copier = L.PDFObjectCopier.for(src.context, ctx);
+      for (const key of ['DA', 'Q', 'NeedAppearances']) {
+        const v = af.lookup(N(key));
+        if (v && !form.dict.has(N(key))) form.dict.set(N(key), copier.copy(v));
+      }
+      const dr = af.lookup(N('DR'));
+      if (!(dr instanceof L.PDFDict)) continue;
+      const newDr = copier.copy(dr);
+      const curDr = form.dict.lookup(N('DR'));
+      if (!(curDr instanceof L.PDFDict)) { form.dict.set(N('DR'), newDr); continue; }
+      const from = newDr.lookup(N('Font'));
+      if (!(from instanceof L.PDFDict)) continue;
+      const to = curDr.lookup(N('Font'));
+      if (!(to instanceof L.PDFDict)) { curDr.set(N('Font'), from); continue; }
+      for (const [k, v] of from.entries()) if (!to.has(k)) to.set(k, v);
+    }
+    return signatures;
+  }
+
+  // Fit a page into a paper size by changing its frame, not by redrawing it:
+  // rotation, links and form fields survive.
+  function fitPageToPaper(page, rot, paper) {
+    const L = window.PDFLib;
+    const N = (s) => L.PDFName.of(s);
+    const box = pageViewBox(page);
+    const swapped = rot === 90 || rot === 270;
+    const frameW = swapped ? paper[1] : paper[0];
+    const frameH = swapped ? paper[0] : paper[1];
+    const s = Math.min(frameW / box.width, frameH / box.height);
+    const tx = (frameW - box.width * s) / 2 - box.x * s;
+    const ty = (frameH - box.height * s) / 2 - box.y * s;
+    const ctx = page.doc.context;
+    page.node.normalize();
+    page.node.wrapContentStreams(
+      ctx.register(ctx.contentStream([
+        L.pushGraphicsState(),
+        L.concatTransformationMatrix(s, 0, 0, s, tx, ty),
+        L.rectangle(box.x, box.y, box.width, box.height),
+        L.clip(),
+        L.endPath()
+      ])),
+      ctx.register(ctx.contentStream([L.popGraphicsState()]))
+    );
+    const mapPairs = (arr) => {
+      for (let i = 0; i < arr.size(); i++) {
+        const v = arr.lookup(i);
+        if (v instanceof L.PDFArray) mapPairs(v);
+        else if (v instanceof L.PDFNumber) arr.set(i, L.PDFNumber.of(v.asNumber() * s + (i % 2 ? ty : tx)));
+      }
+    };
+    eachPageDict(page, (d) => {
+      for (const key of ['Rect', 'QuadPoints', 'Vertices', 'L', 'InkList', 'CL']) {
+        const arr = d.lookup(N(key));
+        if (arr instanceof L.PDFArray) mapPairs(arr);
+      }
+    });
+    page.setMediaBox(0, 0, frameW, frameH);
+    page.setCropBox(0, 0, frameW, frameH);
+    ['BleedBox', 'TrimBox', 'ArtBox'].forEach((k) => page.node.delete(N(k)));
+  }
+
+  function sanitizeOutput(outDoc) {
+    const L = window.PDFLib;
+    const N = (s) => L.PDFName.of(s);
+    const ctx = outDoc.context;
+    ctx.trailerInfo.Info = undefined;
+    const clean = (o) => {
+      if (o instanceof L.PDFStream) o = o.dict;
+      if (o instanceof L.PDFArray) { for (let i = 0; i < o.size(); i++) clean(o.get(i)); return; }
+      if (!(o instanceof L.PDFDict)) return;
+      ['Metadata', 'PieceInfo', 'LastModified'].forEach((k) => o.delete(N(k)));
+      const sub = o.lookup(N('Subtype'));
+      if (o.has(N('Rect')) && sub && sub !== N('Widget')) ['T', 'M', 'CreationDate', 'NM'].forEach((k) => o.delete(N(k)));
+      for (const [, v] of o.entries()) if (!(v instanceof L.PDFRef)) clean(v);
+    };
+    for (const [, obj] of ctx.enumerateIndirectObjects()) clean(obj);
+  }
+
   window.renderPdfStudioPro = function renderPdfStudioPro(root, helpers) {
     const { $, $$, showToast, downloadBlob, incrementProcessed, bindDropzone } = helpers;
 
@@ -52,10 +376,11 @@
 
     root.innerHTML = `
       <div id="psUploadWrap">
+        <button type="button" class="btn btn-sm" id="psBackToDocBtn" style="display:none;margin-bottom:10px;">↩ Revenir au document en cours</button>
         <div class="dropzone" id="psDrop" style="padding:44px 24px;">
           <input type="file" id="psInput" accept="application/pdf,image/*,.txt,.md" multiple />
           <div class="dropzone-title" style="font-size:1.18rem;">Ouvrir un PDF, des Images ou du Texte dans le Studio Pro</div>
-          <div class="dropzone-sub">Interface façon Google Docs + puissance Adobe Pro : édition texte, tableaux, paraphe multi-pages, AcroForm, liens, OCR local, biffure 200 DPI, Bates &amp; 11 formats d’export — 100 % hors-ligne</div>
+          <div class="dropzone-sub">Interface façon Google Docs + puissance Adobe Pro : édition texte, tableaux, paraphe multi-pages, AcroForm, liens, biffure 200 DPI, Bates &amp; exports multi-formats — vos fichiers restent sur cet appareil</div>
         </div>
 
         <div class="gdoc-templates-wrap">
@@ -188,7 +513,7 @@
                 <div class="gdoc-menu">
                   <button type="button" class="gdoc-menu-trigger">Outils Pro</button>
                   <div class="gdoc-menu-dropdown">
-                    <button type="button" class="gdoc-menu-item" data-menu-act="tab-pro-ocr"><span>🔍 OCR Local (Scan → Texte)</span></button>
+                    <button type="button" class="gdoc-menu-item" data-menu-act="tab-pro-ocr"><span>🔍 OCR (Scan → Texte)</span></button>
                     <button type="button" class="gdoc-menu-item" data-menu-act="tab-pro"><span>✂ Fractionner / Extraire pages</span></button>
                     <button type="button" class="gdoc-menu-item" data-menu-act="tab-pro"><span>⚖ Comparer avec une v2 (Diff PDF)</span></button>
                     <button type="button" class="gdoc-menu-item" data-menu-act="tab-doc"><span>🔢 En-têtes, Pieds &amp; Numérotation Bates</span></button>
@@ -221,6 +546,7 @@
             <button type="button" class="btn btn-sm" id="psPrintBtn" title="Imprimer le document (Ctrl+P)">🖨 Imprimer</button>
             <button type="button" class="btn btn-sm" id="psFullscreenBtn" title="Mode Plein écran façon Google Docs">⛶ Plein écran</button>
             <button type="button" class="btn btn-sm btn-primary" id="psExportPdfBtn">⬇ Exporter</button>
+            <button type="button" class="btn btn-sm" id="psCancelExportBtn" style="display:none;">✕ Annuler</button>
           </div>
         </div>
 
@@ -303,7 +629,7 @@
           <button type="button" class="pdf-tool-btn" data-mode="image" title="Insérer une image ou un logo">🖼 Image</button>
           <button type="button" class="pdf-tool-btn" data-mode="stamp" title="Tampon pro avec date et heure">🏷 Tampon</button>
           <button type="button" class="pdf-tool-btn" data-mode="check" title="Case cochée ✓">✓ Coche</button>
-          <button type="button" class="pdf-tool-btn" data-mode="whiteout" title="Correcteur blanc">▭ Correcteur</button>
+          <button type="button" class="pdf-tool-btn" data-mode="whiteout" title="Correcteur blanc : masque le contenu sans le retirer du fichier (pour supprimer, utilisez Biffer)">▭ Correcteur</button>
           <button type="button" class="pdf-tool-btn" data-mode="blackout" title="Biffure noire définitive">■ Biffer</button>
           <button type="button" class="pdf-tool-btn" data-mode="highlight" title="Surligner">🖍 Surligner</button>
           <button type="button" class="pdf-tool-btn" data-mode="shape" title="Rectangle, cercle, flèche, ligne">▢ Forme</button>
@@ -585,7 +911,7 @@
 
               <div class="inspector-section">
                 <div class="inspector-title">Assainissement (Sanitize)</div>
-                <p style="font-size:0.76rem;color:var(--text-muted);margin:0;">Purge auteur, logiciel, dates, sujet et métadonnées cachées avant partage externe.</p>
+                <p style="font-size:0.76rem;color:var(--text-muted);margin:0;">Purge auteur, logiciel, dates, sujet, métadonnées XMP et auteurs des annotations avant partage externe. Les pièces jointes et le contenu des images sont conservés.</p>
                 <button type="button" class="btn btn-sm btn-danger" id="psSanitizeBtn">🧹 Purger toutes les métadonnées</button>
               </div>
             </div>
@@ -593,8 +919,9 @@
             <!-- TAB 4: PRO TOOLS (OCR, SPLIT, COMPARE, COMMENTS, PREFLIGHT, PREPRESS) -->
             <div id="psInspectorPro" style="display:none; flex-direction:column; gap:12px;">
               <div class="inspector-section">
-                <div class="inspector-title">OCR Local (Scan → Texte)</div>
+                <div class="inspector-title">OCR (Scan → Texte)</div>
                 <button type="button" class="btn btn-sm btn-primary" id="psOcrPageBtn">🔍 Lancer OCR sur cette page</button>
+                <p style="font-size:0.74rem;color:var(--text-muted);margin:4px 0 0;">Le moteur OCR et ses langues ne sont pas fournis avec l’application : ils doivent être téléchargés sur Internet. Vos pages, elles, ne sont pas envoyées.</p>
                 <textarea class="textarea" id="psOcrOut" rows="3" placeholder="Le texte reconnu du scan apparaîtra ici…" style="display:none;font-size:0.78rem;margin-top:6px;"></textarea>
               </div>
 
@@ -604,6 +931,7 @@
                   <input class="input" id="psSplitRange" placeholder="Ex: 1-3, 5" style="padding:6px 8px;font-size:0.8rem;flex:1;" />
                   <button type="button" class="btn btn-sm" id="psSplitBtn">✂ Extraire</button>
                 </div>
+                <button type="button" class="btn btn-sm" id="psSplitFilesBtn" title="Crée un PDF par plage séparée par une virgule, ou un PDF par page si le champ est vide">🗂 Fractionner : un PDF par plage (.zip)</button>
               </div>
 
               <div class="inspector-section">
@@ -702,6 +1030,8 @@
     let attachments = []; // [{ id, name, type, bytes }]
     let sanitized = false;
     let currentPagePt = { w: 595.28, h: 841.89 };
+    let dirty = false; // changes not exported yet
+    let lastDeleted = null; // { page, idx } — last removed page, restored by Ctrl+Z
 
     const MM_PER_PT = 0.35277778;
     const PT_PER_MM = 2.83464567;
@@ -731,12 +1061,239 @@
       p.undoStack.push(cloneItems(p.items));
       if (p.undoStack.length > 35) p.undoStack.shift();
       p.redoStack = [];
+      dirty = true;
+      lastDeleted = null;
+      lastStyleEdit = { key: '', at: 0 };
       updateUndoRedoUI();
+    }
+
+    // Sliders and colour pickers fire many events: one undo step per gesture.
+    let lastStyleEdit = { key: '', at: 0 };
+    function pushUndoOnce(p, key) {
+      const now = Date.now();
+      if (lastStyleEdit.key !== key || now - lastStyleEdit.at > 900) pushUndo(p);
+      lastStyleEdit = { key, at: now };
+    }
+
+    // =======================================================================
+    // SHARED PAGE ACCESS (SIZE, TEXT, OFFSCREEN RENDER)
+    // =======================================================================
+    function blankSize(p) {
+      return p.extraRot % 180 ? { w: 841.89, h: 595.28 } : { w: 595.28, h: 841.89 };
+    }
+
+    function pageRotation(pdfPage, p) {
+      return normRot(pdfPage.rotate + p.extraRot);
+    }
+
+    async function pageDisplaySize(p) {
+      if (p.blankA4) return blankSize(p);
+      const pdfPage = await sources[p.sourceIdx].pdfJsDoc.getPage(p.origIndex + 1);
+      const vp = pdfPage.getViewport({ scale: 1, rotation: pageRotation(pdfPage, p) });
+      return { w: vp.width, h: vp.height };
+    }
+
+    // Text runs in display space; recognized words when the page has no real text.
+    async function getPageTextItems(p) {
+      let list = [];
+      if (!p.blankA4 && sources[p.sourceIdx]) {
+        const pdfPage = await sources[p.sourceIdx].pdfJsDoc.getPage(p.origIndex + 1);
+        const vp = pdfPage.getViewport({ scale: 1, rotation: pageRotation(pdfPage, p) });
+        const tc = await pdfPage.getTextContent();
+        for (const item of tc.items) {
+          if (item.str) list.push(textItemBox(item, vp));
+          else if (item.hasEOL && list.length) list[list.length - 1].eol = true;
+        }
+      }
+      if (!list.some((t) => t.str.trim())) list = (p.ocrWords || []).map((w) => ({ ...w, ocr: true }));
+      return list;
+    }
+
+    function masksAbove(p, fromIdx, W, H) {
+      return p.items.slice(fromIdx)
+        .filter((it) => it.type === 'blackout' || it.type === 'whiteout')
+        .map((it) => ({ type: it.type, ...itemCoverBox(it, W, H) }));
+    }
+
+    // What a reader of the page can still see: redacted runs become a black bar,
+    // runs under the white corrector are dropped. Used by every text export.
+    async function getVisibleTextItems(p) {
+      const { w, h } = await pageDisplaySize(p);
+      const masks = masksAbove(p, 0, w, h);
+      const out = [];
+      for (const t of await getPageTextItems(p)) {
+        const hid = t.str.trim() ? hiddenBy(t, masks) : '';
+        if (hid === 'redacted') out.push({ ...t, str: '█████', hidden: true });
+        else if (!hid) out.push(t);
+      }
+      return out;
+    }
+
+    // Text typed by the user (blocks, tables, charts), one array per row.
+    async function getAddedRows(p) {
+      const { w, h } = await pageDisplaySize(p);
+      const W = 780, H = (780 * h) / w;
+      const rows = [];
+      p.items.forEach((it, idx) => {
+        if (!['text', 'table', 'chart'].includes(it.type)) return;
+        const b = getItemBounds(it, W, H, overlayCtx);
+        const box = { x: b.x / W, y: b.y / H, w: b.w / W, h: b.h / H };
+        if (hiddenBy(box, masksAbove(p, idx + 1, w, h))) return;
+        if (it.type === 'text') String(it.text || '').split('\n').forEach((l) => { if (l.trim()) rows.push([l]); });
+        else if (it.type === 'table') (it.rows || []).forEach((r) => rows.push(r.map((c) => String(c ?? ''))));
+        else {
+          if (it.title) rows.push([it.title]);
+          (it.data || []).forEach((d) => rows.push([String(d.label ?? ''), String(d.val ?? '')]));
+        }
+      });
+      return rows;
+    }
+
+    // Fields edited in the panel are painted through pdf.js's annotation storage.
+    function renderOptionsFor(p) {
+      return p.sourceIdx === 0 && formDirty.size ? { annotationMode: 3 } : {};
+    }
+
+    function newCanvas(w, h) {
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round(w));
+      c.height = Math.max(1, Math.round(h));
+      return c;
+    }
+    // Large bitmaps are only freed at the next GC unless they are shrunk.
+    const freeCanvas = (c) => { c.width = 0; c.height = 0; };
+
+    async function renderPageToCanvas(p, scale, { annotate = true, filter = '', decor = null, pageIdx = 0 } = {}) {
+      const { w, h } = await pageDisplaySize(p);
+      // Stay below the browser canvas limits (posters, plans): a too large
+      // canvas is silently blank.
+      const k = Math.min(scale, 16000 / Math.max(w, h), Math.sqrt(1.2e8 / (w * h)));
+      const c = newCanvas(w * k, h * k);
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, c.width, c.height);
+      if (p.blankA4) {
+        drawPagePattern(ctx, c.width, c.height, p.pageStyle);
+      } else {
+        const pdfPage = await sources[p.sourceIdx].pdfJsDoc.getPage(p.origIndex + 1);
+        const vp = pdfPage.getViewport({ scale: k, rotation: pageRotation(pdfPage, p) });
+        await pdfPage.render({ canvasContext: ctx, viewport: vp, ...renderOptionsFor(p) }).promise;
+        try { pdfPage.cleanup(); } catch {}
+      }
+      if (filter) applyPixelFilter(c, filter);
+      if ((annotate && p.items.length) || decor) {
+        const ann = newCanvas(c.width, c.height);
+        const actx = ann.getContext('2d');
+        if (annotate) drawAnnotations(actx, p.items, ann.width, ann.height, { forExport: true, pagePt: { w, h } });
+        if (decor) applyPageDecorations(actx, ann.width, ann.height, pageIdx, pages.length, decor);
+        ctx.drawImage(ann, 0, 0);
+        freeCanvas(ann);
+      }
+      return c;
+    }
+
+    // Quarter turn of the page contents (items, history, OCR words) so that every
+    // mark, redactions first, stays on what it covers.
+    function rotateItemsCw(items, W, H) {
+      return items.map((it) => {
+        const n = { ...it };
+        if (it.pagePt) n.pagePt = { w: it.pagePt.h, h: it.pagePt.w };
+        for (const k of ['sizeNorm', 'strokeNorm', 'widthNorm']) if (it[k]) n[k] = (it[k] * W) / H;
+        if (it.type === 'draw') {
+          n.points = (it.points || []).map((q) => ({ x: 1 - q.y, y: q.x }));
+        } else if (it.type === 'measure' || (it.type === 'shape' && (it.shapeKind === 'line' || it.shapeKind === 'arrow'))) {
+          Object.assign(n, { x: 1 - it.y, y: it.x, w: -it.h, h: it.w });
+        } else if (['whiteout', 'blackout', 'highlight', 'link', 'form-text', 'form-check', 'shape'].includes(it.type)) {
+          Object.assign(n, { x: 1 - it.y - it.h, y: it.x, w: it.h, h: it.w });
+        } else {
+          const b = getItemBounds(it, W, H, overlayCtx);
+          const cx = 1 - (b.y + b.h / 2) / H;
+          const cy = (b.x + b.w / 2) / W;
+          if (it.type === 'text' || it.type === 'check') {
+            n.x = cx + (it.x * W - (b.x + b.w / 2)) / H;
+            n.y = cy + (it.y * H - (b.y + b.h / 2)) / W;
+          } else {
+            n.w = (it.w * W) / H;
+            n.h = (it.h * H) / W;
+            n.x = cx - n.w / 2;
+            n.y = cy - n.h / 2;
+          }
+          if (it.type !== 'stamp' && it.type !== 'note') {
+            const r = (it.rotDeg || 0) + 90;
+            n.rotDeg = r > 180 ? r - 360 : r;
+          }
+        }
+        return n;
+      });
+    }
+
+    const rotateWordsCw = (words) => words.map((q) => ({ ...q, x: 1 - q.y - q.h, y: q.x, w: q.h, h: q.w }));
+
+    async function rotatePageCw(p) {
+      const { w, h } = await pageDisplaySize(p);
+      const W = 780, H = (780 * h) / w;
+      p.items = rotateItemsCw(p.items, W, H);
+      p.undoStack = p.undoStack.map((s) => rotateItemsCw(s, W, H));
+      p.redoStack = p.redoStack.map((s) => rotateItemsCw(s, W, H));
+      if (p.ocrWords) p.ocrWords = rotateWordsCw(p.ocrWords);
+      p.extraRot = (p.extraRot + 90) % 360;
+      dirty = true;
+      searchMatches = [];
+      renderThumbnails();
+      if (curPage() === p) await renderActivePage();
+    }
+
+    // Reorder / delete / insert while keeping the same page on screen.
+    function changePages(fn) {
+      const active = pages[activePageIdx];
+      fn();
+      const idx = pages.indexOf(active);
+      activePageIdx = idx >= 0 ? idx : Math.min(activePageIdx, pages.length - 1);
+      dirty = true;
+      lastDeleted = null;
+      searchMatches = []; // they are stored by page number
+      renderThumbnails();
+      renderActivePage();
+    }
+
+    // Save through the host. It returns false when the user cancels or the write
+    // fails, and true once it has already announced where the file went.
+    async function deliver(blob, fileName, msg, { count = 1, notice = '' } = {}) {
+      const res = await downloadBlob(blob, fileName);
+      if (res === false) return false;
+      incrementProcessed(count);
+      if (notice) showToast(`${msg} ${notice}`);
+      else if (res !== true) showToast(msg);
+      return true;
+    }
+
+    // Name typed by the user -> usable file name.
+    const fileBase = () => baseName.replace(/[\\/:*?"<>|\x00-\x1f]+/g, '-').trim() || 'document';
+
+    // Long jobs: visible progress, cancel button, and regular breaks for the UI.
+    let currentJob = null;
+    function startJob() {
+      currentJob = { cancelled: false, last: Date.now() };
+      $('#psCancelExportBtn', root).style.display = '';
+      return currentJob;
+    }
+    function endJob() {
+      currentJob = null;
+      $('#psCancelExportBtn', root).style.display = 'none';
+    }
+    async function jobStep(job, i, n) {
+      if (!job) return;
+      if (n > 1) $('#psExportPdfBtn', root).textContent = `Exportation… ${i + 1}/${n}`;
+      if (Date.now() - job.last > 40) {
+        await new Promise((r) => setTimeout(r, 0));
+        job.last = Date.now();
+      }
+      if (job.cancelled) throw Object.assign(new Error('cancelled'), { name: 'JobCancelled' });
     }
 
     function updateUndoRedoUI() {
       const p = curPage();
-      $('#psUndoBtn', root).disabled = !p || p.undoStack.length === 0;
+      $('#psUndoBtn', root).disabled = !p || (p.undoStack.length === 0 && !lastDeleted);
       $('#psRedoBtn', root).disabled = !p || p.redoStack.length === 0;
     }
 
@@ -777,8 +1334,9 @@
     }
 
     function formatMeasureLabel(it, pagePt) {
-      const pw = (pagePt && pagePt.w) || currentPagePt.w || 595.28;
-      const ph = (pagePt && pagePt.h) || currentPagePt.h || 841.89;
+      const pt = it.pagePt || pagePt || currentPagePt; // measured on its own page
+      const pw = pt.w || 595.28;
+      const ph = pt.h || 841.89;
       const dxPt = (it.w || 0) * pw;
       const dyPt = (it.h || 0) * ph;
       const distMm = Math.hypot(dxPt, dyPt) * MM_PER_PT;
@@ -845,7 +1403,8 @@
       const list = previewItem ? [...items, previewItem] : items;
       for (const it of list) {
         ctx.save();
-        ctx.globalAlpha = it.opacity ?? 1;
+        // Masks are always opaque: a translucent redaction would stay readable.
+        ctx.globalAlpha = (it.type === 'blackout' || it.type === 'whiteout') ? 1 : (it.opacity ?? 1);
 
         // Free rotation around element center for rotatable items
         if (it.rotDeg && it.type !== 'draw' && it.type !== 'stamp') {
@@ -927,6 +1486,10 @@
               ctx.beginPath();
               ctx.rect(tx + c * cw + 4, ty + r * rh + 1, Math.max(4, cw - 8), Math.max(4, rh - 2));
               ctx.clip();
+              // Shrink long values instead of cutting them off.
+              const need = ctx.measureText(cellTxt).width;
+              const room = Math.max(4, cw - 12);
+              if (need > room) ctx.font = ctx.font.replace(/[\d.]+px/, `${Math.max(4, Math.floor((px * room) / need * 10) / 10)}px`);
               ctx.fillText(cellTxt, tx + c * cw + 6, ty + r * rh + rh / 2);
               ctx.restore();
             }
@@ -1378,9 +1941,9 @@
       const renderDpr = Math.min(window.devicePixelRatio || 1, 2);
 
       if (p.blankA4) {
-        currentPagePt = { w: 595.28, h: 841.89 };
-        const w = Math.round(794 * zoom);
-        const h = Math.round(1123 * zoom);
+        currentPagePt = blankSize(p);
+        const w = Math.round((p.extraRot % 180 ? 1123 : 794) * zoom);
+        const h = Math.round((p.extraRot % 180 ? 794 : 1123) * zoom);
         baseCanvas.width = Math.round(w * renderDpr);
         baseCanvas.height = Math.round(h * renderDpr);
         baseCanvas.style.width = `${w}px`;
@@ -1398,7 +1961,7 @@
       const src = sources[p.sourceIdx];
       const pdfPage = await src.pdfJsDoc.getPage(p.origIndex + 1);
       if (seq !== pageRenderSeq) return;
-      const rot = (pdfPage.rotate + p.extraRot) % 360;
+      const rot = pageRotation(pdfPage, p);
       const baseVp = pdfPage.getViewport({ scale: 1, rotation: rot });
       currentPagePt = { w: baseVp.width, h: baseVp.height };
       const fitScale = (780 / baseVp.width) * zoom;
@@ -1414,7 +1977,7 @@
       overlayCanvas.width = Math.round(vp.width);
       overlayCanvas.height = Math.round(vp.height);
 
-      pageRenderTask = pdfPage.render({ canvasContext: baseCtx, viewport: renderVp });
+      pageRenderTask = pdfPage.render({ canvasContext: baseCtx, viewport: renderVp, ...renderOptionsFor(p) });
       try {
         await pageRenderTask.promise;
       } catch (err) {
@@ -1430,19 +1993,7 @@
         const tc = await pdfPage.getTextContent();
         currentPageTextBoxes = tc.items
           .filter((item) => item.str && item.str.trim())
-          .map((item) => {
-            const tx = window.pdfjsLib.Util.transform(vp.transform, item.transform);
-            const fontH = Math.hypot(tx[2], tx[3]) || 12;
-            const boxW = (item.width || 10) * fitScale;
-            return {
-              str: item.str,
-              x: Math.max(0, tx[4] / vp.width),
-              y: Math.max(0, (tx[5] - fontH * 0.88) / vp.height),
-              w: Math.min(1, Math.max(0.02, boxW / vp.width)),
-              h: Math.min(1, Math.max(0.014, (fontH * 1.15) / vp.height)),
-              fontSizeNorm: fontH / vp.width
-            };
-          });
+          .map((item) => textItemBox(item, vp));
       } catch {
         currentPageTextBoxes = [];
       }
@@ -1468,6 +2019,7 @@
         if (runSeq !== thumbRunSeq || !tc.isConnected) return;
         const tctx = tc.getContext('2d');
         if (pg.blankA4) {
+          if (pg.extraRot % 180) { tc.width = 155; tc.height = 110; }
           tctx.fillStyle = '#ffffff';
           tctx.fillRect(0, 0, tc.width, tc.height);
           return;
@@ -1476,13 +2028,13 @@
         if (!srcT) return;
         srcT.pdfJsDoc.getPage(pg.origIndex + 1).then((pdfPage) => {
           if (runSeq !== thumbRunSeq || !tc.isConnected) return;
-          const rot = (pdfPage.rotate + pg.extraRot) % 360;
+          const rot = pageRotation(pdfPage, pg);
           const vp0 = pdfPage.getViewport({ scale: 1, rotation: rot });
           const sc = 115 / vp0.width;
           const vp = pdfPage.getViewport({ scale: sc, rotation: rot });
           tc.width = Math.round(vp.width);
           tc.height = Math.round(vp.height);
-          pdfPage.render({ canvasContext: tctx, viewport: vp });
+          return pdfPage.render({ canvasContext: tctx, viewport: vp }).promise;
         }).catch(() => {});
       };
       if ('IntersectionObserver' in window) {
@@ -1493,7 +2045,7 @@
               thumbObserver.unobserve(en.target);
             }
           });
-        }, { root: list, rootMargin: '300px 0px' });
+        }, { root: list.closest('.studio-thumbs'), rootMargin: '300px 0px' }); // the scrolling ancestor
       }
 
       for (let i = 0; i < pages.length; i++) {
@@ -1523,40 +2075,30 @@
 
         card.querySelector('[data-act="up"]').addEventListener('click', () => {
           if (i === 0) return;
-          [pages[i - 1], pages[i]] = [pages[i], pages[i - 1]];
-          if (activePageIdx === i) activePageIdx = i - 1;
-          renderThumbnails();
-          renderActivePage();
+          changePages(() => { [pages[i - 1], pages[i]] = [pages[i], pages[i - 1]]; });
         });
         card.querySelector('[data-act="down"]').addEventListener('click', () => {
           if (i >= pages.length - 1) return;
-          [pages[i + 1], pages[i]] = [pages[i], pages[i + 1]];
-          if (activePageIdx === i) activePageIdx = i + 1;
-          renderThumbnails();
-          renderActivePage();
+          changePages(() => { [pages[i + 1], pages[i]] = [pages[i], pages[i + 1]]; });
         });
-        card.querySelector('[data-act="rot"]').addEventListener('click', () => {
-          p.extraRot = (p.extraRot + 90) % 360;
-          renderThumbnails();
-          if (activePageIdx === i) renderActivePage();
-        });
+        card.querySelector('[data-act="rot"]').addEventListener('click', () => rotatePageCw(p));
         card.querySelector('[data-act="dup"]').addEventListener('click', () => {
-          pages.splice(i + 1, 0, {
+          changePages(() => pages.splice(i + 1, 0, {
             ...p,
             id: uid(),
             items: cloneItems(p.items),
             undoStack: [],
             redoStack: []
-          });
-          renderThumbnails();
+          }));
           showToast('Page dupliquée.');
         });
         card.querySelector('[data-act="del"]').addEventListener('click', () => {
           if (pages.length <= 1) return showToast('Impossible de supprimer la dernière page.');
-          pages.splice(i, 1);
-          activePageIdx = Math.min(activePageIdx, pages.length - 1);
-          renderThumbnails();
-          renderActivePage();
+          if (activePageIdx === i) selectedId = null;
+          changePages(() => pages.splice(i, 1));
+          lastDeleted = { page: p, idx: i };
+          updateUndoRedoUI();
+          showToast(`Page ${i + 1} supprimée. Ctrl+Z pour la rétablir.`);
         });
 
         list.appendChild(card);
@@ -1660,6 +2202,7 @@
     let dragTarget = null;
     let dragOrigin = null;
     let draftItem = null;
+    let dragMoved = false;
 
     function getNorm(e) {
       const r = overlayCanvas.getBoundingClientRect();
@@ -1706,7 +2249,7 @@
         const nextUrl = window.prompt('Modifier l’URL du lien hypertexte :', it.url || 'https://');
         if (nextUrl && nextUrl.trim()) {
           pushUndo(p);
-          it.url = /^https?:\/\/|^mailto:/i.test(nextUrl.trim()) ? nextUrl.trim() : `https://${nextUrl.trim()}`;
+          it.url = normalizeUrl(nextUrl);
           redrawOverlay();
         }
       } else if (it.type === 'form-text' || it.type === 'form-check') {
@@ -1733,6 +2276,8 @@
         const hit = hitTest(p, pt.x, pt.y);
         if (hit) {
           selectedId = hit.item.id;
+          syncStyleFromItem(hit.item);
+          dragMoved = false;
           dragTarget = hit.item;
           dragMode = hit.handle;
           dragStart = pt;
@@ -1746,7 +2291,6 @@
           };
           pointerActive = true;
           overlayCanvas.setPointerCapture(e.pointerId);
-          pushUndo(p);
           redrawOverlay();
         } else {
           selectedId = null;
@@ -1789,7 +2333,7 @@
           p.items.push(newItem);
           selectedId = newItem.id;
           redrawOverlay();
-          showToast('Texte remplacé ! Passez en mode Sélection pour l’ajuster si besoin.');
+          showToast('Texte remplacé à l’affichage. L’ancien texte est masqué mais reste dans le PDF : pour le supprimer vraiment, utilisez Biffer.');
         }, box.fontSizeNorm * dispW);
         return;
       }
@@ -1990,6 +2534,7 @@
           type: 'measure',
           color: '#2563eb',
           scale: Number($('#psMeasureScale', root)?.value || 1),
+          pagePt: { ...currentPagePt },
           opacity: 1,
           x: pt.x,
           y: pt.y,
@@ -2018,6 +2563,14 @@
       if (!pointerActive) return;
       const pt = getNorm(e);
 
+      // One undo step per real move; a simple click must not touch the history.
+      if ((dragMode === 'move' || dragMode === 'resize') && dragTarget && !dragMoved) {
+        if (pt.x === dragStart.x && pt.y === dragStart.y) return;
+        dragMoved = true;
+        const pg = curPage();
+        if (pg) pushUndo(pg);
+      }
+
       if (dragMode === 'move' && dragTarget) {
         const dx = pt.x - dragStart.x;
         const dy = pt.y - dragStart.y;
@@ -2036,7 +2589,7 @@
         const dy = pt.y - dragStart.y;
         if (dragTarget.type === 'text') {
           dragTarget.sizeNorm = Math.max(0.012, Math.min(0.12, dragOrigin.sizeNorm + dy * 0.5));
-        } else if (dragTarget.type === 'measure') {
+        } else if (dragTarget.type === 'measure' || dragTarget.shapeKind === 'line' || dragTarget.shapeKind === 'arrow') {
           dragTarget.w = dragOrigin.w + dx;
           dragTarget.h = dragOrigin.h + dy;
         } else {
@@ -2065,6 +2618,13 @@
       }
     });
 
+    overlayCanvas.addEventListener('pointercancel', () => {
+      pointerActive = false;
+      dragMode = null;
+      dragTarget = null;
+      draftItem = null;
+      redrawOverlay();
+    });
     overlayCanvas.addEventListener('pointerup', () => {
       if (!pointerActive) return;
       pointerActive = false;
@@ -2078,7 +2638,7 @@
           if (draftItem.type === 'link') {
             const url = window.prompt('Adresse URL du lien hypertexte cliquable :', 'https://toolityy.com');
             if (!url || !url.trim()) keep = false;
-            else draftItem.url = /^https?:\/\/|^mailto:/i.test(url.trim()) ? url.trim() : `https://${url.trim()}`;
+            else draftItem.url = normalizeUrl(url);
           } else if (draftItem.type === 'form-text') {
             const fname = window.prompt('Nom du champ texte AcroForm :', draftItem.fieldName);
             if (fname === null) keep = false;
@@ -2104,13 +2664,13 @@
     // =======================================================================
     const HINTS = {
       select: 'Cliquez un élément pour le déplacer ou tirez son coin vert pour le redimensionner. Double-clic sur un texte pour éditer.',
-      'edit-text': 'Cliquez directement sur n’importe quel mot existant du PDF pour le remplacer sur place.',
+      'edit-text': 'Cliquez directement sur n’importe quel mot existant du PDF pour le remplacer. L’ancien texte est masqué, pas supprimé : pour une donnée sensible, utilisez Biffer.',
       text: 'Cliquez n’importe où sur la page pour écrire un nouveau bloc de texte.',
       sig: 'Validez votre signature ci-dessus, puis cliquez sur la page PDF pour la poser.',
       image: 'Importez une image/logo puis cliquez sur la page pour la placer.',
       stamp: 'Choisissez un tampon à droite (et un nom optionnel) puis cliquez sur la page.',
       check: 'Cliquez sur une case à cocher du PDF pour poser une coche ✓.',
-      whiteout: 'Glissez un rectangle blanc pour effacer du texte existant.',
+      whiteout: 'Glissez un rectangle blanc pour masquer du texte existant. Il reste dans le fichier : pour le supprimer vraiment, utilisez Biffer.',
       blackout: 'Glissez un rectangle noir pour caviarder définitivement une information.',
       highlight: 'Glissez sur une ligne pour la surligner.',
       shape: 'Choisissez le type de forme à droite puis glissez sur la page.',
@@ -2178,6 +2738,7 @@
       if (!p || !selectedId) return;
       const it = p.items.find((x) => x.id === selectedId);
       if (it && it.type === 'measure') {
+        pushUndo(p);
         it.scale = Number(e.target.value || 1);
         redrawOverlay();
       }
@@ -2211,25 +2772,35 @@
       if (c2) c2.value = styleState.color;
     }
 
-    function applyStyleToSelected() {
+    // Show the selected text's own style in the toolbar, so that a toggle acts
+    // on what is displayed instead of on the last style used elsewhere.
+    function syncStyleFromItem(it) {
+      if (it.type !== 'text') return;
+      Object.assign(styleState, {
+        color: it.color || '#111827',
+        fontFamily: it.fontFamily || styleState.fontFamily,
+        bold: !!it.bold,
+        italic: !!it.italic,
+        underline: !!it.underline,
+        align: it.align || 'left',
+        textBg: !!it.textBg,
+        size: Math.max(8, Math.min(64, Math.round((it.sizeNorm || 18 / 780) * 780)))
+      });
+      syncFormatButtonsUI();
+    }
+
+    // Only the property just changed is applied: the rest of the item's style stays.
+    function applyStyleToSelected(prop) {
       const p = curPage();
       if (!p || !selectedId) return;
       const it = p.items.find((x) => x.id === selectedId);
       if (!it) return;
-      it.color = styleState.color;
-      it.opacity = styleState.opacity;
-      if (it.type === 'text') {
-        it.fontFamily = styleState.fontFamily;
-        it.bold = styleState.bold;
-        it.italic = styleState.italic;
-        it.underline = styleState.underline;
-        it.align = styleState.align;
-        it.textBg = styleState.textBg;
-        it.sizeNorm = styleState.size / 780;
-      } else if (it.type === 'table') {
-        it.headerBg = styleState.color;
-        it.fontFamily = styleState.fontFamily;
-      }
+      const isText = it.type === 'text';
+      if (prop !== 'color' && prop !== 'opacity' && !isText && !(prop === 'fontFamily' && it.type === 'table')) return;
+      pushUndoOnce(p, `${it.id}:${prop}`);
+      if (prop === 'size') it.sizeNorm = styleState.size / 780;
+      else if (prop === 'color' && it.type === 'table') it.headerBg = styleState.color;
+      else it[prop] = styleState[prop];
       redrawOverlay();
     }
 
@@ -2239,30 +2810,30 @@
         sw.classList.add('active');
         styleState.color = sw.dataset.color;
         syncFormatButtonsUI();
-        applyStyleToSelected();
+        applyStyleToSelected('color');
       });
     });
 
     $('#psCustomColor', root).addEventListener('input', (e) => {
       styleState.color = e.target.value;
       syncFormatButtonsUI();
-      applyStyleToSelected();
+      applyStyleToSelected('color');
     });
     $('#psTopColor', root).addEventListener('input', (e) => {
       styleState.color = e.target.value;
       syncFormatButtonsUI();
-      applyStyleToSelected();
+      applyStyleToSelected('color');
     });
 
-    const toggleBold = () => { styleState.bold = !styleState.bold; syncFormatButtonsUI(); applyStyleToSelected(); };
-    const toggleItalic = () => { styleState.italic = !styleState.italic; syncFormatButtonsUI(); applyStyleToSelected(); };
-    const toggleUnderline = () => { styleState.underline = !styleState.underline; syncFormatButtonsUI(); applyStyleToSelected(); };
-    const toggleTextBg = () => { styleState.textBg = !styleState.textBg; syncFormatButtonsUI(); applyStyleToSelected(); };
-    const setAlign = (al) => { styleState.align = al; syncFormatButtonsUI(); applyStyleToSelected(); };
-    const setFontSize = (next) => { styleState.size = Math.max(8, Math.min(64, next)); syncFormatButtonsUI(); applyStyleToSelected(); };
+    const toggleBold = () => { styleState.bold = !styleState.bold; syncFormatButtonsUI(); applyStyleToSelected('bold'); };
+    const toggleItalic = () => { styleState.italic = !styleState.italic; syncFormatButtonsUI(); applyStyleToSelected('italic'); };
+    const toggleUnderline = () => { styleState.underline = !styleState.underline; syncFormatButtonsUI(); applyStyleToSelected('underline'); };
+    const toggleTextBg = () => { styleState.textBg = !styleState.textBg; syncFormatButtonsUI(); applyStyleToSelected('textBg'); };
+    const setAlign = (al) => { styleState.align = al; syncFormatButtonsUI(); applyStyleToSelected('align'); };
+    const setFontSize = (next) => { styleState.size = Math.max(8, Math.min(64, next)); syncFormatButtonsUI(); applyStyleToSelected('size'); };
 
-    $('#psFontFamily', root).addEventListener('change', (e) => { styleState.fontFamily = e.target.value; syncFormatButtonsUI(); applyStyleToSelected(); });
-    $('#psTopFont', root).addEventListener('change', (e) => { styleState.fontFamily = e.target.value; syncFormatButtonsUI(); applyStyleToSelected(); });
+    $('#psFontFamily', root).addEventListener('change', (e) => { styleState.fontFamily = e.target.value; syncFormatButtonsUI(); applyStyleToSelected('fontFamily'); });
+    $('#psTopFont', root).addEventListener('change', (e) => { styleState.fontFamily = e.target.value; syncFormatButtonsUI(); applyStyleToSelected('fontFamily'); });
     $('#psBoldBtn', root).addEventListener('click', toggleBold);
     $('#psTopBoldBtn', root).addEventListener('click', toggleBold);
     $('#psItalicBtn', root).addEventListener('click', toggleItalic);
@@ -2276,14 +2847,14 @@
     $('#psSize', root).addEventListener('input', (e) => setFontSize(parseInt(e.target.value, 10)));
     $('#psSizeDecBtn', root).addEventListener('click', () => setFontSize(styleState.size - 2));
     $('#psSizeIncBtn', root).addEventListener('click', () => setFontSize(styleState.size + 2));
-    $('#psOpacity', root).addEventListener('input', (e) => { styleState.opacity = parseInt(e.target.value, 10) / 100; $('#psOpacityVal', root).textContent = `${e.target.value}%`; applyStyleToSelected(); });
+    $('#psOpacity', root).addEventListener('input', (e) => { styleState.opacity = parseInt(e.target.value, 10) / 100; $('#psOpacityVal', root).textContent = `${e.target.value}%`; applyStyleToSelected('opacity'); });
     $('#psItemRot', root).addEventListener('input', (e) => {
       const deg = parseInt(e.target.value, 10) || 0;
       $('#psItemRotVal', root).textContent = `${deg}°`;
       const p = curPage();
       if (!p || !selectedId) return;
       const it = p.items.find((x) => x.id === selectedId);
-      if (it) { it.rotDeg = deg; redrawOverlay(); }
+      if (it) { pushUndoOnce(p, `${it.id}:rot`); it.rotDeg = deg; redrawOverlay(); }
     });
     $('#psShapeKind', root).addEventListener('change', (e) => { styleState.shapeKind = e.target.value; });
     $('#psShapeFill', root).addEventListener('change', (e) => { styleState.shapeFill = e.target.checked; });
@@ -2335,9 +2906,15 @@
     $('#psInsertImgInput', root).addEventListener('change', async (e) => {
       const f = e.target.files?.[0];
       if (!f) return;
+      e.target.value = '';
       const url = URL.createObjectURL(f);
-      pendingInsertImg = await loadImg(url);
-      URL.revokeObjectURL(url);
+      try {
+        pendingInsertImg = await loadImg(url);
+      } catch {
+        return showToast(`Image illisible ou format non pris en charge : ${f.name}`);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
       const p = curPage();
       if (p) {
         pushUndo(p);
@@ -2352,7 +2929,6 @@
         redrawOverlay();
         showToast('Image insérée ! Glissez-la ou tirez le coin vert pour la redimensionner.');
       }
-      e.target.value = '';
     });
 
     // =======================================================================
@@ -2447,17 +3023,30 @@
         }
       }
       if (!dataUrl) return showToast('Créez ou importez une signature d’abord.');
-      savedSigImg = await loadImg(dataUrl);
+      let sigImg;
+      try { sigImg = await loadImg(dataUrl); } catch { return showToast('Image de signature illisible.'); }
+      savedSigImg = sigImg;
       savedSigRatio = savedSigImg.naturalWidth / Math.max(1, savedSigImg.naturalHeight);
-      try { localStorage.setItem(SIG_STORAGE_KEY, dataUrl); } catch {}
+      let stored = true;
+      try { localStorage.setItem(SIG_STORAGE_KEY, dataUrl); } catch { stored = false; }
       $('#psSigDrawer', root).style.display = 'none';
-      showToast('Signature enregistrée ! Cliquez sur la page PDF pour la poser.');
+      showToast(stored
+        ? 'Signature enregistrée ! Cliquez sur la page PDF pour la poser.'
+        : 'Signature prête : cliquez sur la page pour la poser. Image trop lourde pour être mémorisée : elle sera à réimporter la prochaine fois.');
     });
 
     // =======================================================================
     // UNDO / REDO / ZOOM / KEYBOARD SHORTCUTS / SEARCH
     // =======================================================================
     function doUndo() {
+      if (lastDeleted) {
+        const { page, idx } = lastDeleted;
+        changePages(() => pages.splice(Math.min(idx, pages.length), 0, page));
+        activePageIdx = pages.indexOf(page);
+        renderThumbnails();
+        renderActivePage();
+        return showToast('Page rétablie.');
+      }
       const p = curPage();
       if (!p || !p.undoStack.length) return;
       p.redoStack.push(cloneItems(p.items));
@@ -2687,44 +3276,73 @@
       renderActivePage();
     }
 
+    let printing = false;
     async function printDocument() {
-      if (!pages.length) return;
-      showToast('Préparation de l’impression haute définition…');
-      const imgs = [];
-      for (let i = 0; i < pages.length; i++) {
-        const p = pages[i];
-        const c = document.createElement('canvas');
-        if (p.blankA4) {
-          c.width = 1190; c.height = 1684;
-          const ctx = c.getContext('2d');
-          ctx.fillStyle = '#ffffff';
-          ctx.fillRect(0, 0, c.width, c.height);
-          drawPagePattern(ctx, c.width, c.height, p.pageStyle);
-        } else {
-          const pdfPage = await sources[p.sourceIdx].pdfJsDoc.getPage(p.origIndex + 1);
-          const rot = (pdfPage.rotate + p.extraRot) % 360;
-          const vp = pdfPage.getViewport({ scale: 2, rotation: rot });
-          c.width = Math.round(vp.width); c.height = Math.round(vp.height);
-          await pdfPage.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
+      if (!pages.length || printing) return;
+      printing = true;
+      const urls = [];
+      let iframe = null;
+      const cleanUp = () => {
+        urls.forEach((u) => URL.revokeObjectURL(u));
+        if (iframe) iframe.remove();
+        iframe = null;
+      };
+      try {
+        const cfg = readDecorCfg();
+        for (let i = 0; i < pages.length; i++) {
+          showToast(`Préparation de l’impression… page ${i + 1}/${pages.length}`);
+          const c = await renderPageToCanvas(pages[i], 2, { decor: cfg.active ? cfg : null, pageIdx: i });
+          const blob = await canvasBlob(c, 'image/png');
+          freeCanvas(c);
+          urls.push(URL.createObjectURL(blob));
         }
-        const ann = document.createElement('canvas');
-        ann.width = c.width; ann.height = c.height;
-        drawAnnotations(ann.getContext('2d'), p.items, ann.width, ann.height, { forExport: true, pagePt: currentPagePt });
-        c.getContext('2d').drawImage(ann, 0, 0);
-        imgs.push(c.toDataURL('image/png'));
+        iframe = document.createElement('iframe');
+        iframe.style.cssText = 'position:fixed;right:0;bottom:0;width:0;height:0;border:0;';
+        document.body.appendChild(iframe);
+        const win = iframe.contentWindow;
+        const doc = win.document;
+        doc.open();
+        doc.write(`<!DOCTYPE html><html><head><title>${escapeHtml(baseName)}</title><style>@page{margin:0;}body{margin:0;}img{display:block;width:100%;height:99.8vh;object-fit:contain;break-after:page;}img:last-child{break-after:auto;}</style></head><body>${urls.map((s) => `<img src="${s}" />`).join('')}</body></html>`);
+        doc.close();
+        // Printing before the images are decoded gives blank sheets.
+        await Promise.all(Array.from(doc.images).map((im) => (im.complete ? null : new Promise((r) => { im.onload = im.onerror = r; }))));
+        win.addEventListener('afterprint', () => setTimeout(cleanUp, 500));
+        win.focus();
+        win.print();
+        setTimeout(cleanUp, 120000);
+      } catch (err) {
+        console.error(err);
+        cleanUp();
+        showToast('Impossible de préparer l’impression de ce document.');
+      } finally {
+        printing = false;
       }
-      const iframe = document.createElement('iframe');
-      iframe.style.cssText = 'position:fixed;right:0;bottom:0;width:0;height:0;border:0;';
-      document.body.appendChild(iframe);
-      const doc = iframe.contentWindow.document;
-      doc.open();
-      doc.write(`<!DOCTYPE html><html><head><title>${escapeHtml(baseName)}</title><style>@page{margin:0;}body{margin:0;}img{display:block;width:100%;page-break-after:always;}</style></head><body>${imgs.map((s) => `<img src="${s}" />`).join('')}</body></html>`);
-      doc.close();
-      setTimeout(() => {
-        iframe.contentWindow.focus();
-        iframe.contentWindow.print();
-        setTimeout(() => iframe.remove(), 2000);
-      }, 350);
+    }
+
+    // Painted parts of a transparent canvas, cut at the large empty gaps: encoding
+    // a whole page for a page number takes most of the export time.
+    function paintedBands(c) {
+      const w = c.width, h = c.height;
+      const px = new Uint32Array(c.getContext('2d').getImageData(0, 0, w, h).data.buffer);
+      const bands = [];
+      let cur = null;
+      for (let y = 0; y < h; y++) {
+        const row = y * w;
+        let a = 0;
+        while (a < w && !px[row + a]) a++;
+        if (a === w) continue;
+        let b = w - 1;
+        while (!px[row + b]) b--;
+        if (!cur || y - cur.y2 > 60) bands.push(cur = { x1: a, x2: b, y1: y, y2: y });
+        cur.x1 = Math.min(cur.x1, a);
+        cur.x2 = Math.max(cur.x2, b);
+        cur.y2 = y;
+      }
+      return bands.map((r) => ({ x: r.x1, y: r.y1, w: r.x2 - r.x1 + 1, h: r.y2 - r.y1 + 1 }));
+    }
+
+    function canvasBlob(c, mime, quality) {
+      return new Promise((res, rej) => c.toBlob((b) => (b ? res(b) : rej(new Error('canvas encode failed'))), mime, quality));
     }
 
     async function createFromTemplate(tplKey) {
@@ -2732,7 +3350,7 @@
       doc.addPage([595.28, 841.89]);
       const bytes = await doc.save();
       const names = { letter: 'lettre-officielle.pdf', contract: 'contrat-accord.pdf', notes: 'compte-rendu.pdf', table: 'tableau-budget.pdf' };
-      await loadPdfBuffer(bytes.buffer, names[tplKey] || 'document.pdf', false);
+      if (!await loadPdfBuffer(bytes.buffer, names[tplKey] || 'document.pdf', false)) return;
       const p = curPage();
       if (!p) return;
       p.blankA4 = true;
@@ -3011,7 +3629,7 @@
         else if (act === 'center-h') centerSelected('h');
         else if (act === 'rotate-page') {
           const p = curPage();
-          if (p) { p.extraRot = (p.extraRot + 90) % 360; renderThumbnails(); renderActivePage(); }
+          if (p) rotatePageCw(p);
         }
         else if (act === 'tab-pro-ocr') { openInspectorTab('pro'); $('#psOcrPageBtn', root).click(); }
         else if (act === 'tab-pro') openInspectorTab('pro');
@@ -3030,6 +3648,11 @@
         document.body.style.overflow = '';
         return;
       }
+      // This listener outlives the view: leave the other apps' keys alone.
+      const view = root.closest('.t365-view');
+      if ((view && !view.classList.contains('active')) || $('#psStudio', root).style.display === 'none') return;
+      if (e.defaultPrevented || document.querySelector('.gdoc-modal-backdrop')) return;
+      if (e.target && e.target.isContentEditable) return;
       const key = e.key.toLowerCase();
       if (e.key === 'Escape') {
         closeAllMenus();
@@ -3065,6 +3688,7 @@
         const it = p ? p.items.find((x) => x.id === selectedId) : null;
         if (it && it.type !== 'draw') {
           e.preventDefault();
+          pushUndoOnce(p, `${it.id}:nudge`);
           const step = e.shiftKey ? 0.015 : 0.003;
           if (e.key === 'ArrowLeft') it.x = Math.max(0, it.x - step);
           if (e.key === 'ArrowRight') it.x = Math.min(0.98, it.x + step);
@@ -3077,48 +3701,70 @@
     window.addEventListener('keydown', onKeyDown);
 
     // Full-document text search
+    let lastQuery = '';
     async function runSearch() {
       const q = $('#psSearchInput', root).value.trim().toLowerCase();
-      searchMatches = [];
-      activeSearchIdx = -1;
-      if (!q) {
-        $('#psSearchCount', root).textContent = '';
-        redrawOverlay();
-        return;
-      }
-      for (let i = 0; i < pages.length; i++) {
-        const p = pages[i];
-        if (p.blankA4) continue;
-        const pdfPage = await sources[p.sourceIdx].pdfJsDoc.getPage(p.origIndex + 1);
-        const rot = (pdfPage.rotate + p.extraRot) % 360;
-        const vp = pdfPage.getViewport({ scale: 1, rotation: rot });
-        const tc = await pdfPage.getTextContent();
-        const boxes = [];
-        for (const item of tc.items) {
-          if (item.str && item.str.toLowerCase().includes(q)) {
-            const tx = window.pdfjsLib.Util.transform(vp.transform, item.transform);
-            const fh = Math.hypot(tx[2], tx[3]) || 12;
-            boxes.push({
-              x: Math.max(0, tx[4] / vp.width),
-              y: Math.max(0, (tx[5] - fh * 0.9) / vp.height),
-              w: Math.max(0.02, (item.width || 10) / vp.width),
-              h: Math.max(0.015, (fh * 1.15) / vp.height)
-            });
-          }
+      const count = $('#psSearchCount', root);
+      // Same query again: go to the next page with a match.
+      if (q && q === lastQuery && searchMatches.length) {
+        activeSearchIdx = (activeSearchIdx + 1) % searchMatches.length;
+      } else {
+        searchMatches = [];
+        activeSearchIdx = -1;
+        lastQuery = q;
+        if (!q) {
+          count.textContent = '';
+          redrawOverlay();
+          return;
         }
-        if (boxes.length) searchMatches.push({ pageIdx: i, boxes });
+        let noText = 0;
+        const found = [];
+        for (let i = 0; i < pages.length; i++) {
+          const p = pages[i];
+          if (pages.length > 20) count.textContent = `${i + 1}/${pages.length}…`;
+          const items = await getPageTextItems(p);
+          if (lastQuery !== q) return; // superseded by another search
+          if (!p.blankA4 && !items.length) noText++;
+          const boxes = findTextRuns(items, keywordRegex(q));
+          if (boxes.length) found.push({ pageIdx: i, boxes });
+        }
+        searchMatches = found;
+        if (!searchMatches.length) {
+          count.textContent = noText ? `0 résultat (${noText} p. sans texte)` : '0 résultat';
+          redrawOverlay();
+          return;
+        }
+        activeSearchIdx = 0;
       }
-      if (!searchMatches.length) {
-        $('#psSearchCount', root).textContent = '0 résultat';
-        redrawOverlay();
-        return;
-      }
-      activeSearchIdx = 0;
       const totalHits = searchMatches.reduce((a, m) => a + m.boxes.length, 0);
-      $('#psSearchCount', root).textContent = `${totalHits} trouvé(s)`;
-      activePageIdx = searchMatches[0].pageIdx;
+      count.textContent = `${totalHits} trouvé(s) · p. ${searchMatches[activeSearchIdx].pageIdx + 1}`;
+      activePageIdx = searchMatches[activeSearchIdx].pageIdx;
+      selectedId = null;
       renderThumbnails();
       renderActivePage();
+    }
+
+    // Words are matched across the runs a PDF is cut into ("Du" + "pont").
+    function keywordRegex(q) {
+      return new RegExp(q.split(/\s+/).map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s+'), 'gi');
+    }
+
+    function findTextRuns(items, re) {
+      let text = '';
+      const spans = items.map((t) => {
+        const s = text.length;
+        text += t.str;
+        const e = text.length;
+        text += t.eol ? '\n' : (t.ocr ? ' ' : '');
+        return { s, e, t };
+      });
+      const hits = new Set();
+      for (const m of text.matchAll(re)) {
+        if (!m[0]) continue;
+        const from = m.index, to = m.index + m[0].length;
+        spans.forEach((sp) => { if (sp.e > from && sp.s < to && sp.t.str.trim()) hits.add(sp.t); });
+      }
+      return [...hits];
     }
 
     $('#psSearchBtn', root).addEventListener('click', runSearch);
@@ -3127,52 +3773,141 @@
     // =======================================================================
     // LOAD / CREATE / MERGE PDF + ACROFORM DETECTION
     // =======================================================================
-    let formValues = {}; // fieldName -> string | boolean
+    let formValues = {}; // fieldName -> string | boolean (first document)
+    let formDirty = new Set(); // names of the fields changed in the panel
 
-    async function inspectPdfMetadataAndForms(bytes) {
+    async function inspectPdfMetadataAndForms(src) {
+      // Never keep the previous document's values: they would be exported.
+      const metaInputs = { Title: '#psMetaTitle', Author: '#psMetaAuthor', Subject: '#psMetaSubject' };
+      Object.values(metaInputs).forEach((sel) => { $(sel, root).value = ''; });
+      const list = $('#psFormsList', root);
+      list.innerHTML = '';
+      $('#psFormsSection', root).style.display = 'none';
+      formValues = {};
+      formDirty = new Set();
       try {
-        const doc = await window.PDFLib.PDFDocument.load(bytes);
-        $('#psMetaTitle', root).value = doc.getTitle() || '';
-        $('#psMetaAuthor', root).value = doc.getAuthor() || '';
-        $('#psMetaSubject', root).value = doc.getSubject() || '';
-
-        const form = doc.getForm();
-        const fields = form.getFields();
-        const list = $('#psFormsList', root);
-        list.innerHTML = '';
-        formValues = {};
-
-        if (fields.length > 0) {
-          $('#psFormsSection', root).style.display = 'flex';
-          fields.forEach((f) => {
-            const name = f.getName();
-            const typeName = f.constructor.name;
-            const wrap = document.createElement('div');
-            wrap.className = 'field';
-            if (typeName === 'PDFCheckBox') {
-              const checked = f.isChecked();
-              formValues[name] = checked;
-              wrap.innerHTML = `<label style="font-size:0.78rem;"><span>${escapeHtml(name)}</span><input type="checkbox" ${checked ? 'checked' : ''} /></label>`;
-              wrap.querySelector('input').addEventListener('change', (e) => { formValues[name] = e.target.checked; });
-            } else if (typeName === 'PDFTextField') {
-              const val = f.getText() || '';
-              formValues[name] = val;
-              wrap.innerHTML = `<label style="font-size:0.78rem;">${escapeHtml(name)}</label><input class="input" style="padding:6px 8px; font-size:0.8rem;" value="${escapeHtml(val)}" />`;
-              wrap.querySelector('input').addEventListener('input', (e) => { formValues[name] = e.target.value; });
-            } else {
-              return;
-            }
-            list.appendChild(wrap);
-          });
-        } else {
-          $('#psFormsSection', root).style.display = 'none';
+        const { info } = await src.pdfJsDoc.getMetadata();
+        for (const [k, sel] of Object.entries(metaInputs)) if (info && typeof info[k] === 'string') $(sel, root).value = info[k];
+      } catch {}
+      try {
+        const fields = await src.pdfJsDoc.getFieldObjects();
+        for (const [name, widgets] of Object.entries(fields || {})) {
+          const node = buildFormFieldRow(name, widgets.filter((w) => w.type), src);
+          if (node) list.appendChild(node);
         }
-      } catch {
-        $('#psFormsSection', root).style.display = 'none';
+      } catch (err) {
+        console.warn('PDF form fields unreadable', err);
       }
+      if (list.children.length) $('#psFormsSection', root).style.display = 'flex';
     }
 
+    let formPreviewTimer = 0;
+    function buildFormFieldRow(name, widgets, src) {
+      const w = widgets[0];
+      if (!w || !['text', 'checkbox', 'radiobutton', 'combobox', 'listbox'].includes(w.type)) return null;
+      const locked = w.editable === false ? 'disabled' : '';
+      const label = `<label style="font-size:0.78rem;">${escapeHtml(name)}</label>`;
+      const css = 'style="padding:6px 8px; font-size:0.8rem;"';
+      const on = (v) => (v == null || v === 'Off' ? '' : String(v));
+      const wrap = document.createElement('div');
+      wrap.className = 'field';
+      let read;
+      if (w.type === 'checkbox') {
+        formValues[name] = widgets.some((x) => on(x.value) && on(x.value) === on(x.exportValues));
+        wrap.innerHTML = `<label style="font-size:0.78rem;"><span>${escapeHtml(name)}</span><input type="checkbox" ${formValues[name] ? 'checked' : ''} ${locked} /></label>`;
+        read = (el) => el.checked;
+      } else if (w.type === 'text') {
+        formValues[name] = String(w.value ?? '');
+        const max = w.charLimit > 0 ? `maxlength="${Number(w.charLimit)}"` : '';
+        wrap.innerHTML = label + (w.multiline
+          ? `<textarea class="textarea" rows="3" ${css} ${max} ${locked}></textarea>`
+          : `<input class="input" ${css} ${max} ${locked} />`);
+        wrap.querySelector('input,textarea').value = formValues[name];
+        read = (el) => el.value;
+      } else {
+        const opts = w.type === 'radiobutton'
+          ? widgets.map((x) => ({ value: on(x.exportValues), text: on(x.exportValues) }))
+          : (w.items || []).map((x) => ({ value: String(x.exportValue ?? x.displayValue ?? ''), text: String(x.displayValue ?? x.exportValue ?? '') }));
+        formValues[name] = on(Array.isArray(w.value) ? w.value[0] : w.value);
+        wrap.innerHTML = `${label}<select class="select" ${css} ${locked}><option value="">—</option>${opts.map((o) => `<option value="${escapeHtml(o.value)}">${escapeHtml(o.text)}</option>`).join('')}</select>`;
+        wrap.querySelector('select').value = formValues[name];
+        read = (el) => el.value;
+      }
+      const input = wrap.querySelector('input,textarea,select');
+      input.addEventListener(input.matches('select,[type="checkbox"]') ? 'change' : 'input', () => {
+        const val = read(input);
+        formValues[name] = val;
+        formDirty.add(name);
+        dirty = true;
+        widgets.forEach((x) => src.pdfJsDoc.annotationStorage.setValue(x.id, {
+          value: x.type === 'radiobutton' ? on(x.exportValues) === val : val
+        }));
+        clearTimeout(formPreviewTimer);
+        formPreviewTimer = setTimeout(renderActivePage, 350);
+      });
+      return wrap;
+    }
+
+    // Write the panel values into a pdf-lib copy of the first document.
+    function applyFormValues(doc, notices) {
+      const L = window.PDFLib;
+      const form = doc.getForm();
+      const failed = [];
+      let needViewer = false;
+      for (const name of formDirty) {
+        const val = formValues[name];
+        try {
+          const field = form.getField(name);
+          if (field instanceof L.PDFCheckBox) {
+            if (val) field.check(); else field.uncheck();
+          } else if (field instanceof L.PDFRadioGroup) {
+            if (val) field.acroField.setValue(L.PDFName.of(val)); else field.clear();
+          } else {
+            const isText = field instanceof L.PDFTextField;
+            const show = () => {
+              try {
+                field.updateAppearances(form.getDefaultFont());
+              } catch {
+                // Characters outside the standard font: let the reader draw them.
+                field.acroField.getWidgets().forEach((wd) => wd.dict.delete(L.PDFName.of('AP')));
+                needViewer = true;
+              }
+            };
+            if (isText) {
+              field.setText(val || undefined);
+              show();
+            } else if (!val) {
+              field.clear();
+              show();
+            } else {
+              const opt = field.acroField.getOptions().find((o) => o.value.decodeText() === val);
+              if (opt && opt.display) field.select(opt.display.decodeText()); else field.select(val);
+              show();
+              if (opt) field.acroField.dict.set(L.PDFName.of('V'), opt.value);
+            }
+          }
+        } catch (err) {
+          console.error(err);
+          failed.push(name);
+        }
+      }
+      if (needViewer) form.acroForm.dict.set(L.PDFName.of('NeedAppearances'), L.PDFBool.True);
+      if (failed.length) notices.push(`⚠ Champs non enregistrés : ${failed.join(', ')}.`);
+    }
+
+    let askingReplace = false;
+    // Resolves to false when nothing was loaded (password or confirmation refused).
     async function loadPdfBuffer(buf, name, append = false) {
+      if (!append && dirty && pages.length) {
+        if (askingReplace) return false;
+        askingReplace = true;
+        try {
+          // The desktop app makes this box asynchronous.
+          if (!(await window.confirm('Le document en cours contient des modifications non exportées. Ouvrir un autre document et les perdre ?'))) return false;
+        } finally {
+          askingReplace = false;
+        }
+      }
       const bytes = new Uint8Array(buf.slice(0));
       let pdfJsDoc;
       // Surface download/parse progress on the dropzone for large PDFs
@@ -3185,23 +3920,39 @@
         }
       };
       const openTask = (data, password) => {
-        const task = window.pdfjsLib.getDocument(password ? { data, password } : { data });
+        // No eval: a crafted font could otherwise run code (CVE-2024-4367).
+        const opts = { data, isEvalSupported: false };
+        if (password) opts.password = password;
+        const task = window.pdfjsLib.getDocument(opts);
         task.onProgress = onLoadProgress;
         return task;
       };
       try {
-        pdfJsDoc = await openTask(buf.slice(0)).promise;
-      } catch (err) {
-        if (err && (err.name === 'PasswordException' || /password/i.test(err.message || ''))) {
-          const pwd = window.prompt('Ce PDF est protégé par mot de passe. Entrez le mot de passe pour l’ouvrir :');
-          if (pwd === null) { if (dropSub) dropSub.textContent = dropSubOrig; return; }
-          pdfJsDoc = await openTask(buf.slice(0), pwd).promise;
-        } else {
-          if (dropSub) dropSub.textContent = dropSubOrig;
-          throw err;
+        let pwd = '';
+        while (!pdfJsDoc) {
+          try {
+            pdfJsDoc = await openTask(buf.slice(0), pwd).promise;
+          } catch (err) {
+            if (!err || (err.name !== 'PasswordException' && !/password/i.test(err.message || ''))) throw err;
+            const answer = window.prompt(pwd
+              ? 'Mot de passe incorrect. Réessayez :'
+              : 'Ce PDF est protégé par mot de passe. Entrez le mot de passe pour l’ouvrir :');
+            if (!answer) return false;
+            pwd = answer;
+          }
         }
+      } finally {
+        if (dropSub) dropSub.textContent = dropSubOrig;
       }
-      if (dropSub) dropSub.textContent = dropSubOrig;
+      const source = { bytes, pdfJsDoc, rasterOnly: false };
+      // pdf-lib cannot decrypt, nor repair what pdf.js repairs: copying such
+      // pages would export blank sheets, so they go out as images.
+      try {
+        const probe = await window.PDFLib.PDFDocument.load(bytes, { updateMetadata: false });
+        source.rasterOnly = probe.getPageCount() !== pdfJsDoc.numPages;
+      } catch {
+        source.rasterOnly = true;
+      }
       const srcIdx = append ? sources.length : 0;
 
       if (!append) {
@@ -3210,10 +3961,14 @@
         for (const oldSrc of sources) {
           if (oldSrc.pdfJsDoc) { try { await oldSrc.pdfJsDoc.destroy(); } catch {} }
         }
-        sources = [{ bytes, pdfJsDoc }];
+        sources = [source];
         pages = [];
         activePageIdx = 0;
         selectedId = null;
+        dirty = false;
+        lastDeleted = null;
+        searchMatches = [];
+        $('#psSearchCount', root).textContent = '';
         attachments = [];
         sanitized = false;
         renderAttachmentsList();
@@ -3226,10 +3981,17 @@
         baseName = name.replace(/\.pdf$/i, '');
         const docNameEl = $('#psDocNameInput', root);
         if (docNameEl) docNameEl.value = baseName;
-        await inspectPdfMetadataAndForms(bytes);
+        await inspectPdfMetadataAndForms(source);
       } else {
-        sources.push({ bytes, pdfJsDoc });
+        sources.push(source);
+        dirty = true;
       }
+      // Files already attached to the PDF would otherwise vanish on export.
+      try {
+        const embedded = Object.values((await pdfJsDoc.getAttachments()) || {});
+        embedded.forEach((a) => attachments.push({ id: uid(), name: a.filename || 'piece-jointe', type: 'application/octet-stream', bytes: new Uint8Array(a.content) }));
+        if (embedded.length) renderAttachmentsList();
+      } catch {}
 
       for (let i = 0; i < pdfJsDoc.numPages; i++) {
         pages.push({ id: uid(), sourceIdx: srcIdx, origIndex: i, extraRot: 0, blankA4: false, items: [], undoStack: [], redoStack: [] });
@@ -3239,7 +4001,9 @@
       $('#psStudio', root).style.display = 'flex';
       await renderThumbnails();
       await renderActivePage();
-      showToast(append ? `${pdfJsDoc.numPages} page(s) ajoutée(s) au document.` : `Studio PDF prêt (${pdfJsDoc.numPages} page${pdfJsDoc.numPages > 1 ? 's' : ''}).`);
+      const msg = append ? `${pdfJsDoc.numPages} page(s) ajoutée(s) au document.` : `Studio PDF prêt (${pdfJsDoc.numPages} page${pdfJsDoc.numPages > 1 ? 's' : ''}).`;
+      showToast(source.rasterOnly ? `${msg} Fichier protégé ou endommagé : ses pages seront exportées en images.` : msg);
+      return true;
     }
 
     // =======================================================================
@@ -3250,12 +4014,15 @@
       try {
         const img = await loadImg(url);
         const c = document.createElement('canvas');
-        c.width = img.naturalWidth || 1200;
-        c.height = img.naturalHeight || 900;
+        const iw = img.naturalWidth || 1200;
+        const ih = img.naturalHeight || 900;
+        const fit = Math.min(1, 16000 / Math.max(iw, ih), Math.sqrt(1.2e8 / (iw * ih)));
+        c.width = Math.max(1, Math.round(iw * fit));
+        c.height = Math.max(1, Math.round(ih * fit));
         const ctx = c.getContext('2d');
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(0, 0, c.width, c.height);
-        ctx.drawImage(img, 0, 0);
+        ctx.drawImage(img, 0, 0, c.width, c.height);
         const jpgData = c.toDataURL('image/jpeg', 0.93);
         const doc = await window.PDFLib.PDFDocument.create();
         const embedded = await doc.embedJpg(jpgData);
@@ -3289,9 +4056,17 @@
           wrappedLines.push('');
           continue;
         }
-        const words = rawLine.split(' ');
+        const words = rawLine.replace(/\t/g, '    ').split(' ');
         let cur = '';
-        for (const w of words) {
+        for (let w of words) {
+          // A single word wider than the page (URL, code) is cut into lines.
+          while (w.length > 1 && tctx.measureText(w).width > maxWidth) {
+            if (cur) { wrappedLines.push(cur); cur = ''; }
+            let n = Math.max(1, Math.floor((w.length * maxWidth) / tctx.measureText(w).width));
+            while (n > 1 && tctx.measureText(w.slice(0, n)).width > maxWidth) n--;
+            wrappedLines.push(w.slice(0, n));
+            w = w.slice(n);
+          }
           const test = cur ? `${cur} ${w}` : w;
           if (tctx.measureText(test).width > maxWidth && cur) {
             wrappedLines.push(cur);
@@ -3331,16 +4106,16 @@
         const isAppend = append || loadedCount > 0;
         try {
           if (f.type === 'application/pdf' || /\.pdf$/i.test(f.name)) {
-            await loadPdfBuffer(await f.arrayBuffer(), f.name, isAppend);
+            if (!await loadPdfBuffer(await f.arrayBuffer(), f.name, isAppend)) { if (!isAppend && dirty) return; continue; }
             loadedCount++;
           } else if (f.type.startsWith('image/') || /\.(png|jpe?g|webp|bmp|gif)$/i.test(f.name)) {
             const pdfBytes = await imageBlobToPdfBytes(f);
-            await loadPdfBuffer(pdfBytes.buffer, f.name.replace(/\.[^.]+$/, '.pdf'), isAppend);
+            if (!await loadPdfBuffer(pdfBytes.buffer, f.name.replace(/\.[^.]+$/, '.pdf'), isAppend)) return;
             loadedCount++;
           } else if (f.type.startsWith('text/') || /\.(txt|md|csv|json|log)$/i.test(f.name)) {
             const txt = await f.text();
             const pdfBytes = await textToPdfBytes(txt);
-            await loadPdfBuffer(pdfBytes.buffer, f.name.replace(/\.[^.]+$/, '.pdf'), isAppend);
+            if (!await loadPdfBuffer(pdfBytes.buffer, f.name.replace(/\.[^.]+$/, '.pdf'), isAppend)) return;
             loadedCount++;
           } else {
             showToast(`Format non supporté pour l’aperçu : ${f.name}`);
@@ -3361,14 +4136,14 @@
             if (imgType) {
               const blob = await item.getType(imgType);
               const bytes = await imageBlobToPdfBytes(blob);
-              await loadPdfBuffer(bytes.buffer, 'capture-presse-papiers.pdf', append);
+              if (!await loadPdfBuffer(bytes.buffer, 'capture-presse-papiers.pdf', append)) return;
               return showToast('Image du presse-papiers convertie en page PDF !');
             }
             if (item.types.includes('text/plain')) {
               const txt = await (await item.getType('text/plain')).text();
               if (txt && txt.trim()) {
                 const bytes = await textToPdfBytes(txt);
-                await loadPdfBuffer(bytes.buffer, 'texte-presse-papiers.pdf', append);
+                if (!await loadPdfBuffer(bytes.buffer, 'texte-presse-papiers.pdf', append)) return;
                 return showToast('Texte du presse-papiers converti en page PDF !');
               }
             }
@@ -3378,7 +4153,7 @@
           const txt = await navigator.clipboard.readText();
           if (txt && txt.trim()) {
             const bytes = await textToPdfBytes(txt);
-            await loadPdfBuffer(bytes.buffer, 'texte-presse-papiers.pdf', append);
+            if (!await loadPdfBuffer(bytes.buffer, 'texte-presse-papiers.pdf', append)) return;
             return showToast('Texte du presse-papiers converti en page PDF !');
           }
         }
@@ -3388,12 +4163,14 @@
       const manual = window.prompt('Collez votre texte ici (Ctrl+V) pour créer une page PDF :');
       if (manual && manual.trim()) {
         const bytes = await textToPdfBytes(manual);
-        await loadPdfBuffer(bytes.buffer, 'texte-colle.pdf', append);
+        if (!await loadPdfBuffer(bytes.buffer, 'texte-colle.pdf', append)) return;
         showToast('Page créée depuis votre texte collé !');
       }
     }
 
     bindDropzone($('#psDrop', root), $('#psInput', root), async (files) => {
+      // Reset first, or picking the same file again would not fire "change".
+      $('#psInput', root).value = '';
       await loadFilesIntoStudio(files, false);
     });
 
@@ -3409,6 +4186,8 @@
 
     function addStyledBlankPage(pageStyle = 'blank', silent = false) {
       pages.push({ id: uid(), sourceIdx: -1, origIndex: -1, extraRot: 0, blankA4: true, pageStyle, items: [], undoStack: [], redoStack: [] });
+      dirty = true;
+      lastDeleted = null;
       activePageIdx = pages.length - 1;
       renderThumbnails();
       renderActivePage();
@@ -3423,13 +4202,18 @@
     $('#psOpenNewBtn', root).addEventListener('click', () => {
       $('#psStudio', root).style.display = 'none';
       $('#psUploadWrap', root).style.display = 'block';
+      $('#psBackToDocBtn', root).style.display = pages.length ? '' : 'none';
+    });
+    $('#psBackToDocBtn', root).addEventListener('click', () => {
+      $('#psUploadWrap', root).style.display = 'none';
+      $('#psStudio', root).style.display = 'flex';
+      renderActivePage();
     });
 
     $('#psAppendPdfInput', root).addEventListener('change', async (e) => {
-      if (e.target.files?.length) {
-        await loadFilesIntoStudio(e.target.files, true);
-      }
+      const files = Array.from(e.target.files || []);
       e.target.value = '';
+      if (files.length) await loadFilesIntoStudio(files, true);
     });
 
     // =======================================================================
@@ -3458,6 +4242,7 @@
       for (const f of files) {
         const bytes = new Uint8Array(await f.arrayBuffer());
         attachments.push({ id: uid(), name: f.name, type: f.type || 'application/octet-stream', bytes });
+        dirty = true;
       }
       renderAttachmentsList();
       if (files.length) showToast(`${files.length} pièce(s) jointe(s) intégrée(s) au conteneur PDF.`);
@@ -3467,56 +4252,67 @@
     // =======================================================================
     // TAB 3: SECURITY — PERMANENT KEYWORD / EMAIL / PHONE REDACTION & SANITIZE
     // =======================================================================
-    async function autoRedactByMatcher(matcherFn, label) {
+    async function autoRedactByMatcher(re, label) {
       let totalHits = 0;
       let pagesHit = 0;
+      let unread = 0;
       for (let i = 0; i < pages.length; i++) {
         const p = pages[i];
-        if (p.blankA4 || !sources[p.sourceIdx]) continue;
-        const pdfPage = await sources[p.sourceIdx].pdfJsDoc.getPage(p.origIndex + 1);
-        const rot = (pdfPage.rotate + p.extraRot) % 360;
-        const vp = pdfPage.getViewport({ scale: 1, rotation: rot });
-        const tc = await pdfPage.getTextContent();
-        let hitOnPage = 0;
-        for (const item of tc.items) {
-          if (item.str && matcherFn(item.str)) {
-            if (hitOnPage === 0) pushUndo(p);
-            const tx = window.pdfjsLib.Util.transform(vp.transform, item.transform);
-            const fh = Math.hypot(tx[2], tx[3]) || 12;
-            p.items.push({
-              id: uid(),
-              type: 'blackout',
-              x: Math.max(0, tx[4] / vp.width - 0.003),
-              y: Math.max(0, (tx[5] - fh * 0.92) / vp.height - 0.002),
-              w: Math.min(1, Math.max(0.02, (item.width || 10) / vp.width) + 0.006),
-              h: Math.min(1, Math.max(0.015, (fh * 1.18) / vp.height) + 0.004),
-              opacity: 1
-            });
-            hitOnPage++;
-            totalHits++;
+        const { w, h } = await pageDisplaySize(p);
+        const W = 780, H = (780 * h) / w;
+        const items = await getPageTextItems(p);
+        if (!p.blankA4 && !items.length) unread++;
+        const boxes = findTextRuns(items, re);
+        // Text added in the studio counts too.
+        const matches = (s) => { re.lastIndex = 0; return re.test(String(s ?? '')); };
+        p.items.forEach((it) => {
+          if ((it.type === 'text' || it.type === 'note') && matches(it.text)) {
+            const b = getItemBounds(it, W, H, overlayCtx);
+            boxes.push(itemCoverBox({ x: b.x / W, y: b.y / H, w: b.w / W, h: b.h / H, rotDeg: it.rotDeg }, w, h));
+          } else if (it.type === 'table' && it.rows) {
+            const cw = it.w / Math.max(1, it.rows[0].length), rh = it.h / it.rows.length;
+            it.rows.forEach((row, r) => row.forEach((cell, c) => {
+              if (matches(cell)) boxes.push({ x: it.x + c * cw, y: it.y + r * rh, w: cw, h: rh });
+            }));
+          } else if (it.type === 'chart' && [it.title, ...(it.data || []).map((d) => d.label)].some(matches)) {
+            boxes.push({ x: it.x, y: it.y, w: it.w, h: it.h });
           }
-        }
-        if (hitOnPage > 0) pagesHit++;
+        });
+        const masks = p.items.filter((it) => it.type === 'blackout').map((it) => itemCoverBox(it, w, h));
+        const fresh = boxes.filter((b) => !masks.some((m) => m.x <= b.x && m.y <= b.y && m.x + m.w >= b.x + b.w && m.y + m.h >= b.y + b.h));
+        if (!fresh.length) continue;
+        pushUndo(p);
+        fresh.forEach((b) => p.items.push({
+          id: uid(),
+          type: 'blackout',
+          x: b.x - 0.003,
+          y: b.y - 0.002,
+          w: b.w + 0.006,
+          h: b.h + 0.004,
+          opacity: 1
+        }));
+        totalHits += fresh.length;
+        pagesHit++;
       }
       redrawOverlay();
-      if (!totalHits) return showToast(`Aucune occurrence trouvée pour ${label}.`);
-      showToast(`${totalHits} zone(s) biffée(s) sur ${pagesHit} page(s) ! L’aplatissement 200 DPI détruira le texte à l’export.`);
+      const warn = unread ? ` ⚠ ${unread} page(s) sans texte lisible (scan) non analysée(s) : vérifiez-les à la main.` : '';
+      if (!totalHits) return showToast(`Aucune nouvelle occurrence trouvée pour ${label}.${warn}`);
+      const flat = $('#psFlattenRedacted', root).checked;
+      showToast(`${totalHits} zone(s) biffée(s) sur ${pagesHit} page(s). ${flat ? 'Le texte sera détruit à l’export.' : '⚠ L’aplatissement est désactivé : le texte restera récupérable dans le PDF exporté.'}${warn}`);
     }
 
     $('#psRedactWordBtn', root).addEventListener('click', async () => {
       const q = $('#psRedactQuery', root).value.trim().toLowerCase();
       if (!q) return showToast('Entrez un mot ou motif à biffer.');
-      await autoRedactByMatcher((s) => s.toLowerCase().includes(q), `"${q}"`);
+      await autoRedactByMatcher(keywordRegex(q), `"${q}"`);
     });
 
     $('#psRedactEmailsBtn', root).addEventListener('click', async () => {
-      const re = /[\w.+-]+@[\w-]+\.[a-z]{2,}/i;
-      await autoRedactByMatcher((s) => re.test(s), 'les adresses e-mail');
+      await autoRedactByMatcher(/[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}/gi, 'les adresses e-mail');
     });
 
     $('#psRedactPhonesBtn', root).addEventListener('click', async () => {
-      const re = /(?:\+?\d[\s.-]?){8,14}/;
-      await autoRedactByMatcher((s) => re.test(s), 'les numéros de téléphone');
+      await autoRedactByMatcher(/(?:\+?\(?\d\)?[^\S\n]?[.\-/]?[^\S\n]?){8,15}/g, 'les numéros de téléphone');
     });
 
     $('#psSanitizeBtn', root).addEventListener('click', () => {
@@ -3524,11 +4320,14 @@
       $('#psMetaAuthor', root).value = '';
       $('#psMetaSubject', root).value = '';
       sanitized = true;
-      showToast('Assainissement activé : toutes les métadonnées cachées seront purgées à l’export.');
+      dirty = true;
+      const kept = attachments.length ? ` ${attachments.length} pièce(s) jointe(s) conservée(s) : retirez-les dans « Mise en p. » si besoin.` : '';
+      showToast(`Assainissement activé : les métadonnées seront purgées à l’export.${kept}`);
     });
 
+    // A title typed after the purge is written alone; the purge itself stays on.
     ['#psMetaTitle', '#psMetaAuthor', '#psMetaSubject'].forEach((sel) => {
-      $(sel, root).addEventListener('input', () => { sanitized = false; });
+      $(sel, root).addEventListener('input', () => { dirty = true; });
     });
 
     // =======================================================================
@@ -3541,83 +4340,115 @@
       const btn = $('#psOcrPageBtn', root);
       const out = $('#psOcrOut', root);
       btn.disabled = true;
-      btn.textContent = '⏳ OCR en cours (local)…';
+      btn.textContent = '⏳ OCR en cours…';
+      let scan = null;
       try {
-        const res = await window.Tesseract.recognize(baseCanvas, 'fra+eng');
+        // Recognize the page itself at 200 DPI, not the on-screen zoom level.
+        const ocrDir = new URL('./vendor/ocr/', document.baseURI).href;
+        const rotAtStart = p.extraRot;
+        scan = await renderPageToCanvas(p, 200 / 72, { annotate: false });
+        const res = await window.Tesseract.recognize(scan, 'fra+eng', {
+          // Engine and languages ship with the app: nothing is downloaded.
+          workerPath: ocrDir + 'worker.min.js', corePath: ocrDir, langPath: ocrDir,
+          workerBlobURL: false, cacheMethod: 'none'
+        });
         const text = (res?.data?.text || '').trim();
+        const lines = res?.data?.lines || [];
+        let words = lines.flatMap((l) => (l.words || []).map((wd, i, all) => ({
+          str: wd.text,
+          x: wd.bbox.x0 / scan.width,
+          y: wd.bbox.y0 / scan.height,
+          w: (wd.bbox.x1 - wd.bbox.x0) / scan.width,
+          h: (wd.bbox.y1 - wd.bbox.y0) / scan.height,
+          eol: i === all.length - 1
+        })));
+        for (let r = rotAtStart; r !== p.extraRot; r = (r + 90) % 360) words = rotateWordsCw(words);
+        p.ocrWords = words;
         p.ocrText = text;
         out.value = text || '(Aucun texte détecté sur cette page)';
         out.style.display = 'block';
-        showToast('OCR terminé ! Une couche texte invisible sera aussi intégrée à l’export PDF.');
+        showToast(text ? 'OCR terminé ! Le texte reconnu sera intégré à l’export PDF (sauf sous les biffures).' : 'OCR terminé : aucun texte reconnu sur cette page.');
       } catch (err) {
         console.error(err);
-        showToast('Erreur OCR sur cette page.');
+        const msg = 'La lecture du texte a échoué : ' + (err?.message || err);
+        out.value = msg;
+        out.style.display = 'block';
+        showToast(msg);
       } finally {
+        if (scan) freeCanvas(scan);
         btn.disabled = false;
         btn.textContent = '🔍 Lancer OCR sur cette page';
       }
     });
 
-    function parsePageRange(spec, maxPages) {
-      const set = new Set();
-      for (const part of String(spec || '').split(',')) {
-        const trimmed = part.trim();
-        if (!trimmed) continue;
-        if (trimmed.includes('-')) {
-          const [aRaw, bRaw] = trimmed.split('-');
-          const a = Math.max(1, parseInt(aRaw, 10) || 1);
-          const b = Math.min(maxPages, parseInt(bRaw, 10) || maxPages);
-          for (let n = Math.min(a, b); n <= Math.max(a, b); n++) set.add(n - 1);
-        } else {
-          const n = parseInt(trimmed, 10);
-          if (n >= 1 && n <= maxPages) set.add(n - 1);
-        }
+    // "1-3, 5" -> [{ label, idxs }]. Parts that do not exist are reported, not guessed.
+    function parsePageRanges(spec, maxPages) {
+      const parts = [];
+      const bad = [];
+      for (const part of String(spec || '').split(/[,;]/)) {
+        const t = part.trim();
+        if (!t) continue;
+        const m = t.match(/^(\d+)?\s*([-–])?\s*(\d+)?$/);
+        if (!m || (!m[1] && !m[3])) { bad.push(t); continue; }
+        const a = m[1] ? Number(m[1]) : 1;
+        const b = m[2] ? (m[3] ? Number(m[3]) : maxPages) : a;
+        const lo = Math.min(a, b), hi = Math.max(a, b);
+        if (lo < 1 || hi > maxPages) { bad.push(t); continue; }
+        parts.push({ label: lo === hi ? `${lo}` : `${lo}-${hi}`, idxs: Array.from({ length: hi - lo + 1 }, (_, k) => lo - 1 + k) });
       }
-      return Array.from(set).sort((a, b) => a - b);
+      return { parts, bad };
     }
 
-    $('#psSplitBtn', root).addEventListener('click', async () => {
-      const idxs = parsePageRange($('#psSplitRange', root).value, pages.length);
-      if (!idxs.length) return showToast(`Plage invalide (1 à ${pages.length}). Ex: 1-3, 5`);
+    // Shared frame of the split / extract jobs.
+    async function runSplitJob(btn, fn) {
+      if (currentJob) return showToast('Une exportation est déjà en cours.');
+      const { parts, bad } = parsePageRanges($('#psSplitRange', root).value, pages.length);
+      if (bad.length) return showToast(`Plage invalide : ${bad.join(', ')} (le document a ${pages.length} page(s)). Ex : 1-3, 5`);
+      btn.disabled = true;
+      const job = startJob();
+      const notices = [];
       try {
-        const splitDoc = await window.PDFLib.PDFDocument.create();
-        const loaded = {};
-        for (const idx of idxs) {
-          const p = pages[idx];
-          if (p.blankA4) {
-            splitDoc.addPage([595.28, 841.89]);
-          } else {
-            if (!loaded[p.sourceIdx]) {
-              loaded[p.sourceIdx] = await window.PDFLib.PDFDocument.load(sources[p.sourceIdx].bytes, { ignoreEncryption: true });
-            }
-            const [copied] = await splitDoc.copyPages(loaded[p.sourceIdx], [p.origIndex]);
-            const rot = ((copied.getRotation().angle || 0) + p.extraRot) % 360;
-            if (p.extraRot) copied.setRotation(window.PDFLib.degrees(rot));
-            splitDoc.addPage(copied);
-          }
-        }
-        const bytes = await splitDoc.save();
-        downloadBlob(new Blob([bytes], { type: 'application/pdf' }), `${baseName}-extrait.pdf`);
-        incrementProcessed(1);
-        showToast(`${idxs.length} page(s) extraite(s) dans ${baseName}-extrait.pdf !`);
+        await fn(parts, job, notices);
       } catch (err) {
+        if (err && err.name === 'JobCancelled') return showToast('Extraction annulée.');
         console.error(err);
         showToast('Erreur lors de l’extraction des pages.');
+      } finally {
+        btn.disabled = false;
+        $('#psExportPdfBtn', root).textContent = '⬇ Exporter';
+        endJob();
       }
-    });
+    }
+
+    $('#psSplitBtn', root).addEventListener('click', () => runSplitJob($('#psSplitBtn', root), async (parts, job, notices) => {
+      if (!parts.length) return showToast(`Indiquez les pages à extraire (1 à ${pages.length}). Ex : 1-3, 5`);
+      const idxs = [...new Set(parts.flatMap((x) => x.idxs))].sort((a, b) => a - b);
+      const bytes = await buildPdfBytes(idxs, { extract: true, job, notices });
+      await deliver(new Blob([bytes], { type: 'application/pdf' }), `${fileBase()}-extrait.pdf`,
+        `${idxs.length} page(s) extraite(s), annotations comprises.`, { notice: notices.join(' ') });
+    }));
+
+    $('#psSplitFilesBtn', root).addEventListener('click', () => runSplitJob($('#psSplitFilesBtn', root), async (parts, job, notices) => {
+      const list = parts.length ? parts : pages.map((_, i) => ({ label: `${i + 1}`, idxs: [i] }));
+      const zip = new window.JSZip();
+      const used = new Set();
+      for (const [n, { label, idxs }] of list.entries()) {
+        await jobStep(job, n, list.length);
+        let name = `${fileBase()}-p${label}.pdf`;
+        for (let k = 2; used.has(name); k++) name = `${fileBase()}-p${label}_${k}.pdf`;
+        used.add(name);
+        zip.file(name, await buildPdfBytes(idxs, { extract: true, job, notices }));
+      }
+      const blob = await zip.generateAsync({ type: 'blob' });
+      await deliver(blob, `${fileBase()}-fractionne.zip`, `${list.length} PDF créés.`, { notice: [...new Set(notices)].join(' ') });
+    }));
 
     async function extractAllTextLinesFromStudio() {
       const perPage = [];
       for (let i = 0; i < pages.length; i++) {
         const p = pages[i];
-        let txt = '';
-        if (!p.blankA4 && sources[p.sourceIdx]) {
-          const pg = await sources[p.sourceIdx].pdfJsDoc.getPage(p.origIndex + 1);
-          const tc = await pg.getTextContent();
-          txt = tc.items.map((it) => it.str).join(' ');
-        }
-        if (!txt.trim() && p.ocrText) txt = p.ocrText;
-        const added = p.items.filter((it) => it.type === 'text').map((it) => it.text).join(' ');
+        const txt = (await getVisibleTextItems(p)).map((it) => it.str).join(' ');
+        const added = (await getAddedRows(p)).map((r) => r.join(' ')).join(' ');
         perPage.push(`${txt} ${added}`.replace(/\s+/g, ' ').trim());
       }
       return perPage;
@@ -3631,7 +4462,7 @@
       out.textContent = 'Comparaison en cours…';
       try {
         const buf = await f.arrayBuffer();
-        const v2Doc = await window.pdfjsLib.getDocument({ data: buf }).promise;
+        const v2Doc = await window.pdfjsLib.getDocument({ data: buf, isEvalSupported: false }).promise;
         const v1Pages = await extractAllTextLinesFromStudio();
         const v2Pages = [];
         for (let i = 1; i <= v2Doc.numPages; i++) {
@@ -3641,7 +4472,8 @@
         }
         const maxP = Math.max(v1Pages.length, v2Pages.length);
         let diffs = 0;
-        const html = [`<div style="font-weight:700;margin-bottom:6px;">v1 (${v1Pages.length} p.) vs ${f.name} (${v2Pages.length} p.)</div>`];
+        const html = [`<div style="font-weight:700;margin-bottom:6px;">v1 (${v1Pages.length} p.) vs ${escapeHtml(f.name)} (${v2Pages.length} p.)</div>`];
+        const wordList = (ws) => escapeHtml(ws.slice(0, 18).join(' ')) + (ws.length > 18 ? ` … (+${ws.length - 18})` : '');
         for (let i = 0; i < maxP; i++) {
           const a = v1Pages[i] || '';
           const b = v2Pages[i] || '';
@@ -3649,14 +4481,17 @@
           diffs++;
           const wordsA = new Set(a.split(' ').filter(Boolean));
           const wordsB = new Set(b.split(' ').filter(Boolean));
-          const removed = [...wordsA].filter((w) => !wordsB.has(w)).slice(0, 18);
-          const added = [...wordsB].filter((w) => !wordsA.has(w)).slice(0, 18);
+          const removed = [...wordsA].filter((w) => !wordsB.has(w));
+          const added = [...wordsB].filter((w) => !wordsA.has(w));
           html.push(`<div style="margin-bottom:6px;border-top:1px solid var(--border);padding-top:4px;"><strong>Page ${i + 1} modifiée</strong>`);
-          if (removed.length) html.push(`<div style="color:#ef4444;">− ${removed.join(' ')}</div>`);
-          if (added.length) html.push(`<div style="color:#10b981;">+ ${added.join(' ')}</div>`);
+          if (removed.length) html.push(`<div style="color:#ef4444;">− ${wordList(removed)}</div>`);
+          if (added.length) html.push(`<div style="color:#10b981;">+ ${wordList(added)}</div>`);
+          if (!removed.length && !added.length) html.push('<div>Mêmes mots, ordre ou répétitions différents.</div>');
           html.push('</div>');
         }
-        if (diffs === 0) {
+        if (!v1Pages.some(Boolean) && !v2Pages.some(Boolean)) {
+          out.textContent = '⚠ Aucun des deux PDF ne contient de texte (scans ?) : comparaison impossible.';
+        } else if (diffs === 0) {
           out.innerHTML = '<div style="color:#10b981;font-weight:700;">✓ Aucune différence textuelle détectée entre les deux PDF.</div>';
         } else {
           out.innerHTML = html.join('');
@@ -3693,8 +4528,7 @@
             formats.add('210×297 mm (A4)');
           } else {
             const pg = await sources[p.sourceIdx].pdfJsDoc.getPage(p.origIndex + 1);
-            const rot = (pg.rotate + p.extraRot) % 360;
-            const vp = pg.getViewport({ scale: 1, rotation: rot });
+            const vp = pg.getViewport({ scale: 1, rotation: pageRotation(pg, p) });
             const wMm = Math.round(vp.width * MM_PER_PT);
             const hMm = Math.round(vp.height * MM_PER_PT);
             formats.add(`${wMm}×${hMm} mm`);
@@ -3714,7 +4548,8 @@
           `⌨ Formulaires AcroForm : ${existingForms} détecté(s) + ${totalFormsCreated} créé(s)`,
           `🔗 Liens : ${totalLinks} • 📎 Pièces jointes : ${attachments.length}`,
           `■ Biffures : ${totalRedacts}` + (totalRedacts ? ($('#psFlattenRedacted', root).checked ? ' (✓ Aplatissement 200 DPI actif)' : ' (⚠ Activez aplatissement !)') : ''),
-          `🧹 Métadonnées : ${sanitized ? '✓ Assainies (0 trace)' : 'Conservées / éditables'}`,
+          ...(sources.some((s) => s.rasterOnly) ? ['⚠ Fichier protégé ou endommagé : pages exportées en images'] : []),
+          `🧹 Métadonnées : ${sanitized ? '✓ Purgées à l’export' : 'Titre, auteur et sujet conservés'}`,
           `🖨 Traits de coupe : ${$('#psCropMarks', root).checked ? '✓ Activés' : 'Désactivés'}`
         ];
         out.textContent = lines.join('\n');
@@ -3724,7 +4559,7 @@
       }
     });
 
-    $('#psExportCommentsBtn', root).addEventListener('click', () => {
+    $('#psExportCommentsBtn', root).addEventListener('click', async () => {
       const outLines = [`=== RÉCAPITULATIF DES ANNOTATIONS — ${baseName} ===`, `Exporté le ${new Date().toLocaleString('fr-FR')}`, ''];
       let count = 0;
       pages.forEach((pg, pi) => {
@@ -3739,9 +4574,7 @@
         });
       });
       if (!count) return showToast('Aucune annotation à exporter.');
-      downloadBlob(new Blob([outLines.join('\n')], { type: 'text/plain;charset=utf-8' }), `${baseName}-commentaires.txt`);
-      incrementProcessed(1);
-      showToast(`${count} annotation(s) exportée(s) en .TXT !`);
+      await deliver(new Blob([outLines.join('\n')], { type: 'text/plain;charset=utf-8' }), `${fileBase()}-commentaires.txt`, `${count} annotation(s) exportée(s) en .TXT !`);
     });
 
     // =======================================================================
@@ -3755,44 +4588,45 @@
       a5: [419.53, 595.28]
     };
 
-    function exportCurrentCanvasImage(mime, ext, label) {
-      const p = curPage();
-      const c = document.createElement('canvas');
-      c.width = baseCanvas.width;
-      c.height = baseCanvas.height;
-      const ctx = c.getContext('2d');
-      if (mime === 'image/jpeg') {
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, c.width, c.height);
-      }
-      ctx.drawImage(baseCanvas, 0, 0);
-      if (p) {
-        const ann = document.createElement('canvas');
-        ann.width = c.width;
-        ann.height = c.height;
-        drawAnnotations(ann.getContext('2d'), p.items, c.width, c.height, { forExport: true, pagePt: currentPagePt });
-        ctx.drawImage(ann, 0, 0);
-      }
-      c.toBlob((blob) => {
-        if (!blob) return;
-        downloadBlob(blob, `${baseName}-page-${activePageIdx + 1}.${ext}`);
-        incrementProcessed(1);
-        showToast(`Page ${activePageIdx + 1} exportée en ${label}.`);
-      }, mime, 0.92);
+    async function exportCurrentPageImage(mime, ext, label) {
+      const idx = activePageIdx;
+      const cfg = readDecorCfg();
+      // Rendered at 200 DPI: the on-screen canvas depends on the zoom.
+      const c = await renderPageToCanvas(pages[idx], 200 / 72, { decor: cfg.active ? cfg : null, pageIdx: idx });
+      const blob = await canvasBlob(c, mime, 0.92);
+      freeCanvas(c);
+      await deliver(blob, `${fileBase()}-page-${idx + 1}.${ext}`, `Page ${idx + 1} exportée en ${label}.`);
+    }
+
+    function readDecorCfg() {
+      const val = (sel) => $(sel, root).value.trim();
+      const cfg = {
+        pageNumMode: $('#psPageNumbers', root).value,
+        globalWm: val('#psGlobalWm'),
+        headerTxt: val('#psHeaderTxt'),
+        footerTxt: val('#psFooterTxt'),
+        batesPrefix: val('#psBatesPrefix'),
+        batesStart: Math.max(1, parseInt($('#psBatesStart', root).value, 10) || 1),
+        cropMarks: $('#psCropMarks', root).checked
+      };
+      cfg.active = cfg.pageNumMode !== 'none' || !!cfg.globalWm || !!cfg.headerTxt || !!cfg.footerTxt || !!cfg.batesPrefix || cfg.cropMarks;
+      return cfg;
     }
 
     function escapeHtml(s) {
-      return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      const map = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+      return String(s ?? '').replace(/[&<>"']/g, (c) => map[c]);
     }
 
     function toRtfUnicode(str) {
       let out = '';
-      for (const ch of String(str || '')) {
+      // UTF-16 units, signed: an emoji takes two \u groups in RTF.
+      for (const ch of String(str || '').split('')) {
         const code = ch.charCodeAt(0);
         if (ch === '\\' || ch === '{' || ch === '}') out += `\\${ch}`;
         else if (ch === '\n') out += '\\par\n';
         else if (code < 128) out += ch;
-        else out += `\\u${code}?`;
+        else out += `\\u${code > 32767 ? code - 65536 : code}?`;
       }
       return out;
     }
@@ -3919,33 +4753,40 @@
     }
 
     async function extractStructuredRowsFromPage(p) {
-      if (p.blankA4 || !sources[p.sourceIdx]) return p.ocrText ? [p.ocrText.split('\n')] : [];
-      const pg = await sources[p.sourceIdx].pdfJsDoc.getPage(p.origIndex + 1);
-      const tc = await pg.getTextContent();
-      const rowsMap = new Map();
-      for (const it of tc.items) {
-        if (!it.str || !it.str.trim()) continue;
-        const y = Math.round((it.transform?.[5] || 0) / 6) * 6;
-        const x = it.transform?.[4] || 0;
-        if (!rowsMap.has(y)) rowsMap.set(y, []);
-        rowsMap.get(y).push({ x, str: it.str.trim() });
+      const { h } = await pageDisplaySize(p);
+      const items = (await getVisibleTextItems(p))
+        .filter((t) => t.str.trim())
+        .map((t) => ({ ...t, cy: (t.y + t.h / 2) * h }))
+        .sort((a, b) => a.cy - b.cy);
+      const rows = [];
+      let rowY = -1e9;
+      for (const t of items) {
+        if (t.cy - rowY > Math.max(3, t.h * h * 0.35)) { rows.push([]); rowY = t.cy; }
+        rows[rows.length - 1].push(t);
       }
-      return Array.from(rowsMap.entries())
-        .sort((a, b) => b[0] - a[0])
-        .map(([, cells]) => cells.sort((a, b) => a.x - b.x).map((c) => c.str));
+      return rows.map((cells) => {
+        cells.sort((a, b) => a.x - b.x);
+        // Recognized words are single words, not table cells.
+        if (cells[0].ocr) return [cells.map((c) => c.str).join(' ')];
+        return cells.map((c) => c.str.trim());
+      });
     }
 
     $('#psExportPdfBtn', root).addEventListener('click', async () => {
       const expFmt = $('#psExportFormat', root).value;
-      if (expFmt === 'png') return exportCurrentCanvasImage('image/png', 'png', 'PNG HD');
-      if (expFmt === 'jpg') return exportCurrentCanvasImage('image/jpeg', 'jpg', 'JPEG');
-      if (expFmt === 'webp') return exportCurrentCanvasImage('image/webp', 'webp', 'WebP');
+      if (!pages.length) return;
+      if (currentJob) return showToast('Une exportation est déjà en cours.');
 
       const btn = $('#psExportPdfBtn', root);
       btn.disabled = true;
       btn.textContent = 'Exportation…';
+      const job = startJob();
 
       try {
+        if (expFmt === 'png') return await exportCurrentPageImage('image/png', 'png', 'PNG HD');
+        if (expFmt === 'jpg') return await exportCurrentPageImage('image/jpeg', 'jpg', 'JPEG');
+        if (expFmt === 'webp') return await exportCurrentPageImage('image/webp', 'webp', 'WebP');
+
         // TEXT / HTML / NATIVE WORD (.docx) / NATIVE EXCEL (.xlsx) / CSV / RTF EXPORTS
         if (['txt', 'html', 'docx', 'xlsx', 'csv', 'rtf'].includes(expFmt)) {
           const xmlEsc = (s) => String(s ?? '')
@@ -3960,14 +4801,10 @@
           const pagesRows = [];
           const allCsvRows = [];
           for (let i = 0; i < pages.length; i++) {
-            const rows = await extractStructuredRowsFromPage(pages[i]);
-            const extraTexts = pages[i].items.filter((x) => x.type === 'text').map((x) => x.text).filter(Boolean);
-            const finalRows = rows.length ? rows.slice() : (pages[i].ocrText ? pages[i].ocrText.split('\n').map((l) => [l]) : []);
-            extraTexts.forEach((et) => finalRows.push([et]));
+            await jobStep(job, i, pages.length);
+            const finalRows = [...await extractStructuredRowsFromPage(pages[i]), ...await getAddedRows(pages[i])];
             pagesRows.push(finalRows);
-
-            const joined = rows.map((r) => r.join(' ')).join('\n') || pages[i].ocrText || '';
-            pagesText.push([joined, extraTexts.join('\n')].filter(Boolean).join('\n'));
+            pagesText.push(finalRows.map((r) => r.join(' ')).join('\n'));
             if (expFmt === 'csv') {
               if (i > 0) allCsvRows.push([]);
               allCsvRows.push([`--- Page ${i + 1} ---`]);
@@ -3977,18 +4814,14 @@
 
           if (expFmt === 'txt') {
             const txtOut = pagesText.map((t, i) => `--- Page ${i + 1} ---\n${t}`).join('\n\n');
-            downloadBlob(new Blob([txtOut.trim() || '(Aucun texte détecté)'], { type: 'text/plain;charset=utf-8' }), `${baseName}.txt`);
-            incrementProcessed(1);
-            return showToast('Document exporté en .TXT !');
+            return await deliver(new Blob([txtOut.trim() || '(Aucun texte détecté)'], { type: 'text/plain;charset=utf-8' }), `${fileBase()}.txt`, 'Document exporté en .TXT !');
           }
 
           if (expFmt === 'csv') {
             const csv = '\uFEFF' + allCsvRows
               .map((row) => row.map((cell) => `"${String(cell || '').replace(/"/g, '""')}"`).join(';'))
               .join('\r\n');
-            downloadBlob(new Blob([csv], { type: 'text/csv;charset=utf-8' }), `${baseName}.csv`);
-            incrementProcessed(1);
-            return showToast('Tableaux & lignes exportés en CSV (compatible Excel) !');
+            return await deliver(new Blob([csv], { type: 'text/csv;charset=utf-8' }), `${fileBase()}.csv`, 'Tableaux & lignes exportés en CSV (compatible Excel) !');
           }
 
           if (expFmt === 'xlsx') {
@@ -4011,7 +4844,9 @@
                   const val = String(rawVal ?? '').trim();
                   const ref = `${colLetter(ci)}${ri + 1}`;
                   const numCandidate = val.replace(/\s/g, '').replace(',', '.');
-                  if (val && /^-?\d+(\.\d+)?$/.test(numCandidate) && Number.isFinite(Number(numCandidate))) {
+                  // Phone numbers, codes and account numbers must stay text:
+                  // Excel would drop leading zeros and digits beyond the 15th.
+                  if (/^-?(0|[1-9]\d*|[1-9]\d{0,2}(\s\d{3})+)([.,]\d+)?$/.test(val) && numCandidate.replace(/\D/g, '').length <= 15) {
                     return `<c r="${ref}" t="n"><v>${numCandidate}</v></c>`;
                   }
                   return `<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${xmlEsc(val)}</t></is></c>`;
@@ -4031,9 +4866,7 @@
             zip.file('xl/_rels/workbook.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${sheetRels.join('')}</Relationships>`);
 
             const xlsxBlob = await zip.generateAsync({ type: 'blob', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
-            downloadBlob(xlsxBlob, `${baseName}.xlsx`);
-            incrementProcessed(1);
-            return showToast('Classeur Excel natif (.XLSX) généré 100 % en local !');
+            return await deliver(xlsxBlob, `${fileBase()}.xlsx`, 'Classeur Excel natif (.XLSX) généré 100 % en local !');
           }
 
           if (expFmt === 'docx') {
@@ -4062,7 +4895,7 @@
                     }
                     return `<w:tr>${cells.join('')}</w:tr>`;
                   }).join('');
-                  bodyParts.push(`<w:tbl><w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4" w:color="CBD5E1"/><w:bottom w:val="single" w:sz="4" w:color="CBD5E1"/><w:left w:val="single" w:sz="4" w:color="CBD5E1"/><w:right w:val="single" w:sz="4" w:color="CBD5E1"/><w:insideH w:val="single" w:sz="4" w:color="E2E8F0"/><w:insideV w:val="single" w:sz="4" w:color="E2E8F0"/></w:tblBorders></w:tblPr>${trXml}</w:tbl>`);
+                  bodyParts.push(`<w:tbl><w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4" w:color="CBD5E1"/><w:bottom w:val="single" w:sz="4" w:color="CBD5E1"/><w:left w:val="single" w:sz="4" w:color="CBD5E1"/><w:right w:val="single" w:sz="4" w:color="CBD5E1"/><w:insideH w:val="single" w:sz="4" w:color="E2E8F0"/><w:insideV w:val="single" w:sz="4" w:color="E2E8F0"/></w:tblBorders></w:tblPr><w:tblGrid>${'<w:gridCol/>'.repeat(maxCols)}</w:tblGrid>${trXml}</w:tbl><w:p/>`);
                 } else {
                   const line = String(row[0] || '').trim();
                   const isHeading = line.length > 0 && line.length <= 72 && (line === line.toUpperCase() || /^(\d+[\.\)]\s+|CHAPITRE|ARTICLE|TITRE)/i.test(line));
@@ -4080,9 +4913,7 @@
             zip.file('_rels/.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`);
             zip.file('word/document.xml', docXml);
             const docxBlob = await zip.generateAsync({ type: 'blob', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
-            downloadBlob(docxBlob, `${baseName}.docx`);
-            incrementProcessed(1);
-            return showToast('Document Microsoft Word natif (.DOCX) généré 100 % en local !');
+            return await deliver(docxBlob, `${fileBase()}.docx`, 'Document Microsoft Word natif (.DOCX) généré 100 % en local !');
           }
 
           if (expFmt === 'rtf') {
@@ -4090,9 +4921,7 @@
               .map((t, i) => `{\\b Page ${i + 1}}\\par\n${toRtfUnicode(t)}\\par\\page\n`)
               .join('');
             const rtf = `{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Arial;}}\\f0\\fs22\n${rtfBody}}`;
-            downloadBlob(new Blob([rtf], { type: 'application/rtf' }), `${baseName}.rtf`);
-            incrementProcessed(1);
-            return showToast('Document exporté en Texte enrichi (.RTF) !');
+            return await deliver(new Blob([rtf], { type: 'application/rtf' }), `${fileBase()}.rtf`, 'Document exporté en Texte enrichi (.RTF) !');
           }
 
           const htmlBody = pagesText
@@ -4101,9 +4930,7 @@
           const fullHtml = `<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><title>${escapeHtml(baseName)}</title><style>body{font-family:Calibri,Arial,sans-serif;line-height:1.5;max-width:820px;margin:24px auto;color:#111827;}</style></head><body>${htmlBody}</body></html>`;
 
           if (expFmt === 'html') {
-            downloadBlob(new Blob([fullHtml], { type: 'text/html;charset=utf-8' }), `${baseName}.html`);
-            incrementProcessed(1);
-            return showToast('Document exporté en page Web (.HTML) !');
+            return await deliver(new Blob([fullHtml], { type: 'text/html;charset=utf-8' }), `${fileBase()}.html`, 'Document exporté en page Web (.HTML) !');
           }
         }
 
@@ -4116,33 +4943,12 @@
           const sldIdLst = [];
           const slideW = 12192000; // 16:9 widescreen EMU
           const slideH = 6858000;
+          const decorCfg = readDecorCfg();
 
           for (let i = 0; i < pages.length; i++) {
-            const p = pages[i];
-            const c = document.createElement('canvas');
-            let pagePt = { w: 595.28, h: 841.89 };
-            if (p.blankA4) {
-              c.width = 1190;
-              c.height = 1684;
-              const ctx = c.getContext('2d');
-              ctx.fillStyle = '#ffffff';
-              ctx.fillRect(0, 0, c.width, c.height);
-            } else {
-              const pg = await sources[p.sourceIdx].pdfJsDoc.getPage(p.origIndex + 1);
-              const rot = (pg.rotate + p.extraRot) % 360;
-              const vp0 = pg.getViewport({ scale: 1, rotation: rot });
-              pagePt = { w: vp0.width, h: vp0.height };
-              const vp = pg.getViewport({ scale: 1.6, rotation: rot });
-              c.width = Math.round(vp.width);
-              c.height = Math.round(vp.height);
-              await pg.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
-            }
-            const ann = document.createElement('canvas');
-            ann.width = c.width;
-            ann.height = c.height;
-            drawAnnotations(ann.getContext('2d'), p.items, c.width, c.height, { forExport: true, pagePt });
-            c.getContext('2d').drawImage(ann, 0, 0);
-            const jpgBlob = await new Promise((res) => c.toBlob(res, 'image/jpeg', 0.90));
+            await jobStep(job, i, pages.length);
+            const c = await renderPageToCanvas(pages[i], 1.6, { decor: decorCfg.active ? decorCfg : null, pageIdx: i });
+            const jpgBlob = await canvasBlob(c, 'image/jpeg', 0.90);
             const sIdx = i + 1;
             zip.file(`ppt/media/slide${sIdx}.jpg`, jpgBlob);
 
@@ -4151,62 +4957,40 @@
             if (cyEmu > slideH) { cyEmu = slideH; cxEmu = Math.round(slideH * aspect); }
             const offX = Math.round((slideW - cxEmu) / 2);
             const offY = Math.round((slideH - cyEmu) / 2);
+            freeCanvas(c);
 
             const slideXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:pic><p:nvPicPr><p:cNvPr id="2" name="Page ${sIdx}"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rId1"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="${offX}" y="${offY}"/><a:ext cx="${cxEmu}" cy="${cyEmu}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic></p:spTree></p:cSld></p:sld>`;
             zip.file(`ppt/slides/slide${sIdx}.xml`, slideXml);
-            zip.file(`ppt/slides/_rels/slide${sIdx}.xml.rels`, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/slide${sIdx}.jpg"/></Relationships>`);
+            zip.file(`ppt/slides/_rels/slide${sIdx}.xml.rels`, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/slide${sIdx}.jpg"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/></Relationships>`);
             slideOverrides.push(`<Override PartName="/ppt/slides/slide${sIdx}.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>`);
             presRels.push(`<Relationship Id="rId${sIdx}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide${sIdx}.xml"/>`);
             sldIdLst.push(`<p:sldId id="${255 + sIdx}" r:id="rId${sIdx}"/>`);
           }
 
-          zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="jpg" ContentType="image/jpeg"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>${slideOverrides.join('')}</Types>`);
+          zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="jpg" ContentType="image/jpeg"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/><Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/><Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/><Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>${slideOverrides.join('')}</Types>`);
+          addPptxSkeleton(zip, pages.length + 1, presRels);
           zip.file('_rels/.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>`);
-          zip.file('ppt/presentation.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:sldIdLst>${sldIdLst.join('')}</p:sldIdLst><p:sldSz cx="${slideW}" cy="${slideH}"/><p:notesSz cx="6858000" cy="9144000"/></p:presentation>`);
+          zip.file('ppt/presentation.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId${pages.length + 1}"/></p:sldMasterIdLst><p:sldIdLst>${sldIdLst.join('')}</p:sldIdLst><p:sldSz cx="${slideW}" cy="${slideH}"/><p:notesSz cx="6858000" cy="9144000"/></p:presentation>`);
           zip.file('ppt/_rels/presentation.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${presRels.join('')}</Relationships>`);
 
           const pptxBlob = await zip.generateAsync({ type: 'blob', mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation' });
-          downloadBlob(pptxBlob, `${baseName}.pptx`);
-          incrementProcessed(1);
-          return showToast('Présentation PowerPoint native (.PPTX) générée 100 % en local !');
+          return await deliver(pptxBlob, `${fileBase()}.pptx`, 'Présentation PowerPoint (.PPTX) générée : une image par page.');
         }
 
         // ALL PAGES -> ZIP OF HD PNGs
         if (expFmt === 'zip-png') {
           if (!window.JSZip) throw new Error('JSZip non disponible');
           const zip = new window.JSZip();
+          const decorCfg = readDecorCfg();
           for (let i = 0; i < pages.length; i++) {
-            const p = pages[i];
-            const c = document.createElement('canvas');
-            let pagePt = { w: 595.28, h: 841.89 };
-            if (p.blankA4) {
-              c.width = 1190;
-              c.height = 1684;
-              const ctx = c.getContext('2d');
-              ctx.fillStyle = '#ffffff';
-              ctx.fillRect(0, 0, c.width, c.height);
-            } else {
-              const pg = await sources[p.sourceIdx].pdfJsDoc.getPage(p.origIndex + 1);
-              const rot = (pg.rotate + p.extraRot) % 360;
-              const vp0 = pg.getViewport({ scale: 1, rotation: rot });
-              pagePt = { w: vp0.width, h: vp0.height };
-              const vp = pg.getViewport({ scale: 2, rotation: rot });
-              c.width = Math.round(vp.width);
-              c.height = Math.round(vp.height);
-              await pg.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
-            }
-            const ann = document.createElement('canvas');
-            ann.width = c.width;
-            ann.height = c.height;
-            drawAnnotations(ann.getContext('2d'), p.items, c.width, c.height, { forExport: true, pagePt });
-            c.getContext('2d').drawImage(ann, 0, 0);
-            const blob = await new Promise((res) => c.toBlob(res, 'image/png'));
-            zip.file(`${baseName}-page-${String(i + 1).padStart(3, '0')}.png`, blob);
+            await jobStep(job, i, pages.length);
+            const c = await renderPageToCanvas(pages[i], 2, { decor: decorCfg.active ? decorCfg : null, pageIdx: i });
+            const blob = await canvasBlob(c, 'image/png');
+            freeCanvas(c);
+            zip.file(`${fileBase()}-page-${String(i + 1).padStart(3, '0')}.png`, blob);
           }
           const zipBlob = await zip.generateAsync({ type: 'blob' });
-          downloadBlob(zipBlob, `${baseName}-pages-png.zip`);
-          incrementProcessed(pages.length);
-          return showToast(`${pages.length} page(s) exportée(s) en archive .ZIP PNG !`);
+          return await deliver(zipBlob, `${fileBase()}-pages-png.zip`, `${pages.length} page(s) exportée(s) en archive .ZIP PNG !`, { count: pages.length });
         }
 
         // EXTRACT ALL EMBEDDED IMAGES -> ZIP
@@ -4215,10 +4999,14 @@
           const zip = new window.JSZip();
           const OPS = window.pdfjsLib.OPS;
           let imgIdx = 0;
+          let skipped = 0;
           const seenNames = new Set();
           for (let i = 0; i < pages.length; i++) {
             const p = pages[i];
             if (p.blankA4 || !sources[p.sourceIdx]) continue;
+            await jobStep(job, i, pages.length);
+            // The original images still hold what was redacted on the page.
+            if (p.items.some((it) => it.type === 'blackout')) { skipped++; continue; }
             const pg = await sources[p.sourceIdx].pdfJsDoc.getPage(p.origIndex + 1);
             // Force rendering on offscreen tiny canvas so pdf.js populates pg.objs
             const vp = pg.getViewport({ scale: 0.25 });
@@ -4234,7 +5022,8 @@
                 if (!objName || seenNames.has(`${p.sourceIdx}_${objName}`)) continue;
                 seenNames.add(`${p.sourceIdx}_${objName}`);
                 try {
-                  const obj = pg.objs.get(objName);
+                  // Images shared by several pages live in commonObjs ("g_…").
+                  const obj = (String(objName).startsWith('g_') ? pg.commonObjs : pg.objs).get(objName);
                   if (!obj || !obj.width || !obj.height) continue;
                   const ic = document.createElement('canvas');
                   ic.width = obj.width;
@@ -4244,7 +5033,17 @@
                     ictx.drawImage(obj.bitmap, 0, 0);
                   } else if (obj.data) {
                     const idata = ictx.createImageData(obj.width, obj.height);
-                    if (obj.data.length === obj.width * obj.height * 4) {
+                    const oneBitRow = (obj.width + 7) >> 3;
+                    if (obj.data.length === oneBitRow * obj.height) {
+                      // 1 bit per pixel: usual for scanned or faxed pages
+                      for (let y = 0, b = 0; y < obj.height; y++) {
+                        for (let x = 0; x < obj.width; x++, b += 4) {
+                          const v = (obj.data[y * oneBitRow + (x >> 3)] >> (7 - (x & 7))) & 1 ? 255 : 0;
+                          idata.data[b] = idata.data[b + 1] = idata.data[b + 2] = v;
+                          idata.data[b + 3] = 255;
+                        }
+                      }
+                    } else if (obj.data.length === obj.width * obj.height * 4) {
                       idata.data.set(obj.data);
                     } else if (obj.data.length === obj.width * obj.height * 3) {
                       for (let a = 0, b = 0; a < obj.data.length; a += 3, b += 4) {
@@ -4269,305 +5068,423 @@
               }
             }
           }
-          if (imgIdx === 0) return showToast('Aucune image intégrée détectée dans ce PDF.');
+          const notice = skipped ? `${skipped} page(s) biffée(s) ignorée(s) : leurs images d’origine contiennent les données masquées.` : '';
+          if (imgIdx === 0) return showToast(`Aucune image intégrée à extraire. ${notice}`.trim());
           const zipBlob = await zip.generateAsync({ type: 'blob' });
-          downloadBlob(zipBlob, `${baseName}-images.zip`);
-          incrementProcessed(imgIdx);
-          return showToast(`${imgIdx} image(s) intégrée(s) extraite(s) en .ZIP !`);
+          return await deliver(zipBlob, `${fileBase()}-images.zip`, `${imgIdx} image(s) intégrée(s) extraite(s) en .ZIP !`, { count: imgIdx, notice });
         }
 
-        // ===================================================================
-        // FULL ADOBE ACROBAT PRO PDF EXPORT
-        // ===================================================================
-        const loadedSrcDocs = [];
-        for (let s = 0; s < sources.length; s++) {
-          const d = await window.PDFLib.PDFDocument.load(sources[s].bytes, { ignoreEncryption: true });
-          if (s === 0 && Object.keys(formValues).length) {
-            try {
-              const form = d.getForm();
-              for (const [fname, fval] of Object.entries(formValues)) {
-                const field = form.getField(fname);
-                if (field.constructor.name === 'PDFCheckBox') {
-                  fval ? field.check() : field.uncheck();
-                } else if (field.constructor.name === 'PDFTextField') {
-                  field.setText(String(fval));
-                }
-              }
-            } catch {}
+        const notices = [];
+        const bytes = await buildPdfBytes(pages.map((_, i) => i), { job, notices });
+        if (await deliver(new Blob([bytes], { type: 'application/pdf' }), `${fileBase()}-pro.pdf`, 'PDF exporté avec succès.', { notice: notices.join(' ') })) dirty = false;
+      } catch (err) {
+        if (err && err.name === 'JobCancelled') return showToast('Exportation annulée.');
+        console.error(err);
+        showToast('Erreur lors de l’exportation : aucun fichier créé.');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '⬇ Exporter';
+        endJob();
+      }
+    });
+
+    $('#psCancelExportBtn', root).addEventListener('click', () => { if (currentJob) currentJob.cancelled = true; });
+
+    // PowerPoint refuses a presentation without master, layout and theme.
+    function addPptxSkeleton(zip, masterRelNum, presRels) {
+      const head = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+      const ns = 'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"';
+      const rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+      const relsOf = (list) => `${head}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${list.map(([id, type, target]) => `<Relationship Id="${id}" Type="${rel}/${type}" Target="${target}"/>`).join('')}</Relationships>`;
+      const tree = '<p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree>';
+      const srgb = (name, val) => `<a:${name}><a:srgbClr val="${val}"/></a:${name}>`;
+      const font = (name) => `<a:${name}><a:latin typeface="Calibri"/><a:ea typeface=""/><a:cs typeface=""/></a:${name}>`;
+      const fill = '<a:solidFill><a:schemeClr val="phClr"/></a:solidFill>';
+      zip.file('ppt/slideMasters/slideMaster1.xml', `${head}<p:sldMaster ${ns}><p:cSld><p:bg><p:bgPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>${tree}</p:cSld><p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/><p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst></p:sldMaster>`);
+      zip.file('ppt/slideMasters/_rels/slideMaster1.xml.rels', relsOf([['rId1', 'slideLayout', '../slideLayouts/slideLayout1.xml'], ['rId2', 'theme', '../theme/theme1.xml']]));
+      zip.file('ppt/slideLayouts/slideLayout1.xml', `${head}<p:sldLayout ${ns} type="blank"><p:cSld name="Vide">${tree}</p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>`);
+      zip.file('ppt/slideLayouts/_rels/slideLayout1.xml.rels', relsOf([['rId1', 'slideMaster', '../slideMasters/slideMaster1.xml']]));
+      zip.file('ppt/theme/theme1.xml', `${head}<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Toolityy"><a:themeElements><a:clrScheme name="Toolityy">${srgb('dk1', '000000')}${srgb('lt1', 'FFFFFF')}${srgb('dk2', '1F2937')}${srgb('lt2', 'E5E7EB')}${srgb('accent1', '2563EB')}${srgb('accent2', '10B981')}${srgb('accent3', 'F59E0B')}${srgb('accent4', 'EF4444')}${srgb('accent5', '8B5CF6')}${srgb('accent6', '06B6D4')}${srgb('hlink', '1D4ED8')}${srgb('folHlink', '7C3AED')}</a:clrScheme><a:fontScheme name="Toolityy">${font('majorFont')}${font('minorFont')}</a:fontScheme><a:fmtScheme name="Toolityy"><a:fillStyleLst>${fill.repeat(3)}</a:fillStyleLst><a:lnStyleLst>${`<a:ln w="9525">${fill}</a:ln>`.repeat(3)}</a:lnStyleLst><a:effectStyleLst>${'<a:effectStyle><a:effectLst/></a:effectStyle>'.repeat(3)}</a:effectStyleLst><a:bgFillStyleLst>${fill.repeat(3)}</a:bgFillStyleLst></a:fmtScheme></a:themeElements></a:theme>`);
+      presRels.push(`<Relationship Id="rId${masterRelNum}" Type="${rel}/slideMaster" Target="slideMasters/slideMaster1.xml"/>`);
+    }
+
+    // =======================================================================
+    // PDF BUILDER (FULL EXPORT, EXTRACTION AND SPLIT ALL GO THROUGH HERE)
+    // =======================================================================
+    // Load a source for copying: form values written, links resolved, and every
+    // page that must not travel (removed or redacted) taken out of reach.
+    async function openSourceForCopy(s, usedIdx, notices) {
+      const L = window.PDFLib;
+      const N = (x) => L.PDFName.of(x);
+      const src = sources[s];
+      const doc = await L.PDFDocument.load(src.bytes, { updateMetadata: false });
+      if (s === 0 && formDirty.size) applyFormValues(doc, notices);
+      const srcPages = doc.getPages();
+      const usedRefs = new Set([...usedIdx].map((i) => srcPages[i].ref));
+      for (const i of usedIdx) {
+        const links = [];
+        eachPageDict(srcPages[i], (d, ref, k, annots) => {
+          if (d.lookup(N('Subtype')) !== N('Link')) return;
+          const act = d.lookup(N('A'));
+          const dest = d.lookup(N('Dest'))
+            || (act instanceof L.PDFDict && act.lookup(N('S')) === N('GoTo') ? act.lookup(N('D')) : null);
+          if (dest) links.push({ d, k, annots, dest });
+        });
+        // Links are listed last to first, so removing one keeps the others' index.
+        for (const { d, k, annots, dest: raw } of links) {
+          let dest = raw;
+          if (!(dest instanceof L.PDFArray) && dest.decodeText) {
+            const found = await src.pdfJsDoc.getDestination(dest.decodeText()).catch(() => null);
+            dest = found ? explicitDest(doc.context, found, L.PDFRef.of(found[0].num, found[0].gen)) : null;
           }
-          loadedSrcDocs.push(d);
-        }
-
-        const outDoc = await window.PDFLib.PDFDocument.create();
-        const decorCfg = {
-          pageNumMode: $('#psPageNumbers', root).value,
-          globalWm: $('#psGlobalWm', root).value.trim(),
-          headerTxt: $('#psHeaderTxt', root).value.trim(),
-          footerTxt: $('#psFooterTxt', root).value.trim(),
-          batesPrefix: $('#psBatesPrefix', root).value.trim(),
-          batesStart: Math.max(1, parseInt($('#psBatesStart', root).value, 10) || 1),
-          cropMarks: $('#psCropMarks', root).checked
-        };
-        const targetPaper = PAPER_SIZES[$('#psPageFormat', root).value] || null;
-        const optMode = $('#psOptimizeMode', root).value;
-        const flattenRedacted = $('#psFlattenRedacted', root).checked;
-        const cropTopMm = Math.max(0, Number($('#psCropTop', root).value || 0));
-        const cropBottomMm = Math.max(0, Number($('#psCropBottom', root).value || 0));
-        const cropLeftMm = Math.max(0, Number($('#psCropLeft', root).value || 0));
-        const cropRightMm = Math.max(0, Number($('#psCropRight', root).value || 0));
-        const hasDecor = decorCfg.pageNumMode !== 'none' || !!decorCfg.globalWm || !!decorCfg.headerTxt || !!decorCfg.footerTxt || !!decorCfg.batesPrefix || decorCfg.cropMarks;
-
-        const outForm = outDoc.getForm();
-        const usedFieldNames = new Set();
-        let ocrFont = null;
-
-        for (let i = 0; i < pages.length; i++) {
-          const p = pages[i];
-          const hasBlackout = p.items.some((it) => it.type === 'blackout');
-          const shouldRasterize = (flattenRedacted && hasBlackout) || optMode !== 'vector';
-
-          let outPage;
-          let totalRot = 0;
-          let dispW = 595.28;
-          let dispH = 841.89;
-
-          if (shouldRasterize) {
-            // PHYSICAL RASTERIZATION (destroys text under blackouts / optimizes DPI / grayscale / scan-enhance)
-            const targetDpi = optMode === 'mail100' ? 100 : optMode === 'web150' ? 150 : 200;
-            const scaleDpi = targetDpi / 72;
-            const rCanvas = document.createElement('canvas');
-
-            if (p.blankA4) {
-              const baseSize = targetPaper || [595.28, 841.89];
-              dispW = baseSize[0];
-              dispH = baseSize[1];
-              rCanvas.width = Math.round(dispW * scaleDpi);
-              rCanvas.height = Math.round(dispH * scaleDpi);
-              const rctx = rCanvas.getContext('2d');
-              rctx.fillStyle = '#ffffff';
-              rctx.fillRect(0, 0, rCanvas.width, rCanvas.height);
-            } else {
-              const pdfPage = await sources[p.sourceIdx].pdfJsDoc.getPage(p.origIndex + 1);
-              const rot = (pdfPage.rotate + p.extraRot) % 360;
-              const vp1 = pdfPage.getViewport({ scale: 1, rotation: rot });
-              dispW = targetPaper ? targetPaper[0] : vp1.width;
-              dispH = targetPaper ? targetPaper[1] : vp1.height;
-              const renderScale = (dispW / vp1.width) * scaleDpi;
-              const vp = pdfPage.getViewport({ scale: renderScale, rotation: rot });
-              rCanvas.width = Math.round(dispW * scaleDpi);
-              rCanvas.height = Math.round(dispH * scaleDpi);
-              const rctx = rCanvas.getContext('2d');
-              rctx.fillStyle = '#ffffff';
-              rctx.fillRect(0, 0, rCanvas.width, rCanvas.height);
-              const tmp = document.createElement('canvas');
-              tmp.width = Math.round(vp.width);
-              tmp.height = Math.round(vp.height);
-              await pdfPage.render({ canvasContext: tmp.getContext('2d'), viewport: vp }).promise;
-              const fit = Math.min(rCanvas.width / tmp.width, rCanvas.height / tmp.height);
-              const dw = tmp.width * fit;
-              const dh = tmp.height * fit;
-              rctx.drawImage(tmp, (rCanvas.width - dw) / 2, (rCanvas.height - dh) / 2, dw, dh);
-            }
-
-            if (optMode === 'gray' || optMode === 'scan-enhance') {
-              applyPixelFilter(rCanvas, optMode);
-            }
-
-            // Burn annotations & decorations directly onto rasterized page
-            const annCanvas = document.createElement('canvas');
-            annCanvas.width = rCanvas.width;
-            annCanvas.height = rCanvas.height;
-            const annCtx = annCanvas.getContext('2d');
-            drawAnnotations(annCtx, p.items, annCanvas.width, annCanvas.height, { forExport: true, pagePt: { w: dispW, h: dispH } });
-            applyPageDecorations(annCtx, annCanvas.width, annCanvas.height, i, pages.length, decorCfg);
-            rCanvas.getContext('2d').drawImage(annCanvas, 0, 0);
-
-            const q = optMode === 'mail100' ? 0.72 : optMode === 'web150' ? 0.82 : 0.88;
-            const jpgEmb = await outDoc.embedJpg(rCanvas.toDataURL('image/jpeg', q));
-            outPage = outDoc.addPage([dispW, dispH]);
-            outPage.drawImage(jpgEmb, { x: 0, y: 0, width: dispW, height: dispH });
-            totalRot = 0;
+          if (dest && usedRefs.has(dest.get(0))) {
+            d.set(N('Dest'), dest);
+            d.delete(N('A'));
           } else {
-            // NATIVE VECTOR MODE
-            if (p.blankA4) {
-              outPage = outDoc.addPage(targetPaper || [595.28, 841.89]);
-              totalRot = p.extraRot % 360;
-              if (totalRot) outPage.setRotation(window.PDFLib.degrees(totalRot));
-            } else {
-              const [copied] = await outDoc.copyPages(loadedSrcDocs[p.sourceIdx], [p.origIndex]);
-              const origRot = copied.getRotation().angle || 0;
-              totalRot = (origRot + p.extraRot) % 360;
-              if (p.extraRot) copied.setRotation(window.PDFLib.degrees(totalRot));
-              if (targetPaper) {
-                const embedded = await outDoc.embedPage(copied);
-                const [tw, th] = targetPaper;
-                outPage = outDoc.addPage([tw, th]);
-                const scale = Math.min(tw / embedded.width, th / embedded.height);
-                const dw = embedded.width * scale;
-                const dh = embedded.height * scale;
-                outPage.drawPage(embedded, { x: (tw - dw) / 2, y: (th - dh) / 2, width: dw, height: dh });
-                totalRot = 0;
-              } else {
-                outPage = outDoc.addPage(copied);
-              }
-            }
-
-            const { width: pw, height: ph } = outPage.getSize();
-            const swapped = totalRot === 90 || totalRot === 270;
-            dispW = swapped ? ph : pw;
-            dispH = swapped ? pw : ph;
-
-            const hasVisualItems = p.items.some((it) => !['link', 'form-text', 'form-check'].includes(it.type));
-            const hasPattern = p.blankA4 && p.pageStyle && p.pageStyle !== 'blank';
-            if (hasVisualItems || hasDecor || hasPattern) {
-              const scale = 2;
-              const annCanvas = document.createElement('canvas');
-              annCanvas.width = Math.round(dispW * scale);
-              annCanvas.height = Math.round(dispH * scale);
-              const annCtx = annCanvas.getContext('2d');
-              if (hasPattern) drawPagePattern(annCtx, annCanvas.width, annCanvas.height, p.pageStyle);
-              drawAnnotations(annCtx, p.items, annCanvas.width, annCanvas.height, { forExport: true, pagePt: { w: dispW, h: dispH } });
-              applyPageDecorations(annCtx, annCanvas.width, annCanvas.height, i, pages.length, decorCfg);
-
-              let finalCanvas = annCanvas;
-              if (totalRot !== 0) {
-                const rotCanvas = document.createElement('canvas');
-                rotCanvas.width = Math.round(pw * scale);
-                rotCanvas.height = Math.round(ph * scale);
-                const rctx = rotCanvas.getContext('2d');
-                rctx.translate(rotCanvas.width / 2, rotCanvas.height / 2);
-                rctx.rotate((-totalRot * Math.PI) / 180);
-                rctx.drawImage(annCanvas, -annCanvas.width / 2, -annCanvas.height / 2);
-                finalCanvas = rotCanvas;
-              }
-              const pngImg = await outDoc.embedPng(finalCanvas.toDataURL('image/png'));
-              outPage.drawImage(pngImg, { x: 0, y: 0, width: pw, height: ph });
-            }
+            annots.remove(k);
           }
+        }
+        if (usedIdx.size < srcPages.length) pruneUnusedXObjects(doc, srcPages[i]);
+      }
+      srcPages.forEach((pg, i) => { if (!usedIdx.has(i)) doc.context.assign(pg.ref, L.PDFNull); });
+      return doc;
+    }
 
-          // REAL INTERACTIVE ACROFORMS & CLICKABLE PDF /LINK ANNOTATIONS
-          const { width: pageW, height: pageH } = outPage.getSize();
-          for (const it of p.items) {
-            if (it.type === 'form-text') {
-              let fname = (it.fieldName || `champ_${i + 1}`).replace(/[^\w.-]/g, '_');
-              while (usedFieldNames.has(fname)) fname += `_${Math.random().toString(36).slice(2, 5)}`;
-              usedFieldNames.add(fname);
-              const tf = outForm.createTextField(fname);
-              tf.addToPage(outPage, {
-                x: it.x * pageW,
-                y: Math.max(0, (1 - (it.y + it.h)) * pageH),
-                width: Math.max(24, it.w * pageW),
-                height: Math.max(14, it.h * pageH)
-              });
-            } else if (it.type === 'form-check') {
-              let fname = (it.fieldName || `case_${i + 1}`).replace(/[^\w.-]/g, '_');
-              while (usedFieldNames.has(fname)) fname += `_${Math.random().toString(36).slice(2, 5)}`;
-              usedFieldNames.add(fname);
-              const cb = outForm.createCheckBox(fname);
-              cb.addToPage(outPage, {
-                x: it.x * pageW,
-                y: Math.max(0, (1 - (it.y + it.h)) * pageH),
-                width: Math.max(12, it.w * pageW),
-                height: Math.max(12, it.h * pageH)
-              });
-            } else if (it.type === 'link' && it.url) {
-              const x1 = it.x * pageW;
-              const y1 = Math.max(0, (1 - (it.y + it.h)) * pageH);
-              const x2 = (it.x + it.w) * pageW;
-              const y2 = Math.min(pageH, (1 - it.y) * pageH);
-              const linkRef = outDoc.context.register(
-                outDoc.context.obj({
-                  Type: 'Annot',
-                  Subtype: 'Link',
-                  Rect: [x1, y1, x2, y2],
-                  Border: [0, 0, 0],
-                  A: {
-                    Type: 'Action',
-                    S: 'URI',
-                    URI: window.PDFLib.PDFString.of(it.url)
-                  }
-                })
-              );
-              const annotsKey = window.PDFLib.PDFName.of('Annots');
-              let annots = outPage.node.lookupMaybe(annotsKey, window.PDFLib.PDFArray);
-              if (!annots) {
-                annots = outDoc.context.obj([]);
-                outPage.node.set(annotsKey, annots);
-              }
-              annots.push(linkRef);
+    // pdf.js explicit destination -> pdf-lib array pointing at pageRef.
+    function explicitDest(ctx, dest, pageRef) {
+      return ctx.obj([pageRef, (dest[1] && dest[1].name) || 'XYZ', ...dest.slice(2).map((v) => (typeof v === 'number' ? v : null))]);
+    }
+
+    async function copyBookmarks(outDoc, plan, keepPosition) {
+      const ctx = outDoc.context;
+      const target = new Map();
+      for (const x of plan) {
+        const key = `${x.p.sourceIdx}:${x.p.origIndex}`;
+        if (!x.p.blankA4 && !x.redacted && !target.has(key)) target.set(key, x);
+      }
+      const collect = async (s, nodes) => {
+        const pdf = sources[s].pdfJsDoc;
+        const out = [];
+        for (const n of nodes || []) {
+          let hit = null, dest = null;
+          try {
+            dest = typeof n.dest === 'string' ? await pdf.getDestination(n.dest) : n.dest;
+            if (Array.isArray(dest)) {
+              const idx = typeof dest[0] === 'number' ? dest[0] : await pdf.getPageIndex(dest[0]);
+              hit = target.get(`${s}:${idx}`) || null;
             }
+          } catch {}
+          const kids = await collect(s, n.items);
+          if (hit || kids.length) out.push({ title: n.title || '', hit, dest, kids });
+        }
+        return out;
+      };
+      const roots = [];
+      for (const s of new Set(plan.map((x) => x.p.sourceIdx))) {
+        if (!sources[s]) continue;
+        try { roots.push(...await collect(s, await sources[s].pdfJsDoc.getOutline())); } catch {}
+      }
+      if (!roots.length) return;
+      const write = (nodes, parent) => {
+        const refs = nodes.map(() => ctx.nextRef());
+        nodes.forEach((n, i) => {
+          const d = ctx.obj({ Title: window.PDFLib.PDFHexString.fromText(n.title), Parent: parent });
+          const set = (k, v) => d.set(window.PDFLib.PDFName.of(k), v);
+          if (i > 0) set('Prev', refs[i - 1]);
+          if (i < refs.length - 1) set('Next', refs[i + 1]);
+          if (n.hit) {
+            const ref = n.hit.outPage.ref;
+            set('Dest', keepPosition && !n.hit.raster ? explicitDest(ctx, n.dest, ref) : ctx.obj([ref, 'XYZ', null, null, null]));
           }
-
-          // INVISIBLE SEARCHABLE OCR LAYER (if OCR was run on this page)
-          if (p.ocrText && p.ocrText.trim()) {
-            try {
-              if (!ocrFont) ocrFont = await outDoc.embedStandardFont(window.PDFLib.StandardFonts.Helvetica);
-              const safeOcr = p.ocrText.replace(/[^\x20-\x7E\xA0-\xFF\n]/g, ' ').split('\n').slice(0, 60);
-              safeOcr.forEach((ln, idx) => {
-                if (!ln.trim()) return;
-                outPage.drawText(ln.slice(0, 140), {
-                  x: 24,
-                  y: Math.max(16, pageH - 28 - idx * 12),
-                  size: 8,
-                  font: ocrFont,
-                  opacity: 0.001
-                });
-              });
-            } catch {}
+          if (n.kids.length) {
+            const kidRefs = write(n.kids, refs[i]);
+            set('First', kidRefs[0]);
+            set('Last', kidRefs[kidRefs.length - 1]);
+            set('Count', ctx.obj(-n.kids.length));
           }
+          ctx.assign(refs[i], d);
+        });
+        return refs;
+      };
+      const rootRef = ctx.nextRef();
+      const refs = write(roots, rootRef);
+      ctx.assign(rootRef, ctx.obj({ Type: 'Outlines', First: refs[0], Last: refs[refs.length - 1], Count: refs.length }));
+      outDoc.catalog.set(window.PDFLib.PDFName.of('Outlines'), rootRef);
+    }
 
-          // REAL CROPBOX MARGIN TRIMMING (mm -> pt)
-          if (cropTopMm || cropBottomMm || cropLeftMm || cropRightMm) {
-            const mb = outPage.getMediaBox();
-            const lPt = cropLeftMm * PT_PER_MM;
-            const rPt = cropRightMm * PT_PER_MM;
-            const tPt = cropTopMm * PT_PER_MM;
-            const bPt = cropBottomMm * PT_PER_MM;
-            const newW = Math.max(72, mb.width - lPt - rPt);
-            const newH = Math.max(72, mb.height - tPt - bPt);
-            outPage.setCropBox(mb.x + lPt, mb.y + bPt, newW, newH);
+    async function buildPdfBytes(pageIdxs, { extract = false, job = null, notices = [] } = {}) {
+      const L = window.PDFLib;
+      const N = (x) => L.PDFName.of(x);
+      const outDoc = await L.PDFDocument.create();
+      const decorCfg = readDecorCfg();
+      const targetPaper = PAPER_SIZES[$('#psPageFormat', root).value] || null;
+      const optMode = $('#psOptimizeMode', root).value;
+      const flattenRedacted = $('#psFlattenRedacted', root).checked;
+      const cropMm = (sel) => Math.max(0, Number($(sel, root).value || 0)) * PT_PER_MM;
+      const crop = { t: cropMm('#psCropTop'), r: cropMm('#psCropRight'), b: cropMm('#psCropBottom'), l: cropMm('#psCropLeft') };
+
+      const plan = pageIdxs.map((i) => {
+        const p = pages[i];
+        const redacted = p.items.some((it) => it.type === 'blackout');
+        const locked = !p.blankA4 && sources[p.sourceIdx].rasterOnly;
+        return { i, p, redacted, locked, raster: (flattenRedacted && redacted) || optMode !== 'vector' || locked };
+      });
+
+      // One copy per source file: page by page, each copy would embed the
+      // shared fonts and images again. A page used twice needs its own copy.
+      const srcDocs = [];
+      for (const s of new Set(plan.filter((x) => !x.raster && !x.p.blankA4).map((x) => x.p.sourceIdx))) {
+        const mine = plan.filter((x) => !x.raster && !x.p.blankA4 && x.p.sourceIdx === s);
+        try {
+          const doc = await openSourceForCopy(s, new Set(mine.map((x) => x.p.origIndex)), notices);
+          const pageRefs = new Map();
+          let left = mine;
+          while (left.length) {
+            const seen = new Set();
+            const round = left.filter((x) => !seen.has(x.p.origIndex) && seen.add(x.p.origIndex));
+            left = left.filter((x) => !round.includes(x));
+            const copies = await copyPagesLinked(outDoc, doc, round.map((x) => x.p.origIndex), pageRefs);
+            round.forEach((x, k) => { x.copied = copies[k]; });
+          }
+          srcDocs.push(doc);
+        } catch (err) {
+          console.error(err);
+          mine.forEach((x) => { x.raster = true; x.locked = true; });
+        }
+      }
+
+      const overlayImages = new Map(); // same header or watermark on every page: stored once
+      let cropTooBig = false;
+      for (let n = 0; n < plan.length; n++) {
+        const x = plan[n];
+        const { p, i } = x;
+        await jobStep(job, n, plan.length);
+        const size = await pageDisplaySize(p); // page as shown, before any paper change
+        const paper = targetPaper || [size.w, size.h];
+        const fit = Math.min(paper[0] / size.w, paper[1] / size.h);
+        // Where the page content sits on the output page, in display points.
+        const area = { w: size.w * fit, h: size.h * fit };
+        area.x = (paper[0] - area.w) / 2;
+        area.y = (paper[1] - area.h) / 2;
+        const [dispW, dispH] = paper;
+        let outPage, rot = 0, box;
+
+        if (x.raster) {
+          // PHYSICAL RASTERIZATION (destroys text under blackouts / optimizes DPI / grayscale / scan-enhance)
+          const dpi = optMode === 'mail100' ? 100 : optMode === 'web150' ? 150 : 200;
+          let c = await renderPageToCanvas(p, (fit * dpi) / 72, { filter: optMode === 'gray' || optMode === 'scan-enhance' ? optMode : '' });
+          if (targetPaper || decorCfg.active) {
+            const k = c.width / area.w;
+            const full = newCanvas(dispW * k, dispH * k);
+            const fctx = full.getContext('2d');
+            fctx.fillStyle = '#ffffff';
+            fctx.fillRect(0, 0, full.width, full.height);
+            fctx.drawImage(c, area.x * k, area.y * k, area.w * k, area.h * k);
+            freeCanvas(c);
+            if (decorCfg.active) applyPageDecorations(fctx, full.width, full.height, i, pages.length, decorCfg);
+            c = full;
+          }
+          const q = optMode === 'mail100' ? 0.72 : optMode === 'web150' ? 0.82 : 0.88;
+          const jpgEmb = await outDoc.embedJpg(c.toDataURL('image/jpeg', q));
+          freeCanvas(c);
+          outPage = outDoc.addPage([dispW, dispH]);
+          outPage.drawImage(jpgEmb, { x: 0, y: 0, width: dispW, height: dispH });
+          box = { x: 0, y: 0, width: dispW, height: dispH };
+        } else {
+          // NATIVE VECTOR MODE
+          if (p.blankA4) {
+            outPage = outDoc.addPage([dispW, dispH]);
+          } else {
+            outPage = outDoc.addPage(x.copied);
+            rot = normRot(outPage.getRotation().angle + p.extraRot);
+            if (p.extraRot) outPage.setRotation(L.degrees(rot));
+            if (targetPaper) fitPageToPaper(outPage, rot, targetPaper);
+          }
+          box = pageViewBox(outPage);
+
+          const hasVisualItems = p.items.some((it) => !['link', 'form-text', 'form-check'].includes(it.type));
+          const hasPattern = p.blankA4 && p.pageStyle && p.pageStyle !== 'blank';
+          if (hasVisualItems || decorCfg.active || hasPattern) {
+            const scale = Math.min(2, 16000 / Math.max(dispW, dispH), Math.sqrt(1.2e8 / (dispW * dispH)));
+            const annCanvas = newCanvas(dispW * scale, dispH * scale);
+            const annCtx = annCanvas.getContext('2d');
+            annCtx.save();
+            annCtx.translate(area.x * scale, area.y * scale);
+            if (hasPattern) drawPagePattern(annCtx, area.w * scale, area.h * scale, p.pageStyle);
+            // drawAnnotations() clears its area first: paint it on its own layer.
+            const layer = newCanvas(area.w * scale, area.h * scale);
+            drawAnnotations(layer.getContext('2d'), p.items, layer.width, layer.height, { forExport: true, pagePt: size });
+            annCtx.drawImage(layer, 0, 0, area.w * scale, area.h * scale);
+            freeCanvas(layer);
+            annCtx.restore();
+            if (decorCfg.active) applyPageDecorations(annCtx, annCanvas.width, annCanvas.height, i, pages.length, decorCfg);
+
+            let finalCanvas = annCanvas;
+            if (rot !== 0) {
+              const rotCanvas = newCanvas(box.width * scale, box.height * scale);
+              const rctx = rotCanvas.getContext('2d');
+              rctx.translate(rotCanvas.width / 2, rotCanvas.height / 2);
+              rctx.rotate((-rot * Math.PI) / 180);
+              rctx.drawImage(annCanvas, -annCanvas.width / 2, -annCanvas.height / 2);
+              finalCanvas = rotCanvas;
+            }
+            const kx = box.width / finalCanvas.width, ky = box.height / finalCanvas.height;
+            for (const b of paintedBands(finalCanvas)) {
+              const part = newCanvas(b.w, b.h);
+              part.getContext('2d').drawImage(finalCanvas, -b.x, -b.y);
+              const url = part.toDataURL('image/png');
+              freeCanvas(part);
+              let img = overlayImages.get(url);
+              if (!img) {
+                img = await outDoc.embedPng(url);
+                if (url.length < 500000) overlayImages.set(url, img);
+              }
+              outPage.drawImage(img, { x: box.x + b.x * kx, y: box.y + box.height - (b.y + b.h) * ky, width: b.w * kx, height: b.h * ky });
+            }
+            freeCanvas(annCanvas);
+            freeCanvas(finalCanvas);
+          }
+        }
+        Object.assign(x, { outPage, rot, box });
+        // Display-normalized rect of the page content -> output page points.
+        x.toPage = (r) => displayRectToPage({
+          x: (area.x + r.x * area.w) / dispW, y: (area.y + r.y * area.h) / dispH,
+          w: (r.w * area.w) / dispW, h: (r.h * area.h) / dispH
+        }, rot, box);
+      }
+
+      overlayImages.clear();
+      const usedFieldNames = new Set();
+      const signatures = rebuildAcroForm(outDoc, srcDocs, usedFieldNames);
+
+      let ocrFont = null;
+      for (const x of plan) {
+        const { p, i, outPage, rot } = x;
+
+        // REAL INTERACTIVE ACROFORMS & CLICKABLE PDF /LINK ANNOTATIONS
+        for (const it of p.items) {
+          if (it.type === 'form-text' || it.type === 'form-check') {
+            const isText = it.type === 'form-text';
+            const outForm = outDoc.getForm();
+            const r = x.toPage(it);
+            const minW = isText ? 24 : 12, minH = isText ? 14 : 12;
+            const swapped = rot === 90 || rot === 270;
+            const rect = { ...r, width: Math.max(swapped ? minH : minW, r.width), height: Math.max(swapped ? minW : minH, r.height) };
+            // A dot would create a field hierarchy that can clash with existing names.
+            let fname = (it.fieldName || `${isText ? 'champ' : 'case'}_${i + 1}`).replace(/[^\p{L}\p{N}_-]/gu, '_');
+            const base = fname;
+            for (let k = 2; usedFieldNames.has(fname); k++) fname = `${base}_${k}`;
+            usedFieldNames.add(fname);
+            const field = isText ? outForm.createTextField(fname) : outForm.createCheckBox(fname);
+            field.addToPage(outPage, { ...rect, rotate: L.degrees(rot) });
+            if (rot) {
+              // addToPage() turns the rectangle around its corner: put it back.
+              field.acroField.getWidgets()[0].setRectangle(rect);
+              if (isText) field.updateAppearances(outForm.getDefaultFont()); else field.updateAppearances();
+            }
+          } else if (it.type === 'link' && it.url) {
+            const r = x.toPage(it);
+            let href = it.url;
+            try { href = new URL(it.url).href; } catch {}
+            const linkRef = outDoc.context.register(
+              outDoc.context.obj({
+                Type: 'Annot',
+                Subtype: 'Link',
+                Rect: [r.x, r.y, r.x + r.width, r.y + r.height],
+                Border: [0, 0, 0],
+                A: {
+                  Type: 'Action',
+                  S: 'URI',
+                  URI: L.PDFString.of(href.replace(/[\\()]/g, '\\$&'))
+                }
+              })
+            );
+            let annots = outPage.node.lookupMaybe(N('Annots'), L.PDFArray);
+            if (!annots) {
+              annots = outDoc.context.obj([]);
+              outPage.node.set(N('Annots'), annots);
+            }
+            annots.push(linkRef);
           }
         }
 
-        // EMBEDDED ATTACHMENTS
+        // INVISIBLE SEARCHABLE OCR LAYER: each word on its place, never under a mask
+        if (p.ocrWords && p.ocrWords.length) {
+          const words = (await getVisibleTextItems(p)).filter((t) => t.ocr && !t.hidden);
+          if (words.length && !ocrFont) ocrFont = await outDoc.embedFont(L.StandardFonts.Helvetica);
+          for (const t of words) {
+            const str = t.str.replace(/[^\x20-\x7E\xA0-\xFFŒœŠšŽžŸƒ–—‘’‚“”„†‡•…‰‹›€™]/g, ' ').trim();
+            if (!str) continue;
+            const r = x.toPage(t);
+            const turned = rot === 90 || rot === 270;
+            const len = turned ? r.height : r.width;
+            const base = x.toPage({ x: t.x, y: t.y + t.h * 0.8, w: 0, h: 0 });
+            outPage.drawText(str, {
+              x: base.x,
+              y: base.y,
+              size: Math.max(1, Math.min(len / ocrFont.widthOfTextAtSize(str, 1), (turned ? r.width : r.height) * 1.6)),
+              font: ocrFont,
+              rotate: L.degrees(rot),
+              opacity: 0.001
+            });
+          }
+        }
+
+        // REAL CROPBOX MARGIN TRIMMING (sides of the page as shown, mm -> pt)
+        if (crop.t || crop.r || crop.b || crop.l) {
+          const { t, r, b, l } = crop;
+          const side = rot === 90 ? { l: t, t: r, r: b, b: l }
+            : rot === 180 ? { b: t, l: r, t: b, r: l }
+              : rot === 270 ? { r: t, b: r, l: b, t: l } : { t, r, b, l };
+          const newW = x.box.width - side.l - side.r;
+          const newH = x.box.height - side.t - side.b;
+          if (newW >= 36 && newH >= 36) outPage.setCropBox(x.box.x + side.l, x.box.y + side.b, newW, newH);
+          else cropTooBig = true;
+        }
+      }
+
+      await copyBookmarks(outDoc, plan, !targetPaper);
+
+      // EMBEDDED ATTACHMENTS
+      if (!extract) {
+        const failed = [];
         for (const att of attachments) {
           try {
             await outDoc.attach(att.bytes, att.name, {
               mimeType: att.type || 'application/octet-stream',
               description: 'Pièce jointe intégrée via Toolityy Studio PDF'
             });
-          } catch {}
+          } catch (err) {
+            console.error(err);
+            failed.push(att.name);
+          }
         }
-
-        // METADATA OR FULL SANITIZE
-        if (sanitized) {
-          outDoc.setTitle('');
-          outDoc.setAuthor('');
-          outDoc.setSubject('');
-          outDoc.setKeywords([]);
-          outDoc.setCreator('');
-          outDoc.setProducer('');
-        } else {
-          const title = $('#psMetaTitle', root).value.trim();
-          const author = $('#psMetaAuthor', root).value.trim();
-          const subject = $('#psMetaSubject', root).value.trim();
-          if (title) outDoc.setTitle(title);
-          if (author) outDoc.setAuthor(author);
-          if (subject) outDoc.setSubject(subject);
-          outDoc.setProducer('toolityy.com Studio PDF Pro Hors-Ligne');
-        }
-
-        const bytes = await outDoc.save();
-        downloadBlob(new Blob([bytes], { type: 'application/pdf' }), `${baseName}-pro.pdf`);
-        incrementProcessed(1);
-        showToast('PDF Pro exporté avec succès (0 octet envoyé) !');
-      } catch (err) {
-        console.error(err);
-        showToast('Erreur lors de l’exportation.');
-      } finally {
-        btn.disabled = false;
-        btn.textContent = '⬇ Exporter';
+        if (failed.length) notices.push(`⚠ Pièces jointes non ajoutées : ${failed.join(', ')}.`);
       }
-    });
+
+      // METADATA OR FULL SANITIZE
+      await outDoc.flush(); // fonts, images and attachments become real objects
+      if (sanitized) sanitizeOutput(outDoc);
+      if (!extract) {
+        const title = $('#psMetaTitle', root).value.trim();
+        const author = $('#psMetaAuthor', root).value.trim();
+        const subject = $('#psMetaSubject', root).value.trim();
+        if (title) outDoc.setTitle(title);
+        if (author) outDoc.setAuthor(author);
+        if (subject) outDoc.setSubject(subject);
+        if (!sanitized) outDoc.setProducer('toolityy.com Studio PDF Pro Hors-Ligne');
+      }
+
+      if (!flattenRedacted && plan.some((x) => x.redacted)) notices.push('⚠ Biffures non aplaties : le texte masqué reste récupérable.');
+      const lockedCount = plan.filter((x) => x.locked).length;
+      if (lockedCount) notices.push(`${lockedCount} page(s) d’un fichier protégé ou endommagé exportée(s) en image.`);
+      if (signatures) notices.push(`⚠ ${signatures} signature(s) numérique(s) retirée(s) : elles ne sont plus valides après modification.`);
+      if (cropTooBig) notices.push('⚠ Recadrage ignoré : marges trop grandes pour la page.');
+
+      dropUnreachable(outDoc.context);
+      return outDoc.save({ updateFieldAppearances: false });
+    }
+
+    return { hasUnsavedChanges: () => dirty && pages.length > 0 };
   };
 })();

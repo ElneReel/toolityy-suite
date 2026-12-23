@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use sysinfo::Disks;
 use walkdir::WalkDir;
@@ -856,6 +856,19 @@ fn unique_dest_path(path: &Path, overwrite: bool) -> PathBuf {
     path.to_path_buf()
 }
 
+/// JPEG and BMP have no transparency: show it on white, as on paper.
+fn flatten_on_white(img: DynamicImage) -> image::RgbImage {
+    if !img.color().has_alpha() {
+        return img.to_rgb8();
+    }
+    let rgba = img.to_rgba8();
+    image::RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+        let [r, g, b, a] = rgba.get_pixel(x, y).0;
+        let on_white = |v: u8| ((v as u32 * a as u32 + 255 * (255 - a as u32) + 127) / 255) as u8;
+        image::Rgb([on_white(r), on_white(g), on_white(b)])
+    })
+}
+
 fn write_dynamic_image(img: DynamicImage, dest: &Path, fmt: ImageFormat, quality: u8) -> Result<u64, String> {
     if is_blocked_system_path(dest) {
         return Err("Écriture bloquée dans un dossier système protégé.".into());
@@ -863,12 +876,13 @@ fn write_dynamic_image(img: DynamicImage, dest: &Path, fmt: ImageFormat, quality
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let file = File::create(dest).map_err(|e| format!("Création impossible : {}", e))?;
-    let mut writer = BufWriter::new(file);
+    // Encoded in memory first: a failure or a full disk must not destroy the
+    // file being replaced.
+    let mut writer = std::io::Cursor::new(Vec::new());
 
     match fmt {
         ImageFormat::Jpeg => {
-            let rgb = img.to_rgb8();
+            let rgb = flatten_on_white(img);
             let mut enc = JpegEncoder::new_with_quality(&mut writer, quality.clamp(30, 100));
             enc.encode_image(&rgb).map_err(|e| e.to_string())?;
         }
@@ -881,7 +895,7 @@ fn write_dynamic_image(img: DynamicImage, dest: &Path, fmt: ImageFormat, quality
             ico_img.write_to(&mut writer, ImageFormat::Ico).map_err(|e| e.to_string())?;
         }
         ImageFormat::Bmp => {
-            DynamicImage::ImageRgb8(img.to_rgb8())
+            DynamicImage::ImageRgb8(flatten_on_white(img))
                 .write_to(&mut writer, ImageFormat::Bmp)
                 .map_err(|e| e.to_string())?;
         }
@@ -889,7 +903,7 @@ fn write_dynamic_image(img: DynamicImage, dest: &Path, fmt: ImageFormat, quality
             img.write_to(&mut writer, other).map_err(|e| e.to_string())?;
         }
     }
-    drop(writer);
+    crate::store::write_atomic(dest, writer.get_ref())?;
     Ok(fs::metadata(dest).map(|m| m.len()).unwrap_or(0))
 }
 
@@ -1048,6 +1062,21 @@ pub fn batch_convert_photos(jobs: Vec<PhotoBatchJob>) -> PhotoBatchReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transparency_becomes_white_and_the_old_file_is_replaced() {
+        let img = RgbaImage::from_fn(2, 1, |x, _| image::Rgba([10, 20, 30, if x == 0 { 0 } else { 255 }]));
+        let flat = flatten_on_white(DynamicImage::ImageRgba8(img.clone()));
+        assert_eq!((flat.get_pixel(0, 0).0, flat.get_pixel(1, 0).0), ([255; 3], [10, 20, 30]));
+        let d = std::env::temp_dir().join(format!("toolityy_photo_{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let out = d.join("a.png");
+        fs::write(&out, b"old").unwrap();
+        assert!(write_dynamic_image(DynamicImage::ImageRgba8(img), &out, ImageFormat::Png, 90).unwrap() > 20);
+        assert_eq!(image::open(&out).unwrap().width(), 2);
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn exif_parser_extracts_make_model_iso_and_orientation() {

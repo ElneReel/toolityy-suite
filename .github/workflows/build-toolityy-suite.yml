@@ -37,7 +37,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -60,6 +60,10 @@ jobs:
           if (-not (Test-Path "toolityy-365-rust/src-tauri/libs/ffmpeg.exe")) {
             $zip = Join-Path $env:TEMP "ffmpeg-win.zip"
             Invoke-WebRequest -Uri "https://github.com/ffbinaries/ffbinaries-prebuilt/releases/download/v6.1/ffmpeg-6.1-win-64.zip" -OutFile $zip -UseBasicParsing
+            # Same hash as FFMPEG_SHA256 in src-tauri/src/media_server.rs
+            if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne "B0FB4BCEF9D4B5F7A77D2E4854F80D4CE3E43809BC29FD1F97CAA1B467F96993") {
+              throw "Unexpected SHA-256 for ffmpeg-6.1-win-64.zip"
+            }
             Expand-Archive -Path $zip -DestinationPath "toolityy-365-rust/src-tauri/libs" -Force
           }
           $nsisDir = Join-Path $env:LOCALAPPDATA "tauri\NSIS-3.13"
@@ -103,6 +107,18 @@ jobs:
       - name: Install frontend dependencies
         working-directory: toolityy-365-rust
         run: npm ci
+
+      - name: Test frontend
+        working-directory: toolityy-365-rust
+        run: npm test
+
+      - name: Test Rust
+        working-directory: toolityy-365-rust
+        shell: bash
+        run: |
+          # tauri::generate_context! needs the built frontend
+          npm run build
+          cargo test --lib --locked --manifest-path src-tauri/Cargo.toml
 
       - name: Build Toolityy Suite (${{ matrix.os_name }})
         uses: tauri-apps/tauri-action@v0

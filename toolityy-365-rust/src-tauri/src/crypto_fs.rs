@@ -1,5 +1,5 @@
 use crate::store;
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use flate2::read::GzDecoder;
 use md5::Md5;
@@ -14,7 +14,9 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::process::Command;
 use std::time::Duration;
 use sysinfo::{Disks, Pid, System};
@@ -22,57 +24,231 @@ use walkdir::WalkDir;
 
 const MAGIC: &[u8; 4] = b"T365";
 
-fn derive_key(password: &str, salt: &[u8; 16]) -> Result<[u8; 32], String> {
-    let params = ScryptParams::new(14, 8, 1, 32).map_err(|e| e.to_string())?;
+/// Shortest password accepted for a new protected file.
+pub const MIN_FILE_PASSWORD: usize = 8;
+const CHUNK: usize = 1 << 20;
+const TAG: usize = 16;
+/// Version 2 header: magic, version, log2(N) of scrypt, salt, nonce prefix.
+const HEADER_V2: usize = 4 + 1 + 1 + 16 + 7;
+
+fn derive_key(password: &str, salt: &[u8], log_n: u8) -> Result<[u8; 32], String> {
+    let params = ScryptParams::new(log_n, 8, 1, 32).map_err(|e| e.to_string())?;
     let mut key = [0u8; 32];
     scrypt(password.as_bytes(), salt, &params, &mut key).map_err(|e| e.to_string())?;
     Ok(key)
 }
 
-pub fn encrypt_disk_file(input_path: &str, output_path: &str, password: &str) -> Result<u64, String> {
-    if password.len() < 4 {
-        return Err("Mot de passe trop court (minimum 4 caractères).".into());
+fn read_full(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match r.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
     }
-    let plain = fs::read(input_path).map_err(|e| format!("Lecture impossible : {}", e))?;
-    let mut salt = [0u8; 16];
-    let mut iv = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut salt);
-    rand::thread_rng().fill_bytes(&mut iv);
+    Ok(n)
+}
 
-    let key = derive_key(password, &salt)?;
+/// Chunk number and "last chunk" mark are part of the nonce, so chunks cannot
+/// be reordered and a cut file is refused.
+fn chunk_nonce(prefix: &[u8], index: u32, last: bool) -> [u8; 12] {
+    let mut n = [0u8; 12];
+    n[..7].copy_from_slice(prefix);
+    n[7..11].copy_from_slice(&index.to_be_bytes());
+    n[11] = last as u8;
+    n
+}
+
+pub fn encrypt_stream(r: &mut impl Read, w: &mut impl Write, password: &str) -> Result<(), String> {
+    if password.chars().count() < MIN_FILE_PASSWORD {
+        return Err(format!("Mot de passe trop court (minimum {} caractères).", MIN_FILE_PASSWORD));
+    }
+    let mut header = Vec::with_capacity(HEADER_V2);
+    header.extend_from_slice(MAGIC);
+    header.extend_from_slice(&[2u8, 15]);
+    let mut random = [0u8; 23];
+    rand::thread_rng().fill_bytes(&mut random);
+    header.extend_from_slice(&random);
+    let key = derive_key(password, &header[6..22], header[5])?;
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
-    let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&iv), plain.as_slice())
-        .map_err(|_| "Échec de la protection du fichier.".to_string())?;
+    let write_err = |e: std::io::Error| format!("Écriture impossible : {}", e);
+    let read_err = |e: std::io::Error| format!("Lecture impossible : {}", e);
+    w.write_all(&header).map_err(write_err)?;
 
-    let mut out = File::create(output_path).map_err(|e| format!("Création impossible : {}", e))?;
-    out.write_all(MAGIC).map_err(|e| e.to_string())?;
-    out.write_all(&[1u8]).map_err(|e| e.to_string())?;
-    out.write_all(&salt).map_err(|e| e.to_string())?;
-    out.write_all(&iv).map_err(|e| e.to_string())?;
-    out.write_all(&ciphertext).map_err(|e| e.to_string())?;
-    out.flush().map_err(|e| e.to_string())?;
+    let (mut cur, mut next) = (vec![0u8; CHUNK], vec![0u8; CHUNK]);
+    let mut n = read_full(r, &mut cur).map_err(read_err)?;
+    let mut index = 0u32;
+    loop {
+        let m = read_full(r, &mut next).map_err(read_err)?;
+        let nonce = chunk_nonce(&header[22..29], index, m == 0);
+        let ct = cipher
+            .encrypt(Nonce::from_slice(&nonce), Payload { msg: &cur[..n], aad: &header })
+            .map_err(|_| "Échec de la protection du fichier.".to_string())?;
+        w.write_all(&ct).map_err(write_err)?;
+        if m == 0 {
+            return w.flush().map_err(write_err);
+        }
+        std::mem::swap(&mut cur, &mut next);
+        n = m;
+        index = index.checked_add(1).ok_or("Fichier trop volumineux.")?;
+    }
+}
+
+const BAD_FILE: &str = "Fichier protégé invalide ou endommagé.";
+const BAD_PASSWORD: &str = "Mot de passe incorrect ou fichier modifié.";
+
+pub fn decrypt_stream(r: &mut impl Read, w: &mut impl Write, password: &str) -> Result<u64, String> {
+    let write_err = |e: std::io::Error| format!("Écriture impossible : {}", e);
+    let read_err = |e: std::io::Error| format!("Lecture impossible : {}", e);
+    let mut head = [0u8; 5];
+    if read_full(r, &mut head).map_err(read_err)? < 5 || &head[..4] != MAGIC {
+        return Err(BAD_FILE.into());
+    }
+    if head[4] == 1 {
+        // Files protected up to 1.0.34: a single block held in memory.
+        let mut data = Vec::new();
+        r.read_to_end(&mut data).map_err(read_err)?;
+        if data.len() < 28 + TAG {
+            return Err(BAD_FILE.into());
+        }
+        let key = derive_key(password, &data[..16], 14)?;
+        let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
+        let plain = cipher
+            .decrypt(Nonce::from_slice(&data[16..28]), &data[28..])
+            .map_err(|_| BAD_PASSWORD.to_string())?;
+        w.write_all(&plain).map_err(write_err)?;
+        w.flush().map_err(write_err)?;
+        return Ok(plain.len() as u64);
+    }
+    if head[4] != 2 {
+        return Err("Ce fichier a été protégé par une version plus récente de Toolityy.".into());
+    }
+    let mut header = head.to_vec();
+    header.resize(HEADER_V2, 0);
+    if read_full(r, &mut header[5..]).map_err(read_err)? < HEADER_V2 - 5 || !(10..=20).contains(&header[5]) {
+        return Err(BAD_FILE.into());
+    }
+    let key = derive_key(password, &header[6..22], header[5])?;
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
+    let (mut cur, mut next) = (vec![0u8; CHUNK + TAG], vec![0u8; CHUNK + TAG]);
+    let mut n = read_full(r, &mut cur).map_err(read_err)?;
+    let (mut index, mut total) = (0u32, 0u64);
+    loop {
+        let m = read_full(r, &mut next).map_err(read_err)?;
+        let nonce = chunk_nonce(&header[22..29], index, m == 0);
+        let plain = cipher
+            .decrypt(Nonce::from_slice(&nonce), Payload { msg: &cur[..n], aad: &header })
+            .map_err(|_| if index == 0 { BAD_PASSWORD } else { BAD_FILE }.to_string())?;
+        w.write_all(&plain).map_err(write_err)?;
+        total += plain.len() as u64;
+        if m == 0 {
+            w.flush().map_err(write_err)?;
+            return Ok(total);
+        }
+        std::mem::swap(&mut cur, &mut next);
+        n = m;
+        index = index.checked_add(1).ok_or(BAD_FILE)?;
+    }
+}
+
+/// Writes next to `output` and puts the file in place only once `fill` has
+/// succeeded: a failure never leaves half a file nor destroys an existing one.
+fn write_then_rename<T>(output: &Path, fill: impl FnOnce(&mut File, &Path) -> Result<T, String>) -> Result<T, String> {
+    let name = output.file_name().ok_or("Nom de fichier invalide.")?.to_string_lossy().to_string();
+    let tmp = output.with_file_name(format!("{}.{:08x}.part", name, rand::random::<u32>()));
+    let res = (|| {
+        let mut f = File::create(&tmp).map_err(|e| format!("Création impossible : {}", e))?;
+        let out = fill(&mut f, &tmp)?;
+        f.sync_all().map_err(|e| format!("Écriture impossible : {}", e))?;
+        drop(f);
+        fs::rename(&tmp, output).map_err(|e| format!("Écriture impossible : {}", e))?;
+        Ok(out)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+fn refuse_same_file(a: &str, b: &str) -> Result<(), String> {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) if x == y => Err("Choisissez un autre nom que celui du fichier d’origine.".into()),
+        _ => Ok(()),
+    }
+}
+
+pub fn encrypt_disk_file(input_path: &str, output_path: &str, password: &str) -> Result<u64, String> {
+    refuse_same_file(input_path, output_path)?;
+    let mut input = File::open(input_path).map_err(|e| format!("Lecture impossible : {}", e))?;
+    write_then_rename(Path::new(output_path), |out, tmp| {
+        encrypt_stream(&mut input, out, password)?;
+        // The user may delete the original next: prove that the copy opens.
+        let mut check = File::open(tmp).map_err(|e| e.to_string())?;
+        decrypt_stream(&mut check, &mut std::io::sink(), password)
+            .map_err(|e| format!("Vérification du fichier protégé impossible : {}", e))?;
+        Ok(())
+    })?;
     Ok(fs::metadata(output_path).map(|m| m.len()).unwrap_or(0))
 }
 
 pub fn decrypt_disk_file(input_path: &str, output_path: &str, password: &str) -> Result<u64, String> {
-    let data = fs::read(input_path).map_err(|e| format!("Lecture impossible : {}", e))?;
-    if data.len() < 49 || &data[0..4] != MAGIC {
-        return Err("Fichier protégé invalide ou endommagé.".into());
+    refuse_same_file(input_path, output_path)?;
+    let mut input = File::open(input_path).map_err(|e| format!("Lecture impossible : {}", e))?;
+    write_then_rename(Path::new(output_path), |out, _| decrypt_stream(&mut input, out, password))
+}
+
+// =========================================================================
+// PROTECTED LOCATIONS
+// =========================================================================
+/// Lower-case path components without drive or `\\?\` prefix.
+fn path_parts(p: &Path) -> Vec<String> {
+    p.components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().to_lowercase()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Folders of the operating system and of installed programs, on any drive.
+pub fn is_system_path(p: &Path) -> bool {
+    let parts = path_parts(p);
+    let Some(first) = parts.first() else { return false };
+    if cfg!(target_os = "windows") {
+        matches!(
+            first.as_str(),
+            "windows" | "windows.old" | "program files" | "program files (x86)" | "programdata" | "recovery"
+                | "boot" | "efi" | "$recycle.bin" | "system volume information"
+        )
+    } else {
+        matches!(
+            first.as_str(),
+            "usr" | "bin" | "sbin" | "etc" | "lib" | "lib64" | "boot" | "proc" | "sys" | "dev" | "system" | "library" | "applications"
+        )
     }
-    let mut salt = [0u8; 16];
-    salt.copy_from_slice(&data[5..21]);
-    let iv = &data[21..33];
-    let ciphertext = &data[33..];
+}
 
-    let key = derive_key(password, &salt)?;
-    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
-    let plain = cipher
-        .decrypt(Nonce::from_slice(iv), ciphertext)
-        .map_err(|_| "Mot de passe incorrect ou fichier modifié.".to_string())?;
+/// Places where identical files are normal and needed (programs, caches, repositories).
+fn duplicates_are_normal(p: &Path) -> bool {
+    is_system_path(p)
+        || path_parts(p).iter().any(|s| matches!(s.as_str(), "appdata" | ".git" | ".svn" | "node_modules" | "$recycle.bin"))
+}
 
-    fs::write(output_path, &plain).map_err(|e| format!("Écriture impossible : {}", e))?;
-    Ok(plain.len() as u64)
+/// File kept online only: reading it would download it.
+fn is_cloud_only(meta: &fs::Metadata) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS
+        meta.file_attributes() & (0x1000 | 0x40000 | 0x400000) != 0
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = meta;
+        false
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -195,21 +371,52 @@ pub struct DupScanResult {
     pub groups: Vec<DupGroup>,
     #[serde(rename = "elapsedMs")]
     pub elapsed_ms: u128,
+    /// The file limit was reached: the result is partial.
+    pub truncated: bool,
+    #[serde(rename = "skippedFolders")]
+    pub skipped_folders: usize,
+    #[serde(rename = "cloudOnlyFiles")]
+    pub cloud_only_files: usize,
 }
 
-pub fn scan_duplicates_rayon(folder_path: &str, recursive: bool) -> DupScanResult {
+const DUP_MAX_FILES: usize = 500_000;
+
+pub fn scan_duplicates_rayon(folder_path: &str, recursive: bool) -> Result<DupScanResult, String> {
+    if !Path::new(folder_path).is_dir() {
+        return Err("Le dossier sélectionné n’existe pas.".into());
+    }
+    if duplicates_are_normal(Path::new(folder_path)) {
+        return Err("Dans les dossiers de Windows et des programmes, les fichiers identiques sont normaux : les supprimer casserait des logiciels.".into());
+    }
+    scan_duplicates_limited(folder_path, recursive, DUP_MAX_FILES)
+}
+
+fn scan_duplicates_limited(folder_path: &str, recursive: bool, max_files: usize) -> Result<DupScanResult, String> {
+    let (mut truncated, mut skipped_folders, mut cloud_only_files) = (false, 0usize, 0usize);
     let t0 = std::time::Instant::now();
     let mut by_size: HashMap<u64, Vec<DupFileItem>> = HashMap::new();
     let mut scanned_files = 0usize;
     let mut total_bytes = 0u64;
 
     let walker = if recursive { WalkDir::new(folder_path) } else { WalkDir::new(folder_path).max_depth(1) };
-    for entry in walker.into_iter().filter_map(|e| e.ok()) {
-        if scanned_files >= 15_000 { break; }
+    let walker = walker.into_iter().filter_entry(|e| {
+        let skip = e.depth() > 0 && e.file_type().is_dir() && duplicates_are_normal(e.path());
+        skipped_folders += skip as usize;
+        !skip
+    });
+    for entry in walker.filter_map(|e| e.ok()) {
         if !entry.file_type().is_file() { continue; }
+        if scanned_files >= max_files {
+            truncated = true;
+            break;
+        }
         let p = entry.path();
         if let Ok(meta) = entry.metadata() {
             let sz = meta.len();
+            if is_cloud_only(&meta) {
+                cloud_only_files += 1;
+                continue;
+            }
             scanned_files += 1;
             total_bytes += sz;
             if sz == 0 { continue; }
@@ -282,14 +489,62 @@ pub fn scan_duplicates_rayon(folder_path: &str, recursive: bool) -> DupScanResul
     }
     groups.sort_by(|a, b| (b.size * (b.files.len() as u64 - 1)).cmp(&(a.size * (a.files.len() as u64 - 1))));
 
-    DupScanResult {
+    Ok(DupScanResult {
         folder_path: folder_path.into(),
         scanned_files,
         total_bytes,
         reclaimable_bytes,
         groups,
         elapsed_ms: t0.elapsed().as_millis(),
+        truncated,
+        skipped_folders,
+        cloud_only_files,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DupCleanGroup {
+    pub keep: String,
+    pub remove: Vec<String>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct TrashReport {
+    pub trashed: Vec<String>,
+    pub errors: Vec<TrashError>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TrashError {
+    pub path: String,
+    pub error: String,
+}
+
+/// Sends copies to the Recycle Bin after checking again that the kept file is
+/// still there and still the same: the scan may be hours old.
+pub fn trash_duplicates(groups: Vec<DupCleanGroup>) -> TrashReport {
+    let mut report = TrashReport::default();
+    for g in groups {
+        let keep = Path::new(&g.keep);
+        let keep_id = fs::metadata(keep).ok().and_then(|m| Some((m.len(), partial_sha256(keep, m.len())?)));
+        for path in g.remove {
+            let p = Path::new(&path);
+            let same_file = fs::canonicalize(p).ok() == fs::canonicalize(keep).ok();
+            let id = fs::metadata(p).ok().and_then(|m| Some((m.len(), partial_sha256(p, m.len())?)));
+            let res = if keep_id.is_none() {
+                Err("L’original à garder est introuvable : copie conservée.".to_string())
+            } else if same_file || id != keep_id {
+                Err("Le fichier a changé depuis l’analyse : copie conservée.".to_string())
+            } else {
+                trash::delete(p).map_err(|e| e.to_string())
+            };
+            match res {
+                Ok(()) => report.trashed.push(path),
+                Err(error) => report.errors.push(TrashError { path, error }),
+            }
+        }
     }
+    report
 }
 
 #[derive(Debug, Serialize)]
@@ -333,21 +588,77 @@ pub struct RenameResult {
     pub error: Option<String>,
 }
 
+fn check_new_name(from: &Path, to: &Path) -> Result<(), String> {
+    let name = to.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    if from.parent() != to.parent() || name.is_empty() {
+        return Err("Le nouveau nom contient un caractère interdit (\\ ou /)".into());
+    }
+    if name.chars().any(|c| (c as u32) < 32 || "<>:\"|?*".contains(c)) {
+        return Err("Le nouveau nom contient un caractère interdit (< > : \" | ? *)".into());
+    }
+    if name.ends_with('.') || name.ends_with(' ') || name.starts_with(' ') {
+        return Err("Le nouveau nom commence ou finit par un espace ou un point".into());
+    }
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let numbered = (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 && stem.ends_with(|c: char| c.is_ascii_digit());
+    if numbered || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return Err("Ce nom est réservé par Windows".into());
+    }
+    Ok(())
+}
+
+/// Two passes through temporary names, so that names can be exchanged or
+/// shifted (1→2, 2→3). A file that cannot get its new name gets its old one back.
 pub fn execute_batch_rename(ops: Vec<RenameOp>) -> Vec<RenameResult> {
-    ops.into_iter()
-        .map(|op| {
-            if op.from == op.to {
-                return RenameResult { ok: true, skipped: true, error: None };
+    let fail = |e: String| RenameResult { ok: false, skipped: false, error: Some(e) };
+    let mut targets: HashMap<String, usize> = HashMap::new();
+    for op in &ops {
+        *targets.entry(op.to.to_lowercase()).or_default() += 1;
+    }
+    let sources: std::collections::HashSet<String> =
+        ops.iter().filter(|o| o.from != o.to).map(|o| o.from.to_lowercase()).collect();
+    let mut results: Vec<Option<RenameResult>> = Vec::with_capacity(ops.len());
+    let mut moved: Vec<(usize, PathBuf)> = Vec::new();
+    for (i, op) in ops.iter().enumerate() {
+        let (from, to) = (Path::new(&op.from), Path::new(&op.to));
+        if op.from == op.to {
+            results.push(Some(RenameResult { ok: true, skipped: true, error: None }));
+            continue;
+        }
+        let checked = check_new_name(from, to).and_then(|_| {
+            if targets[&op.to.to_lowercase()] > 1 {
+                Err("Plusieurs fichiers auraient le même nom".into())
+            } else if to.exists() && !sources.contains(&op.to.to_lowercase()) {
+                Err("Un fichier porte déjà ce nom".into())
+            } else {
+                let tmp = from.with_file_name(format!(".toolityy-{:016x}.tmp", rand::random::<u64>()));
+                fs::rename(from, &tmp).map_err(|e| e.to_string())?;
+                Ok(tmp)
             }
-            if Path::new(&op.to).exists() && !op.from.eq_ignore_ascii_case(&op.to) {
-                return RenameResult { ok: false, skipped: false, error: Some("Un fichier porte déjà ce nom".into()) };
+        });
+        match checked {
+            Ok(tmp) => {
+                moved.push((i, tmp));
+                results.push(None);
             }
-            match fs::rename(&op.from, &op.to) {
-                Ok(_) => RenameResult { ok: true, skipped: false, error: None },
-                Err(e) => RenameResult { ok: false, skipped: false, error: Some(e.to_string()) },
-            }
-        })
-        .collect()
+            Err(e) => results.push(Some(fail(e))),
+        }
+    }
+    let mut undo = Vec::new();
+    for (i, tmp) in moved {
+        let to = Path::new(&ops[i].to);
+        let res = if to.exists() { Err("Un fichier porte déjà ce nom".to_string()) } else { fs::rename(&tmp, to).map_err(|e| e.to_string()) };
+        match res {
+            Ok(()) => results[i] = Some(RenameResult { ok: true, skipped: false, error: None }),
+            Err(e) => undo.push((i, tmp, e)),
+        }
+    }
+    for (i, tmp, e) in undo {
+        let from = Path::new(&ops[i].from);
+        let back = !from.exists() && fs::rename(&tmp, from).is_ok();
+        results[i] = Some(fail(if back { e } else { format!("{} — le fichier s’appelle maintenant {}", e, tmp.display()) }));
+    }
+    results.into_iter().map(|r| r.unwrap_or_else(|| fail("Non traité".into()))).collect()
 }
 
 #[derive(Debug, Serialize)]
@@ -372,7 +683,7 @@ pub struct SiblingMediaResult {
 pub fn list_sibling_media(file_path: &str) -> SiblingMediaResult {
     let media = list_siblings_by_exts(
         file_path,
-        &["mp4", "mkv", "webm", "avi", "mov", "m4v", "wmv", "ogv", "mp3", "wav", "flac", "ogg", "m4a", "aac", "opus"],
+        &["mp4", "mkv", "webm", "avi", "mov", "m4v", "wmv", "ogv", "flv", "ts", "m2ts", "mpg", "mpeg", "vob", "3gp", "mp3", "wav", "flac", "ogg", "m4a", "aac", "opus", "wma"],
     );
     let subs = list_siblings_by_exts(file_path, &["srt", "vtt"]);
     SiblingMediaResult {
@@ -462,6 +773,17 @@ pub struct ProcessDto {
     #[serde(rename = "memoryBytes")]
     pub memory_bytes: u64,
     pub status: String,
+    /// Ending it would stop or restart Windows.
+    pub critical: bool,
+}
+
+fn is_critical_process(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "system" | "registry" | "secure system" | "memory compression" | "memcompression" | "smss.exe" | "csrss.exe"
+            | "wininit.exe" | "winlogon.exe" | "services.exe" | "lsass.exe" | "lsaiso.exe" | "svchost.exe" | "dwm.exe"
+            | "fontdrvhost.exe" | "systemd" | "init" | "launchd" | "kernel_task" | "windowserver"
+    )
 }
 
 #[derive(Debug, Serialize)]
@@ -626,6 +948,7 @@ pub fn get_task_manager_snapshot(include_gpu: bool) -> TaskManagerSnapshot {
                 return None;
             }
             Some(ProcessDto {
+                critical: is_critical_process(&p.name().to_string_lossy()),
                 pid: pid.as_u32(),
                 name: p.name().to_string_lossy().to_string(),
                 cpu,
@@ -636,7 +959,7 @@ pub fn get_task_manager_snapshot(include_gpu: bool) -> TaskManagerSnapshot {
         .collect();
     let process_count = procs.len();
     procs.sort_by(|a, b| b.memory_bytes.cmp(&a.memory_bytes));
-    procs.truncate(120);
+    procs.truncate(1000);
 
     TaskManagerSnapshot {
         hostname: System::host_name().unwrap_or_else(|| "Mon ordinateur".into()),
@@ -658,7 +981,7 @@ pub fn get_task_manager_snapshot(include_gpu: bool) -> TaskManagerSnapshot {
     }
 }
 
-pub fn kill_process_by_pid(pid_num: u32) -> Result<bool, String> {
+pub fn kill_process_by_pid(pid_num: u32, expected_name: &str) -> Result<bool, String> {
     if pid_num == std::process::id() {
         return Err("Impossible d’arrêter Toolityy Suite depuis lui-même.".into());
     }
@@ -667,6 +990,14 @@ pub fn kill_process_by_pid(pid_num: u32) -> Result<bool, String> {
     let Some(proc_ref) = sys.process(Pid::from_u32(pid_num)) else {
         return Err("Ce programme est déjà fermé ou introuvable.".into());
     };
+    let name = proc_ref.name().to_string_lossy().to_string();
+    if is_critical_process(&name) {
+        return Err("Ce processus fait fonctionner Windows : l’arrêter ferait planter l’ordinateur.".into());
+    }
+    // Windows reuses process numbers: never end another program by mistake.
+    if name != expected_name {
+        return Err("Ce programme est déjà fermé.".into());
+    }
     if proc_ref.kill() {
         Ok(true)
     } else {
@@ -928,10 +1259,93 @@ pub fn copy_to_clipboard(text: &str) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Seconds before a password copied from the vault leaves the clipboard.
+pub const SECRET_CLEAR_SECS: u64 = 30;
+/// Copy number and SHA-256 of the last password copied from the vault.
+static LAST_SECRET: Mutex<Option<(u64, [u8; 32])>> = Mutex::new(None);
+
+fn last_secret() -> Option<(u64, [u8; 32])> {
+    *LAST_SECRET.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn is_last_secret(text: &str) -> bool {
+    last_secret().is_some_and(|(_, h)| h[..] == Sha256::digest(text.as_bytes())[..])
+}
+
+/// Copies a password, asks Windows to keep it out of its history and cloud
+/// clipboard, then removes it after a delay.
+pub fn copy_secret_to_clipboard(text: &str) -> Result<u64, String> {
+    if text.is_empty() {
+        return Err("Cette fiche n’a pas de mot de passe.".into());
+    }
+    let id = last_secret().map_or(0, |(n, _)| n) + 1;
+    *LAST_SECRET.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, Sha256::digest(text.as_bytes()).into()));
+    let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+    #[cfg(target_os = "windows")]
+    {
+        use arboard::SetExtWindows;
+        cb.set().exclude_from_monitoring().text(text.to_string()).map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    cb.set_text(text.to_string()).map_err(|e| e.to_string())?;
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(SECRET_CLEAR_SECS));
+        if last_secret().is_some_and(|(n, _)| n == id) {
+            clear_secret_from_clipboard();
+        }
+    });
+    Ok(SECRET_CLEAR_SECS)
+}
+
+/// Empties the clipboard only if it still holds the password copied last.
+pub fn clear_secret_from_clipboard() {
+    if last_secret().is_none() {
+        return;
+    }
+    // Another program may hold the clipboard for an instant.
+    for _ in 0..5 {
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            match cb.get_text() {
+                Ok(t) if is_last_secret(&t) => {
+                    if cb.clear().is_ok() {
+                        return;
+                    }
+                }
+                Ok(_) | Err(arboard::Error::ContentNotAvailable) => return,
+                Err(_) => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Password managers mark what they copy with these formats.
+#[cfg(target_os = "windows")]
+fn clipboard_is_private() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterClipboardFormatW(name: *const u16) -> u32;
+        fn IsClipboardFormatAvailable(format: u32) -> i32;
+    }
+    ["ExcludeClipboardContentFromMonitorProcessing", "Clipboard Viewer Ignore"].iter().any(|n| {
+        let wide: Vec<u16> = n.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            let f = RegisterClipboardFormatW(wide.as_ptr());
+            f != 0 && IsClipboardFormatAvailable(f) != 0
+        }
+    })
+}
+
+/// Text for the copy history: empty when it is a password.
 pub fn read_from_clipboard() -> String {
+    #[cfg(target_os = "windows")]
+    if clipboard_is_private() {
+        return String::new();
+    }
     arboard::Clipboard::new()
         .ok()
         .and_then(|mut c| c.get_text().ok())
+        .filter(|t| !is_last_secret(t))
         .unwrap_or_default()
 }
 
@@ -976,6 +1390,22 @@ pub struct DiskSpaceReport {
     pub top_subfolders: Vec<DiskSubfolderEntry>,
     pub by_category: Vec<DiskCategoryEntry>,
     pub largest_files: Vec<DiskLargestFile>,
+    /// Files and folders that could not be read: the total is a minimum.
+    pub unreadable: usize,
+}
+
+static SPACE_FILES: AtomicU64 = AtomicU64::new(0);
+static SPACE_BYTES: AtomicU64 = AtomicU64::new(0);
+static SPACE_CANCEL: AtomicBool = AtomicBool::new(false);
+pub const SPACE_CANCELLED: &str = "ANALYSE_ANNULEE";
+
+/// Files and bytes counted so far by the running analysis.
+pub fn space_progress() -> (u64, u64) {
+    (SPACE_FILES.load(Ordering::Relaxed), SPACE_BYTES.load(Ordering::Relaxed))
+}
+
+pub fn space_cancel() {
+    SPACE_CANCEL.store(true, Ordering::Relaxed);
 }
 
 fn classify_ext_category(ext: &str) -> &'static str {
@@ -1003,7 +1433,18 @@ pub fn analyze_disk_space(folder_path: &str) -> Result<DiskSpaceReport, String> 
     let mut cat_sizes: HashMap<&'static str, (u64, usize)> = HashMap::new();
     let mut largest: Vec<DiskLargestFile> = Vec::with_capacity(64);
 
-    for entry in WalkDir::new(root).into_iter().filter_map(|e| e.ok()) {
+    let mut unreadable = 0usize;
+    SPACE_FILES.store(0, Ordering::Relaxed);
+    SPACE_BYTES.store(0, Ordering::Relaxed);
+    SPACE_CANCEL.store(false, Ordering::Relaxed);
+    for entry in WalkDir::new(root) {
+        if SPACE_CANCEL.load(Ordering::Relaxed) {
+            return Err(SPACE_CANCELLED.into());
+        }
+        let Ok(entry) = entry else {
+            unreadable += 1;
+            continue;
+        };
         let p = entry.path();
         if entry.file_type().is_dir() {
             if p != root {
@@ -1017,6 +1458,8 @@ pub fn analyze_disk_space(folder_path: &str) -> Result<DiskSpaceReport, String> 
         let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
         total_bytes = total_bytes.saturating_add(sz);
         file_count += 1;
+        SPACE_FILES.fetch_add(1, Ordering::Relaxed);
+        SPACE_BYTES.fetch_add(sz, Ordering::Relaxed);
 
         let ext = p
             .extension()
@@ -1032,12 +1475,12 @@ pub fn analyze_disk_space(folder_path: &str) -> Result<DiskSpaceReport, String> 
             if let Some(std::path::Component::Normal(first)) = rel.components().next() {
                 let first_str = first.to_string_lossy().to_string();
                 let first_path = root.join(first);
-                let bucket_name = if first_path.is_dir() {
+                let bucket_name = if entry.depth() > 1 {
                     first_str.clone()
                 } else {
                     "(Fichiers à la racine)".to_string()
                 };
-                let bucket_path = if first_path.is_dir() {
+                let bucket_path = if entry.depth() > 1 {
                     first_path.to_string_lossy().to_string()
                 } else {
                     root.to_string_lossy().to_string()
@@ -1104,25 +1547,79 @@ pub fn analyze_disk_space(folder_path: &str) -> Result<DiskSpaceReport, String> 
         top_subfolders,
         by_category,
         largest_files: largest,
+        unreadable,
     })
+}
+
+fn refuse_system_path(p: &Path) -> Result<(), String> {
+    let real = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    if is_system_path(&real) || is_system_path(p) {
+        return Err("Par sécurité, les dossiers système ne peuvent pas être broyés.".into());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct ShredReport {
+    pub files: usize,
+    pub errors: Vec<TrashError>,
+}
+
+/// Refuses system folders, drive roots and any folder that holds the user's
+/// personal folders. Only looks: it never changes anything.
+fn refuse_important_folder(p: &Path) -> Result<(), String> {
+    refuse_system_path(p)?;
+    let real = fs::canonicalize(p).map_err(|e| e.to_string())?;
+    let personal = [
+        dirs::home_dir(), dirs::document_dir(), dirs::desktop_dir(), dirs::download_dir(),
+        dirs::picture_dir(), dirs::video_dir(), dirs::audio_dir(), dirs::config_dir(), dirs::data_local_dir(),
+    ];
+    let holds_personal = personal.iter().flatten().filter_map(|d| fs::canonicalize(d).ok()).any(|d| d.starts_with(&real));
+    if real.parent().is_none() || holds_personal {
+        return Err("Ce dossier est trop important pour être broyé en entier : choisissez un sous-dossier.".into());
+    }
+    Ok(())
+}
+
+/// Shreds every file of a folder, then the folder. Links are removed without
+/// touching what they point to.
+pub fn shred_folder_secure(folder: &str) -> Result<ShredReport, String> {
+    let p = Path::new(folder);
+    let meta = fs::symlink_metadata(p).map_err(|_| "Dossier introuvable.".to_string())?;
+    if !meta.is_dir() {
+        return Err("Ce n’est pas un dossier.".into());
+    }
+    refuse_important_folder(p)?;
+    let mut report = ShredReport::default();
+    for entry in WalkDir::new(p).contents_first(true) {
+        let (path, res) = match entry {
+            Err(e) => (e.path().map(|x| x.display().to_string()).unwrap_or_default(), Err(e.to_string())),
+            Ok(e) => {
+                let path = e.path().to_string_lossy().to_string();
+                let res = if e.file_type().is_file() {
+                    shred_file_secure(&path).map(|_| report.files += 1)
+                } else if e.file_type().is_dir() {
+                    fs::remove_dir(e.path()).map_err(|x| x.to_string())
+                } else {
+                    fs::remove_file(e.path()).or_else(|_| fs::remove_dir(e.path())).map_err(|x| x.to_string())
+                };
+                (path, res)
+            }
+        };
+        if let Err(error) = res {
+            report.errors.push(TrashError { path, error });
+        }
+    }
+    Ok(report)
 }
 
 pub fn shred_file_secure(file_path: &str) -> Result<bool, String> {
     let p = Path::new(file_path);
-    let meta = fs::metadata(p).map_err(|_| "Fichier introuvable.".to_string())?;
+    let meta = fs::symlink_metadata(p).map_err(|_| "Fichier introuvable.".to_string())?;
     if !meta.is_file() {
-        return Err("Seuls les fichiers individuels peuvent être broyés.".into());
+        return Err("Seuls les vrais fichiers peuvent être broyés (pas les raccourcis de dossier ni les liens).".into());
     }
-    let low = file_path.to_ascii_lowercase().replace('/', "\\");
-    if low.contains("\\windows\\")
-        || low.contains("\\program files")
-        || low.starts_with("/usr/")
-        || low.starts_with("/bin/")
-        || low.starts_with("/etc/")
-        || low.starts_with("/system/")
-    {
-        return Err("Par sécurité, les dossiers système ne peuvent pas être broyés.".into());
-    }
+    refuse_system_path(p)?;
 
     let len = meta.len();
     {
@@ -1135,7 +1632,7 @@ pub fn shred_file_secure(file_path: &str) -> Result<bool, String> {
             f.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
             let mut rem = len;
             while rem > 0 {
-                let chunk = (rem as usize).min(buf.len());
+                let chunk = rem.min(buf.len() as u64) as usize;
                 match pass {
                     0 => buf[..chunk].fill(0x00),
                     1 => buf[..chunk].fill(0xFF),
@@ -1144,7 +1641,7 @@ pub fn shred_file_secure(file_path: &str) -> Result<bool, String> {
                 f.write_all(&buf[..chunk]).map_err(|e| e.to_string())?;
                 rem -= chunk as u64;
             }
-            let _ = f.sync_all();
+            f.sync_all().map_err(|e| e.to_string())?;
         }
         f.set_len(0).map_err(|e| e.to_string())?;
         let _ = f.sync_all();
@@ -1166,6 +1663,137 @@ pub fn shred_file_secure(file_path: &str) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("toolityy_tools_{}_{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn st(p: &Path) -> String {
+        p.to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn protected_file_round_trip_and_damage() {
+        let d = tmp("enc");
+        let (src, enc, out) = (d.join("a.bin"), d.join("a.t365enc"), d.join("b.bin"));
+        for len in [0, 5, CHUNK, CHUNK + 1, 2 * CHUNK] {
+            let data: Vec<u8> = (0..len).map(|i| (i * 7 % 251) as u8).collect();
+            fs::write(&src, &data).unwrap();
+            encrypt_disk_file(&st(&src), &st(&enc), "motdepasse").unwrap();
+            assert_eq!(decrypt_disk_file(&st(&enc), &st(&out), "motdepasse").unwrap(), len as u64);
+            assert_eq!(fs::read(&out).unwrap(), data, "{len}");
+        }
+        // The two-chunk file: wrong password, cut at a chunk boundary, one byte changed.
+        fs::write(&out, b"keep").unwrap();
+        assert!(decrypt_disk_file(&st(&enc), &st(&out), "autre passe").is_err());
+        let full = fs::read(&enc).unwrap();
+        fs::write(&enc, &full[..HEADER_V2 + CHUNK + TAG]).unwrap();
+        assert!(decrypt_disk_file(&st(&enc), &st(&out), "motdepasse").is_err());
+        let mut bad = full.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        fs::write(&enc, &bad).unwrap();
+        assert!(decrypt_disk_file(&st(&enc), &st(&out), "motdepasse").is_err());
+        assert_eq!(fs::read(&out).unwrap(), b"keep", "a failure must not touch the existing file");
+        assert!(encrypt_disk_file(&st(&src), &st(&src), "motdepasse").is_err());
+        assert!(encrypt_disk_file(&st(&src), &st(&enc), "court").is_err());
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 3, "no temporary file left");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn files_protected_by_older_versions_still_open() {
+        let (salt, iv) = ([3u8; 16], [9u8; 12]);
+        let key = derive_key("abcd", &salt, 14).unwrap();
+        let ct = Aes256Gcm::new_from_slice(&key).unwrap().encrypt(Nonce::from_slice(&iv), &b"ancien"[..]).unwrap();
+        let file = [&MAGIC[..], &[1u8], &salt, &iv, &ct].concat();
+        let mut out = Vec::new();
+        decrypt_stream(&mut &file[..], &mut out, "abcd").unwrap();
+        assert_eq!(out, b"ancien");
+    }
+
+    #[test]
+    fn duplicates_skip_programs_and_report_the_limit() {
+        let d = tmp("dups");
+        // The temporary folder lives in AppData, hence the direct call.
+        for f in ["a.txt", "b.txt", "node_modules/c.txt"] {
+            let p = d.join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b"same").unwrap();
+        }
+        assert!(duplicates_are_normal(Path::new(r"C:\Users\x\AppData\Local")) || !cfg!(windows));
+        if !duplicates_are_normal(&d) {
+            let r = scan_duplicates_limited(&st(&d), true, 100).unwrap();
+            assert_eq!((r.scanned_files, r.groups[0].files.len(), r.skipped_folders, r.truncated), (2, 2, 1, false));
+        }
+        let r = scan_duplicates_limited(&st(&d), false, 1).unwrap();
+        assert!(r.truncated);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_copy_is_kept_when_the_original_is_gone_or_different() {
+        let d = tmp("trash");
+        let (a, b) = (d.join("a"), d.join("b"));
+        fs::write(&b, b"copy").unwrap();
+        let run = || trash_duplicates(vec![DupCleanGroup { keep: st(&a), remove: vec![st(&b)] }]);
+        assert_eq!(run().errors.len(), 1);
+        fs::write(&a, b"diff").unwrap();
+        assert_eq!(run().errors.len(), 1);
+        let same = trash_duplicates(vec![DupCleanGroup { keep: st(&b), remove: vec![st(&b)] }]);
+        assert_eq!(same.errors.len(), 1);
+        assert!(b.exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rename_exchanges_names_and_reports_each_failure() {
+        let d = tmp("ren");
+        for n in ["1", "2", "3", "4", "5", "6"] {
+            fs::write(d.join(n), n).unwrap();
+        }
+        let op = |a: &str, b: &str| RenameOp { from: st(&d.join(a)), to: format!("{}{}{}", d.display(), std::path::MAIN_SEPARATOR, b) };
+        let r = execute_batch_rename(vec![op("1", "2"), op("2", "1"), op("3", "6"), op("4", "x"), op("5", "x")]);
+        assert_eq!(r.iter().map(|x| x.ok).collect::<Vec<_>>(), [true, true, false, false, false]);
+        assert_eq!(fs::read(d.join("1")).unwrap(), b"2");
+        assert_eq!(fs::read(d.join("6")).unwrap(), b"6");
+        for bad in ["a?b", "con.txt", "fin.", "../x"] {
+            assert!(!execute_batch_rename(vec![op("3", bad)])[0].ok, "{bad}");
+        }
+        // 1 cannot take the name of 6, which itself fails: both keep their name.
+        let r = execute_batch_rename(vec![op("1", "6"), op("6", "a|b")]);
+        assert!(!r[0].ok && !r[1].ok);
+        assert_eq!(fs::read(d.join("1")).unwrap(), b"2");
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 6);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn folder_shredder_refuses_important_places() {
+        if cfg!(windows) {
+            assert!(is_system_path(Path::new(r"C:\Windows\x")) && is_system_path(Path::new(r"\\?\D:\Program Files")));
+            assert!(!is_system_path(Path::new(r"D:\Photos\Windows\x")));
+        }
+        // Checks the guard alone: the shredder itself only ever runs on a folder made here.
+        let home = dirs::home_dir().unwrap();
+        assert!(refuse_important_folder(&home).is_err());
+        assert!(refuse_important_folder(home.parent().unwrap()).is_err());
+        let d = tmp("shred");
+        fs::create_dir_all(d.join("x/y")).unwrap();
+        fs::write(d.join("x/y/s.txt"), b"secret").unwrap();
+        let r = shred_folder_secure(&st(&d.join("x"))).unwrap();
+        assert_eq!((r.files, r.errors.len()), (1, 0));
+        assert!(!d.join("x").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn vital_processes_are_recognised() {
+        assert!(is_critical_process("lsass.exe") && is_critical_process("CSRSS.EXE"));
+        assert!(!is_critical_process("notepad.exe"));
+    }
+
 
     #[test]
     fn test_shred_and_disk_space_radar() {
