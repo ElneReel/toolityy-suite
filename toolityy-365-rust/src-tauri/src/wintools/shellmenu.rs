@@ -66,6 +66,27 @@ pub fn set(verbs: &[Verb], on: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Removes every entry of ours below `classes`, whatever tool or version wrote it.
+fn clean_in(classes: &RegKey) {
+    let mut places: Vec<String> = ["*", "Directory", "Directory\\Background", "Drive"].map(|p| format!("{p}\\shell")).to_vec();
+    if let Ok(k) = classes.open_subkey_with_flags("SystemFileAssociations", KEY_READ) {
+        places.extend(k.enum_keys().flatten().map(|e| format!("SystemFileAssociations\\{e}\\shell")));
+    }
+    for p in places {
+        let Ok(k) = classes.open_subkey_with_flags(&p, KEY_READ) else { continue };
+        for name in k.enum_keys().flatten().filter(|n| n.starts_with("Toolityy.")).collect::<Vec<_>>() {
+            let _ = classes.delete_subkey_all(format!("{p}\\{name}"));
+        }
+    }
+}
+
+/// For the uninstaller.
+pub fn clean() {
+    if let Ok(k) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(CLASSES, KEY_READ) {
+        clean_in(&k);
+    }
+}
+
 /// True when every entry is present and starts this copy of the program.
 pub fn is_set(verbs: &[Verb]) -> bool {
     let root = RegKey::predef(HKEY_CURRENT_USER);
@@ -177,6 +198,22 @@ mod tests {
         assert_eq!(place("Directory\\Background"), "Software\\Classes\\Directory\\Background\\shell");
         assert_eq!(command("C:\\a b\\t.exe", &V, ".zip"), "\"C:\\a b\\t.exe\" --wt archives here \"%1\"");
         assert!(command("t", &V, "Directory\\Background").ends_with("\"%V\""));
+    }
+
+    #[test]
+    fn the_uninstaller_only_removes_our_entries() {
+        let root = RegKey::predef(HKEY_CURRENT_USER);
+        let path = format!("Software\\ToolityyTest\\clean{}", std::process::id());
+        let (k, _) = root.create_subkey(&path).unwrap();
+        let ours = ["*\\shell\\Toolityy.a.b", "Directory\\Background\\shell\\Toolityy.newplus\\shell\\01", "SystemFileAssociations\\.zip\\shell\\Toolityy.archives.here\\command"];
+        let others = ["*\\shell\\Other", "SystemFileAssociations\\.zip\\shell\\open\\command", "Applications\\Toolityy.exe\\shell"];
+        for p in ours.iter().chain(&others) { k.create_subkey(p).unwrap(); }
+        clean_in(&k);
+        let there = |p: &str| k.open_subkey(p).is_ok();
+        let r = (ours.iter().any(|p| there(p)), others.iter().all(|p| there(p)));
+        root.delete_subkey_all(&path).unwrap();
+        let _ = root.delete_subkey("Software\\ToolityyTest");
+        assert_eq!(r, (false, true));
     }
 
     #[test]

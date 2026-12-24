@@ -204,6 +204,18 @@ pub async fn wt_call(app: tauri::AppHandle, tool: String, method: String, args: 
 }
 
 pub const BACKGROUND_FLAG: &str = "--background";
+/// Given by the uninstallers (windows/hooks.nsh, windows/clean.wxs), never during an update.
+#[cfg(target_os = "windows")]
+pub const CLEAN_FLAG: &str = "--clean-traces";
+
+/// Removes what the tools left in Windows: right-click entries, automatic start, PowerShell line.
+#[cfg(target_os = "windows")]
+pub fn clean_traces() {
+    let _ = set_autostart(false);
+    shellmenu::clean();
+    tools::newplus::clean();
+    let _ = tools::cmdnotfound::remove_block();
+}
 
 static SELECTION: Mutex<BTreeMap<String, Value>> = Mutex::new(BTreeMap::new());
 /// Started by the right-click menu only: the program stops with its last tool window.

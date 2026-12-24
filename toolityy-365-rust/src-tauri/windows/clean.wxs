@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Removes the right-click entries and the automatic start. Not during an update. -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <CustomAction Id="ToolityyClean" Directory="INSTALLDIR" ExeCommand="&quot;[INSTALLDIR]toolityy-suite.exe&quot; --clean-traces" Execute="immediate" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="ToolityyClean" Before="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+    </InstallExecuteSequence>
+    <!-- Only there so that this file is part of the package. -->
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="ToolityyCleanTraces" Guid="6E1F4B0E-5B0B-4C52-9E0B-7D3C5A1F2E90">
+        <RegistryValue Root="HKLM" Key="Software\Toolityy\Toolityy Suite" Name="CleanTraces" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+  </Fragment>
+</Wix>

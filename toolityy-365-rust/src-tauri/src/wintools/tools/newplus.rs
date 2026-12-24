@@ -322,6 +322,14 @@ fn background() -> io::Result<RegKey> {
     RegKey::predef(HKEY_CURRENT_USER).create_subkey(BACKGROUND).map(|k| k.0)
 }
 
+/// Everything this tool wrote in Windows, for the uninstaller.
+pub fn clean() {
+    if let Ok(b) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(BACKGROUND, KEY_READ | KEY_SET_VALUE) {
+        let _ = remove_menu(&b);
+        let _ = hide_windows_new(&b, false);
+    }
+}
+
 fn refresh(o: &Opts) -> Result<(), String> {
     let d = ensure_folder(o)?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().to_string();

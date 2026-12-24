@@ -127,7 +127,8 @@ fn add_block(p: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn remove_block() -> Result<(), String> {
+/// Also used by the uninstaller.
+pub fn remove_block() -> Result<(), String> {
     let mut m = memory();
     let Some(p) = m.profile.take() else { return Ok(()) };
     if let Some(old) = read_profile(&p)? {

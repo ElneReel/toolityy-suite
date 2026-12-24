@@ -1238,6 +1238,11 @@ pub fn run() {
     if elevated::run_if_requested() {
         return;
     }
+    #[cfg(target_os = "windows")]
+    if std::env::args().any(|a| a == wintools::CLEAN_FLAG) {
+        wintools::clean_traces();
+        return;
+    }
     let _ = store::get_appdata_root();
 
     // Auto-register Windows Default Apps capabilities silently once + keep pinned taskbar/desktop icons valid

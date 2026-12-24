@@ -70,10 +70,13 @@
       "nsis": {
         "installMode": "perMachine",
         "languages": ["French", "English", "Spanish", "German", "Italian", "Portuguese", "Arabic", "Japanese", "Swedish", "Norwegian", "Danish", "Finnish", "Russian", "Ukrainian", "Polish", "Czech", "Romanian", "Hungarian", "Turkish", "Dutch", "SimpChinese", "Korean"],
-        "displayLanguageSelector": true
+        "displayLanguageSelector": true,
+        "installerHooks": "windows/hooks.nsh"
       },
       "wix": {
-        "language": "fr-FR"
+        "language": "fr-FR",
+        "fragmentPaths": ["windows/clean.wxs"],
+        "componentRefs": ["ToolityyCleanTraces"]
       }
     }
   }
