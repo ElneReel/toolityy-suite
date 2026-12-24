@@ -71,6 +71,12 @@ pub fn opts(id: &str) -> Value {
     config().tools.get(id).map(|t| t.opts.clone()).unwrap_or(Value::Null)
 }
 
+/// False once the user switched the tool off; still true while the program closes.
+#[allow(dead_code)]
+pub fn is_enabled(id: &str) -> bool {
+    config().tools.get(id).map(|t| t.enabled).unwrap_or(false)
+}
+
 /// Shortcut in force for an action: the user's choice, else the default.
 pub fn effective_hotkey(info: &ToolInfo, cfg: Option<&ToolConfig>, action: &str) -> String {
     if let Some(k) = cfg.and_then(|c| c.hotkeys.get(action)) {
@@ -215,6 +221,11 @@ pub fn menu_file(app: &tauri::AppHandle, tool: &str, verb: &str, file: &str) {
     let (app, tool, verb) = (app.clone(), tool.to_string(), verb.to_string());
     std::thread::spawn(move || {
         let Some(sel) = shellmenu::collect(&tool, &verb) else { return };
+        // A template is copied at once: no window.
+        if tool == "newplus" && tools::newplus::from_menu(&app, &sel) {
+            stop_if_for_menu(&app, "");
+            return;
+        }
         SELECTION.lock().unwrap_or_else(|e| e.into_inner()).insert(tool.clone(), serde_json::to_value(sel).unwrap_or(Value::Null));
         let title = "Toolityy Suite";
         if open_panel(&app, &tool, title, (900.0, 640.0), false).is_ok() {
@@ -230,8 +241,15 @@ pub fn set_for_menu() {
 
 /// A tool window was closed.
 pub fn panel_closed(app: &tauri::AppHandle, label: &str) {
+    if label.starts_with("wt_") {
+        stop_if_for_menu(app, label);
+    }
+}
+
+/// Stops a program that was only started by the right-click menu and has nothing left to show.
+fn stop_if_for_menu(app: &tauri::AppHandle, label: &str) {
     use tauri::Manager;
-    if !label.starts_with("wt_") || !FOR_MENU.load(std::sync::atomic::Ordering::SeqCst) {
+    if !FOR_MENU.load(std::sync::atomic::Ordering::SeqCst) {
         return;
     }
     let shown = app.get_webview_window("main").and_then(|w| w.is_visible().ok()).unwrap_or(false);

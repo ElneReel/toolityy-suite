@@ -147,7 +147,7 @@ fn purge_finished_jobs() -> Result<(), String> {
 /// Starts an operation and returns its identifier. Blocks while the Windows
 /// consent prompt is on screen.
 pub fn start(kind: &str, payload: serde_json::Value) -> Result<String, String> {
-    if !matches!(kind, "clean" | "startup" | "wipe" | "scan" | "recover" | "image") {
+    if !matches!(kind, "clean" | "startup" | "wipe" | "scan" | "recover" | "image" | "hosts" | "env") {
         return Err("Opération inconnue.".into());
     }
     if !cfg!(target_os = "windows") {
@@ -176,6 +176,28 @@ pub fn start(kind: &str, payload: serde_json::Value) -> Result<String, String> {
         return Err(e);
     }
     Ok(id)
+}
+
+/// Starts a short operation and waits for its result.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn run(kind: &str, payload: serde_json::Value) -> Result<serde_json::Value, String> {
+    let id = start(kind, payload)?;
+    let mut misses = 0;
+    loop {
+        std::thread::sleep(Duration::from_millis(250));
+        match status(&id) {
+            Ok(s) if s.state == "done" => return result(&id),
+            Ok(s) if s.state == "running" => misses = 0,
+            Ok(s) => return Err(s.message),
+            // The file may be in the middle of being replaced.
+            Err(e) => {
+                misses += 1;
+                if misses > 20 {
+                    return Err(e);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -276,6 +298,10 @@ fn run_job(job_path: &Path, sha: &str) -> Result<(), String> {
         "scan" => crate::file_recovery::job_scan(job.payload, &rep),
         "recover" => crate::file_recovery::job_recover(job.payload, &rep),
         "image" => crate::system_image::job_capture(job.payload, &rep),
+        #[cfg(target_os = "windows")]
+        "hosts" => crate::wintools::tools::hosts::job_write(job.payload),
+        #[cfg(target_os = "windows")]
+        "env" => crate::wintools::tools::envvars::job_apply(job.payload),
         _ => Err("Opération inconnue.".into()),
     }))
     .unwrap_or_else(|_| Err("Erreur interne pendant l’opération.".into()));

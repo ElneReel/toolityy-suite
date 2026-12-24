@@ -78,6 +78,35 @@ pub fn is_set(verbs: &[Verb]) -> bool {
     }))
 }
 
+/// A tool that only adds right-click entries. They stay when the program closes, because
+/// Windows starts it again from the menu, and go away when the tool is switched off.
+pub struct MenuTool {
+    id: &'static str,
+    verbs: &'static [Verb],
+}
+
+impl MenuTool {
+    pub fn create(id: &'static str, verbs: &'static [Verb]) -> Option<Box<dyn super::engine::Tool>> {
+        if !is_set(verbs) {
+            let _ = set(verbs, true);
+        }
+        Some(Box::new(MenuTool { id, verbs }))
+    }
+}
+
+impl super::engine::Tool for MenuTool {
+    /// The options only matter to the tool window.
+    fn on_opts(&mut self, _opts: &serde_json::Value) -> bool { true }
+}
+
+impl Drop for MenuTool {
+    fn drop(&mut self) {
+        if !super::is_enabled(self.id) {
+            let _ = set(self.verbs, false);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Files sent by the menu
 // ---------------------------------------------------------------------------
