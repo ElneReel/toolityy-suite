@@ -16,6 +16,8 @@ pub mod screen;
 pub mod shellmenu;
 #[cfg(target_os = "windows")]
 pub mod tools;
+#[cfg(target_os = "windows")]
+pub mod win;
 
 use crate::store;
 use serde::{Deserialize, Serialize};
