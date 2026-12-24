@@ -22,6 +22,8 @@ macro_rules! tools {
 }
 
 tools! {
+    // First: what goes to the other PC is not for the tools of this one.
+    mouseshare [("back", "Win+Alt+Backspace"), ("edges", "")];
     colorpicker [("pick", "Win+Alt+C")];
     textextract [("capture", "Win+Alt+T")];
     ruler [("measure", "Win+Alt+L")];
@@ -55,9 +57,8 @@ tools! {
     cmdnotfound [];
     keyboard [("toggle", "")];
     quickaccent [];
-    advancedpaste [("plain", "Win+Alt+V"), ("panel", "")];
+    advancedpaste [("plain", "Win+Alt+V"), ("panel", ""), ("markdown", ""), ("json", ""), ("ocr", "")];
     launcher [("open", "Win+Alt+Enter")];
-    mouseshare [];
 }
 
 #[cfg(test)]

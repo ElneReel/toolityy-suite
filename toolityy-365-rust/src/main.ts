@@ -3498,12 +3498,18 @@ async function renderSettingsView() {
           <strong>Toolityy Suite v${esc(info.version)}</strong> — Suite bureautique, messagerie, photo, vidéo et outils système 100 % locaux et gratuits.
         </p>
         <p class="t-muted" style="margin:0;font-size:0.8rem;line-height:1.55;">
-          <strong>Composants &amp; inspirations Open Source :</strong> Tauri (MIT / Apache-2.0), GIMP — GNU Image Manipulation Program (traitement photo, calques, masques, courbes, niveaux, convolutions), FFmpeg (LGPL / GPL), pdf-lib &amp; PDF.js, DOMPurify, JSZip, Tesseract.js.
+          <strong>Composants &amp; inspirations Open Source :</strong> Tauri (MIT / Apache-2.0), GIMP — GNU Image Manipulation Program (traitement photo, calques, masques, courbes, niveaux, convolutions), FFmpeg (LGPL / GPL), pdf-lib &amp; PDF.js, DOMPurify, JSZip, Tesseract.js, Microsoft PowerToys (MIT, outils Windows).
         </p>
+        <details id="sLic" style="margin-top:8px;"><summary style="cursor:pointer;">Lire les licences</summary><pre style="max-height:320px;overflow:auto;white-space:pre-wrap;font-size:0.72rem;user-select:text;">Chargement…</pre></details>
       </div>
     </div>
   `;
 
+  v.querySelector('#sLic')!.addEventListener('toggle', async (e) => {
+    const files = ['/THIRD-PARTY-POWERTOYS.txt', '/THIRD-PARTY-RUST.txt'];
+    const texts = await Promise.all(files.map((f) => fetch(f).then((r) => (r.ok ? r.text() : '')).catch(() => '')));
+    (e.target as HTMLElement).querySelector('pre')!.textContent = texts.filter(Boolean).join('\n\n') || 'Licences introuvables.';
+  }, { once: true });
   v.querySelector('#sReg')!.addEventListener('click', async () => {
     const r = await rustApi.registerDefaultApps();
     v.querySelector('#sDefMsg')!.textContent = r.ok ? `✅ ${r.registeredCount} ${osFormatsReady.replace(/^Formats /, 'formats ')}` : 'Impossible d’enregistrer les formats.';
