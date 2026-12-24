@@ -66,10 +66,10 @@ export const GROUPS: { id: string; name: string; tools: ToolText[] }[] = [
   {
     id: 'input', name: 'Clavier et recherche', tools: [
       { id: 'launcher', icon: '🚀', name: 'Lanceur', desc: 'Ouvre une application, un fichier ou un calcul depuis n’importe où.', actions: { open: 'Ouvrir le lanceur' } },
-      { id: 'advancedpaste', icon: '📋', name: 'Collage avancé', desc: 'Colle en texte simple, en Markdown, en JSON ou dans un fichier.', actions: { plain: 'Coller en texte simple', panel: 'Choisir le format' } },
+      { id: 'advancedpaste', icon: '📋', name: 'Collage avancé', desc: 'Colle en texte simple, en Markdown, en JSON ou dans un fichier.', actions: { plain: 'Coller en texte simple', panel: 'Choisir le format', markdown: 'Coller en Markdown', json: 'Coller en JSON', ocr: 'Coller le texte d’une image' } },
       { id: 'quickaccent', icon: 'é', name: 'Accents rapides', desc: 'Maintenez une lettre et une touche pour choisir un accent.' },
       { id: 'keyboard', icon: '🎹', name: 'Touches personnalisées', desc: 'Remplace une touche ou un raccourci par un autre.', actions: { toggle: 'Activer ou suspendre' } },
-      { id: 'mouseshare', icon: '🖱️', name: 'Une souris pour plusieurs PC', desc: 'Partage la souris et le clavier entre des PC du même réseau.' }
+      { id: 'mouseshare', icon: '🖱️', name: 'Une souris pour plusieurs PC', desc: 'Partage la souris et le clavier entre des PC du même réseau.', actions: { back: 'Ramener la souris ici', edges: 'Passage par les bords : activer ou suspendre' } }
     ]
   }
 ];

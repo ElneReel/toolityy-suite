@@ -45,6 +45,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
 windows-numerics = "0.3"
+snow = "0.9"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
@@ -87,6 +88,7 @@ windows = { version = "0.62", features = [
     "Graphics_Imaging",
     "Media_Ocr",
     "Storage",
+    "Storage_Search",
     "Storage_Streams",
     "Foundation",
     "Foundation_Collections",
@@ -94,6 +96,12 @@ windows = { version = "0.62", features = [
     "Management_Deployment",
     "ApplicationModel",
     "ApplicationModel_Core",
+    "Win32_System_Environment",
+    "Win32_System_Services",
+    "Win32_System_Shutdown",
+    "Win32_System_Time",
+    "Media_MediaProperties",
+    "Media_Transcoding",
 ] }
 
 [profile.release]
