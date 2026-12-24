@@ -14,6 +14,7 @@ mod quick_drop;
 mod store;
 mod system_image;
 mod updater;
+mod wintools;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::Serialize;
@@ -1258,7 +1259,45 @@ pub fn run() {
         .skip(1)
         .find(|a| !a.starts_with('-') && Path::new(a).is_file());
 
+    let in_background = std::env::args().any(|a| a == wintools::BACKGROUND_FLAG);
+    #[cfg(target_os = "windows")]
+    let menu = wintools::shellmenu::from_args(&std::env::args().collect::<Vec<_>>());
+    #[cfg(target_os = "windows")]
+    if let Some((tool, verb, file)) = &menu {
+        if wintools::engine::hand_over_menu(tool, verb, file) {
+            return;
+        }
+        wintools::set_for_menu();
+    }
+    #[cfg(target_os = "windows")]
+    let in_background = in_background || menu.is_some();
+    // Our window may only be hidden: bring it back instead of starting twice.
+    #[cfg(target_os = "windows")]
+    if !in_background && wintools::engine::hand_over(startup_file.as_deref()) {
+        return;
+    }
+
     tauri::Builder::default()
+        .setup(move |app| {
+            #[cfg(target_os = "windows")]
+            {
+                // Without its icon near the clock, a hidden window could not be reached.
+                let tray = wintools::build_tray(app.handle()).is_ok();
+                if !in_background || !tray {
+                    wintools::show_main(app.handle());
+                }
+                wintools::engine::start(app.handle().clone());
+                if let Some((tool, verb, file)) = &menu {
+                    wintools::menu_file(app.handle(), tool, verb, file);
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = in_background;
+                wintools::show_main(app.handle());
+            }
+            Ok(())
+        })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(StartupFileState(Mutex::new(startup_file)))
@@ -1365,6 +1404,14 @@ pub fn run() {
             updater_prepare,
             updater_cancel,
             updater_restart,
+            wintools::wt_state,
+            wintools::wt_set_tool,
+            wintools::wt_set_general,
+            wintools::wt_run,
+            wintools::wt_call,
+            wintools::wt_keep_running,
+            wintools::wt_quit,
+            wintools::wt_take_selection,
             video_export_status,
             video_export_cancel,
             video_save_temp_blob,
@@ -1396,9 +1443,14 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("Erreur démarrage Toolityy 365 Tauri")
-        .run(|_, event| {
+        .run(|app, event| {
+            if let tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. } = &event {
+                wintools::panel_closed(app, label);
+            }
             if let tauri::RunEvent::Exit = event {
                 crypto_fs::clear_secret_from_clipboard();
+                #[cfg(target_os = "windows")]
+                wintools::engine::shutdown();
                 updater::install_on_exit();
             }
         });

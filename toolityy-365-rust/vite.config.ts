@@ -14,6 +14,7 @@ export default defineConfig({
     sourcemap: false,
     chunkSizeWarningLimit: 900,
     rollupOptions: {
+      input: { main: 'index.html', panel: 'panel.html' },
       output: {
         manualChunks(id) {
           if (id.includes('node_modules')) return 'vendor';

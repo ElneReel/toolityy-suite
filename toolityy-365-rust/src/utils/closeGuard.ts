@@ -23,13 +23,15 @@ export async function mayClose(sources: UnsavedSource[]): Promise<boolean> {
 }
 
 /** Tauri closes the window itself (destroy) once the listener has answered. */
-export async function installCloseGuard(sources: UnsavedSource[]): Promise<void> {
+/** `keepRunning` hides the window instead of closing it when it answers true. */
+export async function installCloseGuard(sources: UnsavedSource[], keepRunning?: () => Promise<boolean>): Promise<void> {
   let asking = false;
   await getCurrentWindow().onCloseRequested(async (event) => {
     if (asking) return event.preventDefault();
     asking = true;
     try {
       if (!await mayClose(sources)) event.preventDefault();
+      else if (keepRunning && await keepRunning().catch(() => false)) event.preventDefault();
     } finally {
       asking = false;
     }

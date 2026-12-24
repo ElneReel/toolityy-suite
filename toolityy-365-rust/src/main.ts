@@ -11,6 +11,11 @@ import type { MediaPlayerController } from './apps/mediaPlayer';
 import type { VideoEditorController } from './apps/videoEditor';
 import type { MusicPlayerController } from './apps/musicPlayer';
 import type { ToolboxController } from './apps/toolbox';
+import type { WinToolsController } from './apps/winTools';
+import type { ExplorerController } from './apps/explorer';
+import { GROUPS as WIN_TOOL_GROUPS } from './wintools/catalog';
+import { wt } from './wintools/api';
+import { listen } from '@tauri-apps/api/event';
 import { applySuiteLanguage, getUiStrings, installTranslatedContextMenu, SUITE_LANGS } from './utils/i18n';
 import { normalizeSavePath } from './utils/pathFormat';
 import { GIRLY_SVG_ICONS, GIRLY_TILE_STYLES, type SuiteThemeMode } from './utils/girlyIcons';
@@ -201,6 +206,8 @@ const APP_TITLES: Record<string, string> = {
   cloud: 'Mes Clouds (OneDrive, Google Drive…)',
   tvserver: 'Serveur TV & Maison (DLNA / Web)',
   drop: 'Toolityy Drop — Pont PC ↔ Téléphone',
+  explorer: 'Fichiers et archives',
+  wintools: 'Outils Windows',
   toolbox: 'Boîte à outils',
   settings: 'Paramètres'
 };
@@ -341,6 +348,8 @@ let mediaCtrl: MediaPlayerController | null = null;
 let videoEditorCtrl: VideoEditorController | null = null;
 let musicCtrl: MusicPlayerController | null = null;
 let toolboxCtrl: ToolboxController | null = null;
+let winToolsCtrl: WinToolsController | null = null;
+let explorerCtrl: ExplorerController | null = null;
 let mailSyncIntervalId: number | null = null;
 
 function getActiveTheme(): SuiteThemeMode {
@@ -617,6 +626,14 @@ async function switchApp(appId: string): Promise<void> {
       openPath: async (p) => { await routeOpenedFile(await rustApi.readFileDirect(p)); }
     });
   }
+  if (appId === 'explorer' && !explorerCtrl) {
+    const m = await import('./apps/explorer');
+    explorerCtrl ??= await m.mountExplorer(document.getElementById('view-explorer')!, { showToast, openFile: async (p) => { await routeOpenedFile(await rustApi.readFileDirect(p)); } });
+  }
+  if (appId === 'wintools' && !winToolsCtrl) {
+    const m = await import('./apps/winTools');
+    winToolsCtrl ??= await m.mountWinTools(document.getElementById('view-wintools')!, showToast);
+  }
   if (appId === 'toolbox' && !mounted.toolbox) {
     mounted.toolbox = true;
     // The toolbox renders the EXIF / ID-photo studios and QR codes on tab open
@@ -637,7 +654,12 @@ const unsavedSources: UnsavedSource[] = [
     { label: 'Montage vidéo', isUnsaved: () => videoEditorCtrl?.hasUnsavedChanges() }
 ];
 if (isTauriRuntime()) {
-  installCloseGuard(unsavedSources).catch((err) => console.warn('Close guard unavailable:', err));
+  const mainWindow = !(window as any).__T365_LAUNCH__?.app;
+  if (mainWindow) {
+    void listen('wt-quit', async () => { if (await mayClose(unsavedSources)) await wt.quit(); });
+    void listen<string>('wt-open-file', async (e) => { await routeOpenedFile(await rustApi.readFileDirect(e.payload)); });
+  }
+  installCloseGuard(unsavedSources, mainWindow ? wt.keepRunning : undefined).catch((err) => console.warn('Close guard unavailable:', err));
 }
 
 // Drafts too big for localStorage go to the application folder.
@@ -3724,7 +3746,8 @@ async function renderSettingsView() {
       { label: 'Nettoyeur PC (fichiers inutiles, démarrage, programmes)', cat: 'Boîte à outils', keywords: 'nettoyer ccleaner temporaires cache cookies registre desinstaller demarrage', run: () => { void switchApp('toolbox').then(() => toolboxCtrl?.openTab('clean')); } },
       { label: 'Récupérer des fichiers supprimés', cat: 'Boîte à outils', keywords: 'recuperation fichier supprime perdu corbeille restaurer', run: () => { void switchApp('toolbox').then(() => toolboxCtrl?.openTab('recover')); } },
       { label: 'Copier tout le système (image Windows)', cat: 'Boîte à outils', keywords: 'image systeme sauvegarde backup clone windows reinstaller', run: () => { void switchApp('toolbox').then(() => toolboxCtrl?.openTab('sysimage')); } },
-      { label: 'Radar d’Espace Disque', cat: 'Boîte à outils', keywords: 'disque espace gros fichiers stockage radar', run: () => { void switchApp('toolbox').then(() => toolboxCtrl?.openTab('disk')); } },
+      ...WIN_TOOL_GROUPS.flatMap((g) => g.tools).map((t) => ({ label: t.name, cat: 'Outils Windows', keywords: `${t.id} ${t.desc}`, run: () => { void switchApp('wintools').then(() => winToolsCtrl?.open(t.id)); } })),
+    { label: 'Radar d’Espace Disque', cat: 'Boîte à outils', keywords: 'disque espace gros fichiers stockage radar', run: () => { void switchApp('toolbox').then(() => toolboxCtrl?.openTab('disk')); } },
       { label: 'Broyeur Cryptographique 3 Passes', cat: 'Boîte à outils', keywords: 'broyer effacer detruire secret shredder', run: () => { void switchApp('toolbox').then(() => toolboxCtrl?.openTab('shred')); } },
       { label: 'Coffre de Mots de Passe (Windows Hello)', cat: 'Boîte à outils', keywords: 'mdp coffre password vault hello pin', run: () => { void switchApp('toolbox').then(() => toolboxCtrl?.openTab('vault')); } },
       { label: 'Nettoyeur EXIF / GPS & Photo d’Identité', cat: 'Boîte à outils', keywords: 'exif gps identite passeport 300 dpi', run: () => { void switchApp('toolbox').then(() => toolboxCtrl?.openTab('exif')); } },

@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Permissions natives Toolityy 365",
-  "windows": ["main", "win_*"],
+  "windows": ["main", "win_*", "wt_*"],
   "permissions": [
     "core:default",
     "core:window:allow-destroy",

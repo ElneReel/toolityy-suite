@@ -5307,6 +5307,8 @@ dependencies = [
  "tauri-plugin-opener",
  "trash",
  "walkdir",
+ "windows 0.62.2",
+ "windows-numerics",
  "winreg",
  "zip",
 ]
