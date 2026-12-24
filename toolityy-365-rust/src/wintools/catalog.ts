@@ -26,18 +26,18 @@ export const GROUPS: { id: string; name: string; tools: ToolText[] }[] = [
   },
   {
     id: 'windows', name: 'Fenêtres', tools: [
-      { id: 'alwaysontop', icon: '📌', name: 'Toujours devant', desc: 'Garde une fenêtre au-dessus des autres, avec un cadre de couleur.', actions: { pin: 'Épingler la fenêtre' } },
-      { id: 'fancyzones', icon: '🪟', name: 'Zones de fenêtres', desc: 'Range les fenêtres dans des zones que vous dessinez.', actions: { editor: 'Modifier les zones' } },
+      { id: 'alwaysontop', icon: '📌', name: 'Toujours devant', desc: 'Garde une fenêtre au-dessus des autres, avec un cadre de couleur.', actions: { pin: 'Épingler la fenêtre', more: 'Plus opaque', less: 'Plus transparente' } },
+      { id: 'fancyzones', icon: '🪟', name: 'Zones de fenêtres', desc: 'Range les fenêtres dans des zones que vous dessinez.', actions: { editor: 'Modifier les zones', nextTab: 'Fenêtre suivante de la zone', prevTab: 'Fenêtre précédente de la zone', nextLayout: 'Disposition suivante', rotate: 'Fenêtres vers l’autre écran' } },
       { id: 'workspaces', icon: '🗂️', name: 'Espaces de travail', desc: 'Rouvre un groupe d’applications, chacune à sa place.', actions: { editor: 'Ouvrir les espaces' } },
       { id: 'grabmove', icon: '✊', name: 'Saisir et déplacer', desc: 'Déplace ou agrandit une fenêtre depuis n’importe quel endroit, avec une touche et la souris.' },
-      { id: 'windowhopper', icon: '🔁', name: 'Fenêtre suivante', desc: 'Passe d’une fenêtre à l’autre dans la même application.', actions: { next: 'Fenêtre suivante' } }
+      { id: 'windowhopper', icon: '🔁', name: 'Fenêtre suivante', desc: 'Passe d’une fenêtre à l’autre dans la même application.', actions: { next: 'Fenêtre suivante', prev: 'Fenêtre précédente' } }
     ]
   },
   {
     id: 'mouse', name: 'Souris', tools: [
       { id: 'findmouse', icon: '🔦', name: 'Trouver la souris', desc: 'Éclaire le pointeur quand vous le cherchez.', actions: { find: 'Éclairer le pointeur' } },
       { id: 'highlighter', icon: '🟡', name: 'Clics en couleur', desc: 'Montre chaque clic, pour les démonstrations.', actions: { toggle: 'Montrer ou cacher' } },
-      { id: 'crosshairs', icon: '➕', name: 'Croix de visée', desc: 'Trace deux lignes qui suivent le pointeur.', actions: { toggle: 'Montrer ou cacher' } },
+      { id: 'crosshairs', icon: '➕', name: 'Croix de visée', desc: 'Trace deux lignes qui suivent le pointeur.', actions: { toggle: 'Montrer ou cacher', glide: 'Glisser et cliquer sans la souris' } },
       { id: 'mousejump', icon: '🦘', name: 'Saut de souris', desc: 'Envoie le pointeur loin d’un clic sur une miniature de vos écrans.', actions: { jump: 'Ouvrir la miniature' } },
       { id: 'cursorwrap', icon: '🔄', name: 'Bord à bord', desc: 'Le pointeur qui sort d’un côté revient de l’autre.', actions: { toggle: 'Activer ou suspendre' } },
       { id: 'cursorhide', icon: '🫥', name: 'Cacher le pointeur', desc: 'Cache le pointeur pendant que vous tapez.' },

@@ -30,14 +30,14 @@ tools! {
     shortcutguide [("show", "Win+Alt+Q")];
     powerdisplay [("panel", "Win+Alt+Y")];
     lightswitch [("toggle", "Win+Alt+N")];
-    alwaysontop [("pin", "Win+Alt+P")];
-    fancyzones [("editor", "Win+Alt+F")];
+    alwaysontop [("pin", "Win+Alt+P"), ("more", ""), ("less", "")];
+    fancyzones [("editor", "Win+Alt+F"), ("nextTab", "Win+PageDown"), ("prevTab", "Win+PageUp"), ("nextLayout", ""), ("rotate", "")];
     workspaces [("editor", "Win+Alt+E")];
     grabmove [];
-    windowhopper [("next", "Win+Alt+H")];
+    windowhopper [("next", "Win+Alt+H"), ("prev", "Win+Alt+Shift+H")];
     findmouse [("find", "Win+Alt+S")];
     highlighter [("toggle", "Win+Alt+I")];
-    crosshairs [("toggle", "Win+Alt+O")];
+    crosshairs [("toggle", "Win+Alt+O"), ("glide", "")];
     mousejump [("jump", "Win+Alt+U")];
     cursorwrap [("toggle", "")];
     cursorhide [];
