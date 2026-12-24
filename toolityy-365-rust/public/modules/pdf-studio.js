@@ -921,7 +921,7 @@
               <div class="inspector-section">
                 <div class="inspector-title">OCR (Scan → Texte)</div>
                 <button type="button" class="btn btn-sm btn-primary" id="psOcrPageBtn">🔍 Lancer OCR sur cette page</button>
-                <p style="font-size:0.74rem;color:var(--text-muted);margin:4px 0 0;">Le moteur OCR et ses langues ne sont pas fournis avec l’application : ils doivent être téléchargés sur Internet. Vos pages, elles, ne sont pas envoyées.</p>
+                <p style="font-size:0.74rem;color:var(--text-muted);margin:4px 0 0;">Lecture faite sur votre appareil, en français et en anglais : vos pages ne sont pas envoyées.</p>
                 <textarea class="textarea" id="psOcrOut" rows="3" placeholder="Le texte reconnu du scan apparaîtra ici…" style="display:none;font-size:0.78rem;margin-top:6px;"></textarea>
               </div>
 
@@ -4344,7 +4344,7 @@
       let scan = null;
       try {
         // Recognize the page itself at 200 DPI, not the on-screen zoom level.
-        const ocrDir = new URL('./vendor/ocr/', document.baseURI).href;
+        const ocrDir = new URL('/vendor/ocr/', document.baseURI).href;
         const rotAtStart = p.extraRot;
         scan = await renderPageToCanvas(p, 200 / 72, { annotate: false });
         const res = await window.Tesseract.recognize(scan, 'fra+eng', {

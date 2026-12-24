@@ -4,7 +4,10 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 const UPDATE_HOST: &str = "toolityy.com";
@@ -20,6 +23,9 @@ pub struct UpdateWindowsLinks {
     pub msi_sha256: String,
     #[serde(default, rename = "exeSha256")]
     pub exe_sha256: String,
+    /// Set when this system does not have the general version yet.
+    #[serde(default)]
+    pub version: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,6 +34,8 @@ pub struct UpdateMacosLinks {
     pub dmg_url: String,
     #[serde(default, rename = "dmgSha256")]
     pub dmg_sha256: String,
+    #[serde(default)]
+    pub version: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,6 +48,8 @@ pub struct UpdateLinuxLinks {
     pub deb_url: String,
     #[serde(default, rename = "debSha256")]
     pub deb_sha256: String,
+    #[serde(default)]
+    pub version: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +90,17 @@ fn parse_semver(v: &str) -> (u32, u32, u32) {
     let b = parts.next().and_then(|x| x.parse::<u32>().ok()).unwrap_or(0);
     let c = parts.next().and_then(|x| x.parse::<u32>().ok()).unwrap_or(0);
     (a, b, c)
+}
+
+/// The version offered to this system.
+fn offered_version(m: &UpdateManifest) -> String {
+    #[cfg(target_os = "windows")]
+    let own = m.windows.as_ref().map(|w| w.version.clone());
+    #[cfg(target_os = "macos")]
+    let own = m.macos.as_ref().map(|w| w.version.clone());
+    #[cfg(target_os = "linux")]
+    let own = m.linux.as_ref().map(|w| w.version.clone());
+    own.filter(|v| !v.trim().is_empty()).unwrap_or_else(|| m.version.clone())
 }
 
 fn decode_chunked(data: &[u8]) -> Vec<u8> {
@@ -171,17 +192,17 @@ pub fn check_for_updates() -> UpdateCheckResult {
     match https_fetch_follow(&url, 3) {
         Ok(bytes) => {
             if let Ok(manifest) = serde_json::from_slice::<UpdateManifest>(&bytes) {
-                let update_available = parse_semver(&manifest.version) > parse_semver(&cur);
+                let offered = offered_version(&manifest);
+                let update_available = parse_semver(&offered) > parse_semver(&cur);
                 #[cfg(target_os = "windows")]
                 let download_url = manifest
                     .windows
                     .as_ref()
                     .map(|w| {
-                        let exe_dir = std::env::current_exe()
-                            .ok()
-                            .and_then(|p| p.parent().map(|d| d.to_string_lossy().to_ascii_lowercase()))
-                            .unwrap_or_default();
-                        if exe_dir.contains("\\appdata\\") && !w.exe_url.is_empty() {
+                        // The .exe setup leaves its own uninstaller beside the program: keep the same kind.
+                        let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_default();
+                        let from_exe = dir.join("uninstall.exe").is_file() || dir.to_string_lossy().to_ascii_lowercase().contains("\\appdata\\");
+                        if from_exe && !w.exe_url.is_empty() {
                             w.exe_url.clone()
                         } else if !w.msi_url.is_empty() {
                             w.msi_url.clone()
@@ -209,7 +230,7 @@ pub fn check_for_updates() -> UpdateCheckResult {
 
                 UpdateCheckResult {
                     current_version: cur,
-                    latest_version: manifest.version,
+                    latest_version: offered,
                     update_available,
                     notes: manifest.notes,
                     released_at: manifest.released_at,
@@ -260,7 +281,8 @@ pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn download_and_launch_update(download_url: &str) -> Result<String, String> {
+/// Manifest version, file extension and expected SHA-256 for an address of toolityy.com.
+fn expected_file(download_url: &str) -> Result<(String, &'static str, String), String> {
     if !download_url.starts_with("https://toolityy.com/") {
         return Err("URL de mise à jour non autorisée : domaine toolityy.com requis.".into());
     }
@@ -271,7 +293,7 @@ pub fn download_and_launch_update(download_url: &str) -> Result<String, String> 
     let manifest: UpdateManifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|_| "Manifeste de mise à jour invalide.".to_string())?;
     let lower = download_url.to_ascii_lowercase();
-    let (ext, expected_sha): (&str, String) = if lower.ends_with(".msi") {
+    let (ext, expected_sha): (&'static str, String) = if lower.ends_with(".msi") {
         let sha = manifest.windows.as_ref().map(|w| w.msi_sha256.clone()).unwrap_or_default();
         ("msi", sha)
     } else if lower.ends_with(".exe") {
@@ -290,11 +312,182 @@ pub fn download_and_launch_update(download_url: &str) -> Result<String, String> 
         return Err("Format d'installateur non pris en charge.".into());
     };
 
+    Ok((offered_version(&manifest), ext, expected_sha))
+}
+
+fn fetch_verified(download_url: &str, expected_sha: &str) -> Result<Vec<u8>, String> {
     let bytes = https_fetch_follow(download_url, 4)?;
     if bytes.len() < 100_000 {
         return Err("Le fichier de mise à jour téléchargé semble incomplet.".into());
     }
-    verify_sha256(&bytes, &expected_sha)?;
+    verify_sha256(&bytes, expected_sha)?;
+    Ok(bytes)
+}
+
+// ---------------------------------------------------------------------------
+// Automatic update: downloaded in the background, installed when the program closes
+// ---------------------------------------------------------------------------
+
+struct Staged {
+    version: String,
+    path: PathBuf,
+    sha: String,
+}
+
+static STAGED: Mutex<Option<Staged>> = Mutex::new(None);
+static PREPARING: Mutex<()> = Mutex::new(());
+static RELAUNCH: AtomicBool = AtomicBool::new(false);
+/// Closings that may start the installer for one version (the user can refuse the Windows prompt).
+const MAX_TRIES: u32 = 2;
+
+fn updates_dir() -> PathBuf {
+    dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("Toolityy Suite").join("updates")
+}
+
+fn staged_name(version: &str, ext: &str) -> String {
+    let (a, b, c) = parse_semver(version);
+    format!("Toolityy-Suite-{}.{}.{}.{}", a, b, c, ext)
+}
+
+/// True when this copy can replace itself without the user following an installer.
+fn installs_by_itself(ext: &str) -> bool {
+    if cfg!(target_os = "windows") {
+        ext == "msi" || ext == "exe"
+    } else {
+        cfg!(target_os = "linux") && ext == "AppImage" && std::env::var_os("APPIMAGE").is_some()
+    }
+}
+
+fn installer_args(path: &Path, relaunch: bool) -> Vec<String> {
+    let is_msi = path.extension().map(|e| e.eq_ignore_ascii_case("msi")).unwrap_or(false);
+    let mut args: Vec<String> = if is_msi {
+        vec!["/i".into(), path.to_string_lossy().to_string(), "/passive".into(), "/norestart".into()]
+    } else {
+        vec!["/P".into(), "/UPDATE".into()]
+    };
+    if relaunch {
+        args.push(if is_msi { "AUTOLAUNCHAPP=True".into() } else { "/R".into() });
+    }
+    args
+}
+
+fn read_tries(dir: &Path, version: &str) -> u32 {
+    fs::read_to_string(dir.join(staged_name(version, "tries"))).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0)
+}
+
+/// Downloads and checks the update. Ok(true): it will be installed when the program closes.
+pub fn prepare_update(download_url: &str) -> Result<bool, String> {
+    let _one = PREPARING.lock().map_err(|_| "Mise à jour déjà en cours.".to_string())?;
+    let (version, ext, sha) = expected_file(download_url)?;
+    if !installs_by_itself(ext) || parse_semver(&version) <= parse_semver(env!("CARGO_PKG_VERSION")) {
+        return Ok(false);
+    }
+    let dir = updates_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("Écriture impossible : {}", e))?;
+    let name = staged_name(&version, ext);
+    let path = dir.join(&name);
+    let ready = fs::read(&path).map(|b| verify_sha256(&b, &sha).is_ok()).unwrap_or(false);
+    if !ready {
+        let bytes = fetch_verified(download_url, &sha)?;
+        let part = dir.join(format!("{}.part", name));
+        fs::write(&part, &bytes).and_then(|_| fs::rename(&part, &path)).map_err(|e| format!("Écriture impossible : {}", e))?;
+    }
+    // Setups of earlier versions are no longer needed
+    if let Ok(list) = fs::read_dir(&dir) {
+        for e in list.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.starts_with("Toolityy-Suite-") && n != name && n != staged_name(&version, "tries") {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+    let refused = read_tries(&dir, &version) >= MAX_TRIES;
+    if let Ok(mut s) = STAGED.lock() {
+        *s = if refused { None } else { Some(Staged { version, path, sha }) };
+    }
+    Ok(!refused)
+}
+
+pub fn cancel_staged() {
+    if let Ok(mut s) = STAGED.lock() {
+        *s = None;
+    }
+}
+
+pub fn is_staged() -> bool {
+    STAGED.lock().map(|s| s.is_some()).unwrap_or(false)
+}
+
+pub fn request_relaunch() {
+    RELAUNCH.store(true, Ordering::SeqCst);
+}
+
+/// Another window process or an administrator job of this program: its files cannot be replaced now.
+fn other_copy_running() -> bool {
+    let Ok(me) = std::env::current_exe() else { return true };
+    let own = std::process::id();
+    let mut sys = sysinfo::System::new();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    let name = me.file_name().map(|n| n.to_ascii_lowercase());
+    sys.processes().iter().any(|(pid, p)| {
+        // The path of an administrator process may be hidden: compare the name then.
+        pid.as_u32() != own && p.thread_kind().is_none() && match p.exe() {
+            Some(x) => x == me,
+            None => Some(p.name().to_ascii_lowercase()) == name,
+        }
+    })
+}
+
+/// Called once, when the last window is closed.
+pub fn install_on_exit() {
+    let Some(s) = STAGED.lock().ok().and_then(|mut s| s.take()) else { return };
+    if other_copy_running() {
+        return; // offered again at the next start
+    }
+    let Ok(bytes) = fs::read(&s.path) else { return };
+    if verify_sha256(&bytes, &s.sha).is_err() {
+        let _ = fs::remove_file(&s.path);
+        return;
+    }
+    drop(bytes);
+    let relaunch = RELAUNCH.load(Ordering::SeqCst);
+    let dir = updates_dir();
+    let _ = fs::write(dir.join(staged_name(&s.version, "tries")), (read_tries(&dir, &s.version) + 1).to_string());
+    let args = installer_args(&s.path, relaunch);
+    #[cfg(target_os = "windows")]
+    {
+        let is_msi = args.first().map(|a| a == "/i").unwrap_or(false);
+        let program = if is_msi { crate::elevated::system_tool("msiexec.exe") } else { s.path.clone() };
+        if is_msi {
+            let _ = Command::new(program).args(&args).spawn();
+        } else {
+            // The setup asks for administrator rights: only the shell can show that prompt.
+            let _ = crate::elevated::shell_execute(&program.to_string_lossy(), &args.join(" "), false);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = args;
+        if let Some(current) = std::env::var_os("APPIMAGE").map(PathBuf::from) {
+            let staging = current.with_extension("AppImage.new");
+            let ok = fs::copy(&s.path, &staging).is_ok()
+                && Command::new("chmod").arg("+x").arg(&staging).status().map(|c| c.success()).unwrap_or(false)
+                && fs::rename(&staging, &current).is_ok();
+            if !ok {
+                let _ = fs::remove_file(&staging);
+            }
+            if relaunch {
+                let _ = Command::new(&current).spawn();
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    let _ = (args, Command::new("true"));
+}
+
+pub fn download_and_launch_update(download_url: &str) -> Result<String, String> {
+    let (_, ext, expected_sha) = expected_file(download_url)?;
+    let bytes = fetch_verified(download_url, &expected_sha)?;
 
     let dest = std::env::temp_dir().join(format!("Toolityy-Suite-Update.{}", ext));
     fs::write(&dest, &bytes).map_err(|e| format!("Écriture impossible : {}", e))?;
@@ -379,6 +572,35 @@ mod tests {
         let payload = b"toolityy-suite-installer-bytes";
         assert!(verify_sha256(payload, "").is_err());
         assert!(verify_sha256(payload, "0000000000000000000000000000000000000000000000000000000000000000").is_err());
+    }
+
+    #[test]
+    fn test_installer_args() {
+        let msi = Path::new("C:\\a b\\x.msi");
+        assert_eq!(installer_args(msi, false), ["/i", "C:\\a b\\x.msi", "/passive", "/norestart"]);
+        assert_eq!(installer_args(msi, true).last().unwrap(), "AUTOLAUNCHAPP=True");
+        assert_eq!(installer_args(Path::new("x.exe"), true), ["/P", "/UPDATE", "/R"]);
+    }
+
+    #[test]
+    fn test_staged_name_cannot_leave_the_folder() {
+        assert_eq!(staged_name("1.0.36", "msi"), "Toolityy-Suite-1.0.36.msi");
+        assert_eq!(staged_name("..\\..\\x", "msi"), "Toolityy-Suite-0.0.0.msi");
+    }
+
+    #[test]
+    fn test_system_without_the_new_version_keeps_its_own() {
+        let m: UpdateManifest = serde_json::from_str(r#"{"version":"9.0.0","windows":{"version":"1.0.1"},"macos":{"version":"1.0.1"},"linux":{"version":"1.0.1"}}"#).unwrap();
+        assert_eq!(offered_version(&m), "1.0.1");
+        let m: UpdateManifest = serde_json::from_str(r#"{"version":"9.0.0","windows":{},"macos":{},"linux":{}}"#).unwrap();
+        assert_eq!(offered_version(&m), "9.0.0");
+    }
+
+    #[test]
+    fn test_nothing_staged_does_nothing_on_exit() {
+        cancel_staged();
+        assert!(!is_staged());
+        install_on_exit();
     }
 
     #[test]

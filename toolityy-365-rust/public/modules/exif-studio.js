@@ -349,7 +349,10 @@
       const bytes = u8.subarray(s.start, s.end);
       if (s.marker === 0xE0 && !app0) {
         app0 = true;
-        head.push(bytes);
+        // The JFIF header can hold a thumbnail of the original picture.
+        if (startsWithText(u8, s.dataStart, 'JFIF\0') && s.end - s.dataStart >= 14) {
+          head.push(new Uint8Array([0xFF, 0xE0, 0, 16]), u8.subarray(s.dataStart, s.dataStart + 12), new Uint8Array(2));
+        }
       } else if (s.marker === 0xE2 && startsWithText(u8, s.dataStart, 'ICC_PROFILE\0')) {
         body.push(bytes); // colour profile: without it the colours change
       } else if (s.marker === 0xEE && startsWithText(u8, s.dataStart, 'Adobe')) {
@@ -419,11 +422,16 @@
             else extras.push(`PNG:${key}`);
           }
         }
-      } else if (type === 'zTXt' || type === 'tIME' || type === 'caBX') {
+      } else if (type === 'caBX') {
+        extras.push('C2PA / JUMBF');
+      } else if (/^[a-z]/.test(type) && !PNG_KEEP.includes(type)) {
         extras.push(`PNG:${type}`);
       }
       off = dataEnd + 4;
-      if (type === 'IEND') break;
+      if (type === 'IEND') {
+        if (u8.length > off) extras.push(`Données après l’image (${formatBytes(u8.length - off)})`);
+        break;
+      }
     }
     return { meta, extras };
   }
@@ -1064,7 +1072,7 @@
         extras.push('Piste de données (capteurs / GPS)');
       }
     }
-    if (top.some((b) => b.type === 'uuid')) extras.push('XMP / C2PA');
+    if (top.some((b) => ['uuid', 'jumb', 'c2pa'].includes(b.type))) extras.push('XMP / C2PA');
     return { meta, extras: [...new Set(extras)], cover };
   }
 
@@ -1172,14 +1180,14 @@
     walk(0, moovBytes.length);
   }
 
-  function processMp4(u8, mode, newMeta, coverOpt) {
+  function processMp4(u8, mode, newMeta, coverOpt, keepTopMeta) {
     const top = iterBoxes(u8, 0, u8.length);
     const moovIdx = top.findIndex((b) => b.type === 'moov');
     if (moovIdx < 0) throw new Error('structure vidéo introuvable, fichier incomplet ou non pris en charge');
     const fragmented = top.some((b) => b.type === 'moof');
 
     const moov = top[moovIdx];
-    const isMeta = (b) => b.type === 'udta' || b.type === 'meta' || b.type === 'uuid';
+    const isMeta = (b) => ['udta', 'meta', 'uuid', 'jumb', 'c2pa'].includes(b.type);
     const keptChildren = [];
     for (const c of iterBoxes(u8, moov.dataStart, moov.end)) {
       if (isMeta(c)) continue;
@@ -1214,7 +1222,7 @@
       if (i === moovIdx) {
         outTop.push(newMoov);
         if (hasMediaAfter && delta <= -8) outTop.push(blank(-delta));
-      } else if (isMeta(b) || ((b.type === 'free' || b.type === 'skip') && b.size < 1e8)) {
+      } else if ((isMeta(b) && !(keepTopMeta && b.type === 'meta')) || ((b.type === 'free' || b.type === 'skip') && b.size < 1e8)) {
         outTop.push(blank(b.size));
       } else {
         outTop.push(u8.subarray(b.start, b.end));
@@ -1239,6 +1247,208 @@
   }
 
   // =========================================================================
+  // 7b. HEIC / HEIF / AVIF (items of the 'meta' box) - cleaning only
+  // =========================================================================
+  // Lists the items that hold information instead of a picture, with their place in the file.
+  function readHeifItems(u8, metaBox) {
+    const kids = iterBoxes(u8, metaBox.dataStart + 4, metaBox.end);
+    const kid = (t) => kids.find((b) => b.type === t);
+    const iinf = kid('iinf'), iloc = kid('iloc'), idat = kid('idat');
+    const u16 = (o) => readU16(u8, o, false), u32 = (o) => readU32(u8, o, false);
+    const infos = [];
+    if (iinf) {
+      const head = u8[iinf.dataStart] === 0 ? 6 : 8;
+      for (const b of iterBoxes(u8, iinf.dataStart + head, iinf.end)) {
+        if (b.type !== 'infe') continue;
+        const ver = u8[b.dataStart];
+        let o = b.dataStart + 4;
+        const id = ver >= 3 ? u32(o) : u16(o);
+        o += (ver >= 3 ? 4 : 2) + 2;
+        const type = ver >= 2 ? readFourCC(u8, o) : 'mime';
+        if (ver >= 2) o += 4;
+        // name\0, then the content type of 'mime' items
+        const nul = u8.indexOf(0, o);
+        const mime = type === 'mime' && nul >= 0 && nul < b.end ? tdLatin1.decode(u8.subarray(nul + 1, b.end)).split('\0')[0] : '';
+        infos.push({ id, type, box: b, priv: ['Exif', 'uri ', 'jumb', 'c2pa'].includes(type) || (type === 'mime' && !/^image\//.test(mime)) });
+      }
+    }
+    const locs = [];
+    if (iloc) {
+      const ver = u8[iloc.dataStart];
+      const a = u8[iloc.dataStart + 4], b = u8[iloc.dataStart + 5];
+      const [offSz, lenSz, baseSz, idxSz] = [a >> 4, a & 15, b >> 4, ver ? b & 15 : 0];
+      const num = (o, n) => { let v = 0; for (let i = 0; i < n; i++) v = v * 256 + u8[o + i]; return v; };
+      let o = iloc.dataStart + 6;
+      let count = ver < 2 ? u16(o) : u32(o);
+      o += ver < 2 ? 2 : 4;
+      for (; count > 0 && o < iloc.end; count--) {
+        const start = o;
+        const id = ver < 2 ? u16(o) : u32(o);
+        o += ver < 2 ? 2 : 4;
+        const method = ver ? u16(o) & 15 : 0;
+        if (ver) o += 2;
+        o += 2;
+        const base = num(o, baseSz);
+        o += baseSz;
+        const n = u16(o);
+        o += 2;
+        const extents = [];
+        for (let k = 0; k < n && o < iloc.end; k++) {
+          o += idxSz;
+          const at = base + num(o, offSz) + (method === 1 && idat ? idat.dataStart : 0);
+          const len = num(o + offSz, lenSz);
+          o += offSz + lenSz;
+          if (method < 2) extents.push([at, len || u8.length - at]);
+        }
+        locs.push({ id, start, end: o, extents });
+      }
+    }
+    return { kids, infos, locs };
+  }
+
+  const heifMetaBox = (u8) => iterBoxes(u8, 0, u8.length).find((b) => b.type === 'meta');
+
+  function parseHeifMeta(u8) {
+    const meta = {}, extras = [];
+    const box = heifMetaBox(u8);
+    if (box) {
+      const { infos, locs } = readHeifItems(u8, box);
+      for (const it of infos.filter((x) => x.priv)) {
+        const ext = (locs.find((l) => l.id === it.id) || { extents: [] }).extents[0];
+        if (it.type === 'Exif' && ext) {
+          const sub = u8.subarray(ext[0], ext[0] + ext[1]);
+          Object.assign(meta, parseTiffExif(sub, 4 + readU32(sub, 0, false)));
+        } else extras.push(it.type === 'mime' ? 'XMP Adobe' : it.type === 'Exif' ? 'EXIF' : `HEIF:${it.type.trim()}`);
+      }
+    }
+    delete meta.orientation; // the picture is turned by its own properties, not by EXIF
+    if (iterBoxes(u8, 0, u8.length).some((b) => b.type === 'uuid' || b.type === 'jumb')) extras.push('C2PA / JUMBF');
+    if (iterBoxes(u8, 0, u8.length).some((b) => b.type === 'moov')) {
+      const seq = parseMp4Meta(u8);
+      extras.push(...seq.extras, ...Object.keys(seq.meta).map((k) => `MP4:${k}`));
+    }
+    return { meta, extras: [...new Set(extras)] };
+  }
+
+  function processHeif(u8, mode) {
+    if (mode === 'edit') throw new Error('pour les photos HEIC et AVIF, seul l’effacement est possible');
+    const box = heifMetaBox(u8);
+    if (!box) throw new Error('structure HEIC / AVIF introuvable');
+    const { kids, infos, locs } = readHeifItems(u8, box);
+    const gone = new Set(infos.filter((x) => x.priv).map((x) => x.id));
+    u8 = u8.slice();
+    // Two items may share bytes: never blank those of a picture.
+    const kept = locs.filter((l) => !gone.has(l.id)).flatMap((l) => l.extents);
+    for (const [a, n] of locs.filter((l) => gone.has(l.id)).flatMap((l) => l.extents)) {
+      if (kept.some(([b, m]) => a < b + m && b < a + n)) throw new Error('structure HEIC / AVIF non prise en charge');
+      u8.fill(0, a, a + n);
+    }
+    const bytes = (a, b) => u8.subarray(a, b);
+    const idNum = (o, wide) => (wide ? readU32(u8, o, false) : readU16(u8, o, false));
+    const rebuild = (b) => {
+      const d = b.dataStart, wide = u8[d];
+      if (b.type === 'iinf') {
+        const left = infos.filter((x) => !gone.has(x.id));
+        return makeBox('iinf', concatU8([bytes(d, d + 4), wide ? u32be(left.length) : u16be(left.length), ...left.map((x) => bytes(x.box.start, x.box.end))]));
+      }
+      if (b.type === 'iloc') {
+        const left = locs.filter((x) => !gone.has(x.id));
+        return makeBox('iloc', concatU8([bytes(d, d + 6), wide < 2 ? u16be(left.length) : u32be(left.length), ...left.map((x) => bytes(x.start, x.end))]));
+      }
+      if (b.type === 'iref') {
+        const refs = iterBoxes(u8, d + 4, b.end).filter((r) => {
+          const step = wide ? 4 : 2;
+          if (gone.has(idNum(r.dataStart, wide))) return false;
+          const n = readU16(u8, r.dataStart + step, false);
+          for (let i = 0; i < n; i++) if (gone.has(idNum(r.dataStart + step + 2 + i * step, wide))) return false;
+          return true;
+        });
+        return refs.length ? makeBox('iref', concatU8([bytes(d, d + 4), ...refs.map((r) => bytes(r.start, r.end))])) : new Uint8Array(0);
+      }
+      return b.type === 'uuid' ? new Uint8Array(0) : bytes(b.start, b.end);
+    };
+    const size = box.size;
+    let newMeta = makeBox('meta', concatU8([bytes(box.dataStart, box.dataStart + 4), ...kids.map(rebuild)]));
+    const spare = size - newMeta.length;
+    // The rest keeps its place: every position in the file stays valid.
+    if (spare > 0 && spare < 8) throw new Error('structure HEIC / AVIF non prise en charge');
+    if (spare) newMeta = concatU8([newMeta, makeBox('free', new Uint8Array(spare - 8))]);
+    const top = iterBoxes(u8, 0, u8.length);
+    const KEEP = ['ftyp', 'meta', 'mdat', 'moov', 'moof', 'sidx', 'grpl'];
+    let out = concatU8(top.map((b) => (b === top.find((x) => x.type === 'meta') ? newMeta
+      : KEEP.includes(b.type) ? bytes(b.start, b.end) : makeBox('free', new Uint8Array(b.size - 8)))));
+    if (top.some((b) => b.type === 'moov')) out = processMp4(out, 'clean', null, null, true);
+    return out;
+  }
+
+  // =========================================================================
+  // 7c. GIF - cleaning only
+  // =========================================================================
+  const GIF_KEEP = ['NETSCAPE2.0', 'ANIMEXTS1.0', 'ICCRGBG1012'];
+  function gifBlocks(u8) {
+    const blocks = [];
+    const table = (flags) => (flags & 0x80 ? 3 << ((flags & 7) + 1) : 0);
+    let off = 13 + table(u8[10]);
+    const head = off;
+    const skipSub = (o) => { while (o < u8.length && u8[o]) o += u8[o] + 1; return o + 1; };
+    let closed = false;
+    while (off < u8.length) {
+      const start = off;
+      if (u8[off] === 0x3B) { off++; closed = true; break; }
+      if (u8[off] === 0x2C) {
+        off = skipSub(off + 10 + table(u8[off + 9]) + 1);
+        blocks.push({ kind: 'image', start, end: Math.min(off, u8.length) });
+      } else if (u8[off] === 0x21) {
+        const label = u8[off + 1];
+        const app = label === 0xFF ? tdLatin1.decode(u8.subarray(off + 3, off + 14)) : '';
+        off = skipSub(off + 2);
+        const kind = label === 0xF9 || GIF_KEEP.includes(app) ? 'image' : label === 0xFE ? 'comment' : 'private';
+        blocks.push({ kind, app, start, end: Math.min(off, u8.length) });
+      } else break;
+    }
+    return { head, blocks, trailing: closed ? u8.length - off : 0 };
+  }
+  function parseGifMeta(u8) {
+    const meta = {}, extras = [];
+    const { blocks, trailing } = gifBlocks(u8);
+    for (const b of blocks) {
+      if (b.kind === 'comment') {
+        const text = decodeText(u8.subarray(b.start + 3, Math.min(b.end - 1, b.start + 3 + u8[b.start + 2]))).trim();
+        if (text && !meta.comment) meta.comment = text; else extras.push('Commentaire');
+      } else if (b.kind === 'private') {
+        extras.push(b.app.startsWith('XMP') ? 'XMP Adobe' : /c2pa/i.test(b.app) ? 'C2PA / JUMBF' : `GIF:${b.app.trim() || 'texte'}`);
+      }
+    }
+    if (trailing) extras.push(`Données après l’image (${formatBytes(trailing)})`);
+    return { meta, extras: [...new Set(extras)] };
+  }
+  function processGif(u8, mode) {
+    if (mode === 'edit') throw new Error('pour les images GIF, seul l’effacement est possible');
+    const { head, blocks } = gifBlocks(u8);
+    return concatU8([u8.subarray(0, head), ...blocks.filter((b) => b.kind === 'image').map((b) => u8.subarray(b.start, b.end)), new Uint8Array([0x3B])]);
+  }
+
+  // =========================================================================
+  // 7d. AI LABELS written in the information of a file (not in its pixels)
+  // =========================================================================
+  // Long texts only, so that picture data cannot match by chance.
+  const AI_MARKS = [
+    [/trainedAlgorithmicMedia|compositeSynthetic|algorithmicMedia|AIGC(?:"|:|&quot;)|AISystemUsed|AIPromptInformation/, 'Étiquette « image générée ou modifiée par IA »'],
+    [/c2pa\.(?:claim|assertions|signature|actions|hash)|urn:c2pa:|urn:uuid:[^]{0,80}c2pa/, 'Signature de provenance C2PA (Content Credentials)'],
+    [/negative_?prompt|Negative prompt:|Steps: \d+, |"class_type"|sd-metadata|invokeai|CFG scale/i, 'Texte de la demande (prompt) et réglages du générateur'],
+    [/Midjourney|DALL[·\-. ]?E|ChatGPT|OpenAI|Stable ?Diffusion|ComfyUI|Adobe Firefly|Made with Google AI|Edited with Google AI|Google Generative AI|Imagen \d|Leonardo\.?Ai|NovelAI|Ideogram|Black Forest Labs/i, 'Nom du générateur IA']
+  ];
+  function findAiMarks(u8) {
+    const found = new Set();
+    const STEP = 4 << 20;
+    for (let off = 0; off < u8.length; off += STEP) {
+      const text = tdLatin1.decode(u8.subarray(off, off + STEP + 256));
+      for (const [re, label] of AI_MARKS) if (!found.has(label) && re.test(text)) found.add(label);
+    }
+    return [...found];
+  }
+
+  // =========================================================================
   // 8. UNIFIED FILE KIND DETECTOR & DISPATCHER
   // =========================================================================
   function detectKind(u8, fileName, mimeType) {
@@ -1248,9 +1458,13 @@
     if (u8.length >= 8 && u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4E && u8[3] === 0x47) return { kind: 'png', group: 'photo', ext: 'png', mime: 'image/png' };
     if (u8.length >= 12 && readFourCC(u8, 0) === 'RIFF' && readFourCC(u8, 8) === 'WEBP') return { kind: 'webp', group: 'photo', ext: 'webp', mime: 'image/webp' };
     if (u8.length >= 12 && readFourCC(u8, 0) === 'RIFF' && readFourCC(u8, 8) === 'WAVE') return { kind: 'wav', group: 'audio', ext: 'wav', mime: 'audio/wav' };
-    // HEIC, AVIF and CR3 share the MP4 container but are pictures this engine cannot clean.
-    if (u8.length >= 12 && readFourCC(u8, 4) === 'ftyp' && /^(hei|hev|mif1|msf1|avi|crx)/.test(readFourCC(u8, 8))) {
-      return { kind: 'unsupported', group: 'other', ext, mime };
+    if (u8.length >= 13 && /^GIF8[79]a/.test(tdLatin1.decode(u8.subarray(0, 6)))) return { kind: 'gif', group: 'photo', ext: 'gif', mime: 'image/gif' };
+    // These pictures share the MP4 container.
+    if (u8.length >= 12 && readFourCC(u8, 4) === 'ftyp') {
+      const brand = readFourCC(u8, 8);
+      if (/^avi[fs]/.test(brand)) return { kind: 'heif', group: 'photo', ext: 'avif', mime: 'image/avif' };
+      if (/^(hei|hev|mif1|msf1)/.test(brand)) return { kind: 'heif', group: 'photo', ext: ext === 'avif' ? 'avif' : 'heic', mime: ext === 'avif' ? 'image/avif' : 'image/heic' };
+      if (brand.startsWith('crx')) return { kind: 'unsupported', group: 'other', ext, mime }; // raw Canon file
     }
     if (['OggS', 'fLaC'].includes(readFourCC(u8, 0))) return { kind: 'unsupported', group: 'other', ext, mime };
     if (u8.length >= 12 && (readFourCC(u8, 4) === 'ftyp' || readFourCC(u8, 4) === 'moov' || readFourCC(u8, 4) === 'wide')) {
@@ -1269,13 +1483,16 @@
     if (info.kind === 'jpeg') parsed = parseJpegMeta(u8);
     else if (info.kind === 'png') parsed = parsePngMeta(u8);
     else if (info.kind === 'webp') parsed = parseWebpMeta(u8);
+    else if (info.kind === 'heif') parsed = parseHeifMeta(u8);
+    else if (info.kind === 'gif') parsed = parseGifMeta(u8);
     else if (info.kind === 'mp3') parsed = parseMp3Meta(u8);
     else if (info.kind === 'wav') parsed = parseWavMeta(u8);
     else if (info.kind === 'mp4') parsed = parseMp4Meta(u8);
     // Not editable fields: kept apart so that they are not counted or shown as such.
     const { orientation, hidden, ...meta } = parsed.meta;
     if (hidden) parsed.extras.unshift('EXIF technique (objectif, réglages, miniature…)');
-    return { ...info, ...parsed, meta };
+    const ai = info.group === 'photo' || info.group === 'video' ? findAiMarks(u8) : [];
+    return { ...info, ...parsed, meta, ai };
   }
 
   function transformFileBytes(u8, info, mode, newMeta, coverOpt) {
@@ -1283,6 +1500,8 @@
     if (info.kind === 'jpeg') return processJpeg(u8, mode, newMeta);
     if (info.kind === 'png') return processPng(u8, mode, newMeta);
     if (info.kind === 'webp') return processWebp(u8, mode, newMeta);
+    if (info.kind === 'heif') return processHeif(u8, mode);
+    if (info.kind === 'gif') return processGif(u8, mode);
     if (info.kind === 'mp3') return processMp3(u8, mode, newMeta, coverOpt);
     if (info.kind === 'wav') return processWav(u8, mode, newMeta);
     if (info.kind === 'mp4') return processMp4(u8, mode, newMeta, coverOpt);
@@ -1319,9 +1538,9 @@
       </div>
 
       <div class="dropzone" id="exifDrop" style="padding:34px 20px;">
-        <input type="file" id="exifInput" accept="image/jpeg,image/png,image/webp,video/mp4,video/quicktime,.mov,.m4v,audio/mpeg,.mp3,audio/wav,.wav,audio/mp4,.m4a" multiple />
+        <input type="file" id="exifInput" accept="image/jpeg,image/png,image/webp,image/gif,image/avif,image/heic,image/heif,.heic,.heif,.avif,video/mp4,video/quicktime,.mov,.m4v,audio/mpeg,.mp3,audio/wav,.wav,audio/mp4,.m4a" multiple />
         <div class="dropzone-title" style="font-size:1.08rem;">Importez vos photos, vidéos ou musiques (1 ou plusieurs fichiers)</div>
-        <div class="dropzone-sub">📸 JPG, PNG, WebP • 🎬 MP4, MOV • 🎵 MP3, WAV, M4A — sans ré-encodage, 0 perte de qualité, 100 % local</div>
+        <div class="dropzone-sub">📸 JPG, PNG, WebP, HEIC (iPhone), AVIF, GIF • 🎬 MP4, MOV • 🎵 MP3, WAV, M4A — sans ré-encodage, 0 perte de qualité, 100 % local</div>
       </div>
 
       <div id="exifWork" style="display:none;margin-top:18px;">
@@ -1339,8 +1558,13 @@
             <div id="exFileList" class="file-list" style="max-height:460px;overflow-y:auto;"></div>
 
             <div id="exCleanActions" class="actions-row" style="margin-top:8px;flex-wrap:wrap;gap:8px;">
+              <label style="flex:1 1 100%;display:flex;align-items:center;gap:8px;font-size:0.82rem;color:var(--text-muted);cursor:pointer;">
+                <input type="checkbox" id="exNeutralName" checked />
+                <span>Renommer aussi les photos et vidéos : leur nom peut révéler la date ou le logiciel</span>
+              </label>
               <button type="button" class="btn btn-primary" id="exCleanEachBtn" style="flex:1;">⬇️ Tout effacer (fichiers un par un)</button>
               <button type="button" class="btn btn-secondary" id="exCleanZipBtn" style="flex:1;display:none;">📦 Tout effacer en .ZIP</button>
+              <div style="flex:1 1 100%;font-size:0.78rem;color:var(--text-muted);">Sont effacés : EXIF, GPS, XMP, IPTC, étiquettes IA, signature C2PA et prompt. Un filigrane invisible mêlé aux pixels (SynthID par exemple) n’est pas une métadonnée : il n’est ni détecté ni retiré.</div>
             </div>
           </div>
 
@@ -1605,6 +1829,9 @@
           <strong>${formatBytes(it.info.cover.bytes.length)}</strong>
         </div>`);
       }
+      if (it.info.ai.length) {
+        rows.unshift(`<div style="padding:6px 0;border-bottom:1px dashed var(--border);color:#ef4444;font-weight:700;">🤖 ${it.info.ai.map((x) => escHtml(tr(x))).join('<br>🤖 ')}</div>`);
+      }
       if (it.info.extras && it.info.extras.length) {
         rows.push(`<div style="margin-top:6px;font-size:0.78rem;">+ ${escHtml(it.info.extras.slice(0, 6).join(', '))}</div>`);
       }
@@ -1651,8 +1878,8 @@
                 ? `<span style="color:#f59e0b;">${escHtml(tr('Format non pris en charge'))}</span>`
                 : hasGps
                   ? `<span style="color:#ef4444;font-weight:700;">📍 GPS + ${fieldCount}</span>`
-                  : fieldCount > 0 || it.info.extras.length
-                    ? `🏷️ ${fieldCount + it.info.extras.length} ${escHtml(tr('métadonnées'))}`
+                  : fieldCount > 0 || it.info.extras.length || it.info.ai.length
+                    ? `${it.info.ai.length ? '🤖 IA • ' : ''}🏷️ ${fieldCount + it.info.extras.length} ${escHtml(tr('métadonnées'))}`
                     : `<span style="color:#10b981;">✅ ${escHtml(tr('Vierge'))}</span>`}
             </span>
           </div>
@@ -1687,13 +1914,21 @@
       const coverOpt = it.removeCover ? null : (it.customCover || it.info.cover);
       const mime = it.info.mime || it.file.type || 'application/octet-stream';
       const outBytes = transformFileBytes(it.bytes, it.info, useMode, m, coverOpt);
+      if (useMode === 'clean') {
+        // Check the result instead of trusting the writer.
+        const left = inspectFileBytes(outBytes, it.file.name, it.file.type);
+        if (Object.values(left.meta).some(Boolean) || left.extras.length || left.cover || left.ai.length) {
+          throw new Error('des informations n’ont pas pu être effacées, fichier non enregistré');
+        }
+      }
       const suffix = useMode === 'clean' ? 'clean' : 'edited';
+      const neutral = useMode === 'clean' && it.info.group !== 'audio' && $('#exNeutralName', root).checked;
       const dot = it.file.name.lastIndexOf('.');
       const base = dot > 0 ? it.file.name.slice(0, dot) : it.file.name;
       const ext = dot > 0 ? it.file.name.slice(dot + 1) : it.info.ext;
       return {
         bytes: outBytes,
-        fileName: `${base}-${suffix}.${ext}`,
+        fileName: neutral ? `${it.info.group === 'photo' ? 'photo' : 'video'}-${items.indexOf(it) + 1}.${ext}` : `${base}-${suffix}.${ext}`,
         mime
       };
     }
@@ -1708,7 +1943,7 @@
     }
 
     async function exportSingleItem(it, useMode) {
-      if (!it || it.info.kind === 'unsupported') return showToast('Format non pris en charge (utilisez JPG, PNG, WebP, MP4, MOV, MP3, WAV, M4A).');
+      if (!it || it.info.kind === 'unsupported') return showToast('Format non pris en charge (utilisez JPG, PNG, WebP, HEIC, AVIF, GIF, MP4, MOV, MP3, WAV, M4A).');
       const problem = useMode === 'edit' && metaProblem(it.editedMeta);
       if (problem) return showToast(problem);
       try {
@@ -1719,7 +1954,7 @@
         return showToast(`${it.file.name} : ${err.message || 'traitement impossible'}.`);
       }
       incrementProcessed(1);
-      showToast(useMode === 'clean' ? 'Fichier nettoyé sans perte : EXIF, GPS, XMP et marqueurs C2PA supprimés.' : 'Métadonnées modifiées et enregistrées !');
+      showToast(useMode === 'clean' ? 'Fichier nettoyé et vérifié : plus aucune métadonnée détectée.' : 'Métadonnées modifiées et enregistrées !');
     }
 
     let batchRunning = false;

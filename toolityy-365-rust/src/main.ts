@@ -16,7 +16,7 @@ import { normalizeSavePath } from './utils/pathFormat';
 import { GIRLY_SVG_ICONS, GIRLY_TILE_STYLES, type SuiteThemeMode } from './utils/girlyIcons';
 import { openTemplatesGalleryModal, syncSoutienCatalogOnline } from './utils/officeTemplates';
 import { analyzeMailSafety } from './utils/securityAudit';
-import { installCloseGuard } from './utils/closeGuard';
+import { installCloseGuard, mayClose, type UnsavedSource } from './utils/closeGuard';
 
 const esc = (s: unknown) =>
   String(s ?? '').replace(/[&<>"']/g, (m) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m] || m));
@@ -309,6 +309,7 @@ let mailPrefs: MailPrefs = {
 };
 let updateInfo: UpdateCheckResult | null = null;
 let updateDismissed = false;
+let updateReady = false; // downloaded and checked: installed when the program closes
 
 const mounted: Record<string, boolean> = {};
 let sheetsCtrl: SheetsController | null = null;
@@ -627,15 +628,16 @@ async function switchApp(appId: string): Promise<void> {
   }
 }
 
-if (isTauriRuntime()) {
-  installCloseGuard([
+const unsavedSources: UnsavedSource[] = [
     { label: 'Documents', isUnsaved: () => docsCtrl?.isDirty(), flush: () => docsCtrl?.flush() },
     { label: 'Tableur', isUnsaved: () => sheetsCtrl?.hasUnsavedChanges(), flush: () => sheetsCtrl?.flush() },
     { label: 'Diaporama', isUnsaved: () => slidesCtrl?.isDirty(), flush: () => slidesCtrl?.flush() },
     { label: 'PDF', isUnsaved: () => pdfCtrl?.hasUnsavedChanges() },
     { label: 'Retouche photo', isUnsaved: () => photoCtrl?.hasUnsavedChanges() },
     { label: 'Montage vidéo', isUnsaved: () => videoEditorCtrl?.hasUnsavedChanges() }
-  ]).catch((err) => console.warn('Close guard unavailable:', err));
+];
+if (isTauriRuntime()) {
+  installCloseGuard(unsavedSources).catch((err) => console.warn('Close guard unavailable:', err));
 }
 
 // Drafts too big for localStorage go to the application folder.
@@ -890,7 +892,37 @@ document.getElementById('topOpenFileBtn')!.addEventListener('click', async () =>
 // =========================================================================
 // UPDATE PROMPT (AUTO-CHECK AT STARTUP FROM TOOLITYY.COM)
 // =========================================================================
+/** Looks for a new version, downloads it quietly and has it installed at closing. */
+async function autoUpdate() {
+  try {
+    const info = await rustApi.updaterCheck();
+    if (!info.online || !info.updateAvailable) return;
+    const known = updateInfo?.latestVersion === info.latestVersion && updateInfo.updateAvailable;
+    if (known && updateReady) return;
+    updateInfo = info;
+    updateReady = await rustApi.updaterPrepare(info.downloadUrl).catch(() => false);
+    if (appSettings.autoCheckUpdates === false) { // switched off during the download
+      await rustApi.updaterCancel().catch(() => {});
+      updateReady = false;
+      return;
+    }
+    if (updateReady) {
+      updateDismissed = false;
+      showToast(`Version ${info.latestVersion} prête : elle s’installera à la fermeture.`);
+    } else if (!known) {
+      showUpdatePopup(info);
+    }
+    if (document.getElementById('view-home')?.classList.contains('active')) renderHomeView();
+  } catch { /* offline: tried again later */ }
+}
+
+async function restartForUpdate() {
+  if (!await mayClose(unsavedSources)) return;
+  try { await rustApi.updaterRestart(); } catch (err) { showToast(String(err)); }
+}
+
 async function triggerUpdateInstall(url: string) {
+  if (updateReady) return restartForUpdate();
   if (!url) return;
   const sUpdMsg = document.getElementById('sUpdMsg');
   if (sUpdMsg) sUpdMsg.textContent = '⏳ Téléchargement et lancement de la mise à jour…';
@@ -939,9 +971,9 @@ async function renderHomeView() {
   const isGirlyTheme = getActiveTheme() === 'girly';
   const updateBannerHtml = updateInfo?.updateAvailable && !updateDismissed ? `
     <div class="t-upd-banner">
-      <div><strong>Mise à jour v${esc(updateInfo.latestVersion)} disponible</strong> — ${esc(updateInfo.notes || 'Nouvelle version prête à installer.')}</div>
+      <div><strong>Mise à jour v${esc(updateInfo.latestVersion)} ${updateReady ? 'prête' : 'disponible'}</strong> — ${updateReady ? 'Elle s’installera quand vous fermerez Toolityy Suite.' : esc(updateInfo.notes || 'Nouvelle version prête à installer.')}</div>
       <div class="t-row">
-        <button type="button" class="t-btn t-btn-primary t-btn-sm" id="hUpdNow">Mettre à jour</button>
+        <button type="button" class="t-btn t-btn-primary t-btn-sm" id="hUpdNow">${updateReady ? 'Redémarrer maintenant' : 'Mettre à jour'}</button>
         <button type="button" class="t-btn t-btn-sm" id="hUpdHide">Plus tard</button>
       </div>
     </div>
@@ -3374,7 +3406,7 @@ async function renderSettingsView() {
           <h3 style="margin:0 0 8px;">🔄 Mises à jour automatiques</h3>
           <p class="t-muted" style="margin:0 0 10px;">Version installée : <strong>Toolityy Suite ${esc(info.version)}</strong></p>
           <label style="display:flex;gap:8px;align-items:center;margin-bottom:10px;font-size:0.86rem;">
-            <input type="checkbox" id="sAutoUpd" ${appSettings.autoCheckUpdates !== false ? 'checked' : ''} /> Proposer les mises à jour dès l’ouverture
+            <input type="checkbox" id="sAutoUpd" ${appSettings.autoCheckUpdates !== false ? 'checked' : ''} /> Télécharger et installer les nouvelles versions tout seul
           </label>
           <div class="t-row">
             <button type="button" class="t-btn t-btn-primary" id="sCheckUpd">🔄 Vérifier les mises à jour</button>
@@ -3456,7 +3488,7 @@ async function renderSettingsView() {
     showToast(osFormatsReady);
   });
   v.querySelector('#sWinDef')!.addEventListener('click', async () => { await rustApi.openDefaultAppsSettings(); showToast(osSettingsOpened); });
-  v.querySelector('#sAutoUpd')!.addEventListener('change', async (e) => { appSettings.autoCheckUpdates = (e.target as HTMLInputElement).checked; await rustApi.storeSet('settings', appSettings); });
+  v.querySelector('#sAutoUpd')!.addEventListener('change', async (e) => { appSettings.autoCheckUpdates = (e.target as HTMLInputElement).checked; await rustApi.storeSet('settings', appSettings); if (appSettings.autoCheckUpdates) autoUpdate(); else { updateReady = false; await rustApi.updaterCancel().catch(() => {}); } });
   v.querySelector('#sAutoFont')!.addEventListener('change', async (e) => { appSettings.autoDownloadFonts = (e.target as HTMLInputElement).checked; await rustApi.storeSet('settings', appSettings); });
   v.querySelector('#sCheckUpd')!.addEventListener('click', async () => {
     const msgEl = v.querySelector('#sUpdMsg')!;
@@ -3598,17 +3630,11 @@ async function renderSettingsView() {
   const startupFile = await rustApi.takeStartupFile().catch(() => null);
   if (startupFile) await routeOpenedFile(startupFile);
 
-  // Silent automatic update check at startup against https://toolityy.com/updates/toolityy-suite.json
-  if (appSettings.autoCheckUpdates !== false) {
-    setTimeout(async () => {
-      try {
-        updateInfo = await rustApi.updaterCheck();
-        if (updateInfo.updateAvailable) {
-          showUpdatePopup(updateInfo);
-          renderHomeView();
-        }
-      } catch {}
-    }, 2500);
+  // Automatic updates, at startup then every 4 hours, against https://toolityy.com/updates/toolityy-suite.json
+  if (!launch?.app) { // the main window only
+    const tick = () => { if (appSettings.autoCheckUpdates !== false) autoUpdate(); };
+    setTimeout(tick, 2500);
+    setInterval(tick, 4 * 3600 * 1000);
   }
 
   // =========================================================================

@@ -1146,6 +1146,34 @@ async fn updater_download_and_run(download_url: String) -> Result<String, String
         .map_err(|e| e.to_string())?
 }
 
+/// Downloads the update in the background; true when it will be installed at closing.
+#[tauri::command]
+async fn updater_prepare(download_url: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || updater::prepare_update(&download_url))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn updater_cancel() {
+    updater::cancel_staged();
+}
+
+/// Closes the program, installs the update that is ready and opens it again.
+#[tauri::command]
+fn updater_restart(app: tauri::AppHandle) -> Result<(), String> {
+    use tauri::Manager;
+    if !updater::is_staged() {
+        return Err("La mise à jour n’est pas encore prête.".into());
+    }
+    if app.webview_windows().len() > 1 {
+        return Err("Fermez d’abord les autres fenêtres de Toolityy Suite.".into());
+    }
+    updater::request_relaunch();
+    app.exit(0);
+    Ok(())
+}
+
 #[tauri::command]
 fn photo_explorer_roots() -> Vec<photo_engine::PhotoExplorerRoot> {
     photo_engine::list_explorer_roots()
@@ -1334,6 +1362,9 @@ pub fn run() {
             drop_open_inbox,
             updater_check,
             updater_download_and_run,
+            updater_prepare,
+            updater_cancel,
+            updater_restart,
             video_export_status,
             video_export_cancel,
             video_save_temp_blob,
@@ -1368,6 +1399,7 @@ pub fn run() {
         .run(|_, event| {
             if let tauri::RunEvent::Exit = event {
                 crypto_fs::clear_secret_from_clipboard();
+                updater::install_on_exit();
             }
         });
 }

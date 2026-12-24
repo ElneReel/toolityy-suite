@@ -85,11 +85,50 @@ describe('photos', () => {
     expect(E.inspectFileBytes(out, 'a.webp', '').meta.title).toBe('T');
   });
 
-  it('does not pretend to clean HEIC, AVIF or other formats', () => {
-    for (const brand of ['heic', 'mif1', 'avif', 'crx ']) {
-      expect(E.inspectFileBytes(box('ftyp', brand, [0, 0, 0, 0]), 'a.' + brand, '').kind).toBe('unsupported');
-    }
+  // HEIC / AVIF: item 1 is the picture, item 2 the EXIF, item 3 the XMP.
+  const heif = () => {
+    const fb = (t: string, v: number, ...p: any[]) => box(t, [v, 0, 0, 0], ...p);
+    const infe = (id: number, type: string, end = '') => fb('infe', 2, [0, id, 0, 0], type, '\0', end);
+    const exif = cat(be32(6), 'Exif\0\0', EXIF()), xmp = 'trainedAlgorithmicMedia', px = 'PIXELS';
+    const ftyp = box('ftyp', 'heic', be32(0));
+    const make = (at: number) => {
+      const loc = (id: number, off: number, len: number) => cat([0, id, 0, 0, 0, 1], be32(off), be32(len));
+      return fb('meta', 0, fb('hdlr', 0, be32(0), 'pict', new Uint8Array(13)), fb('pitm', 0, [0, 1]),
+        fb('iloc', 0, [0x44, 0, 0, 3], loc(1, at, 6), loc(2, at + 6, exif.length), loc(3, at + 6 + exif.length, xmp.length)),
+        fb('iinf', 0, [0, 3], infe(1, 'hvc1'), infe(2, 'Exif'), infe(3, 'mime', 'application/rdf+xml\0')),
+        fb('iref', 0, box('cdsc', [0, 2, 0, 1, 0, 1]), box('cdsc', [0, 3, 0, 1, 0, 1])), box('iprp', 'irot'));
+    };
+    const at = ftyp.length + make(0).length + 8;
+    return { at, file: cat(ftyp, make(at), box('mdat', px, exif, xmp), box('uuid', new Uint8Array(16), 'c2pa.claim')) };
+  };
+
+  it('cleans a HEIC without moving the picture', () => {
+    const { at, file } = heif();
+    const before = E.inspectFileBytes(file, 'IMG.HEIC', '');
+    expect(before).toMatchObject({ kind: 'heif', group: 'photo', meta: { title: 'Été', gpsLat: '48.856600' } });
+    expect(before.ai).toHaveLength(2);
+    const out = run(file, 'IMG.HEIC');
+    expect(out.length).toBe(file.length);
+    expect(text(out.slice(at, at + 6))).toBe('PIXELS');
+    for (const kept of ['irot', 'pitm', 'hvc1']) expect(text(out)).toContain(kept);
+    for (const gone of ['Exif', 'cdsc', 'mime', 'Algorithmic', 'c2pa']) expect(text(out)).not.toContain(gone);
+    expect(E.inspectFileBytes(out, 'IMG.HEIC', '')).toMatchObject({ meta: {}, extras: [], ai: [] });
+    expect(() => run(file, 'a.heic', 'edit', { title: 'x' })).toThrow(/effacement/);
+  });
+
+  it('cleans a GIF and keeps its animation', () => {
+    const gif = cat('GIF89a', [1, 0, 1, 0, 0x80, 0, 0], 'RGBRGB', [0x21, 0xff, 11], 'NETSCAPE2.0', [3, 1, 0, 0, 0],
+      [0x21, 0xfe, 10], 'Midjourney', [0], [0x21, 0xff, 11], 'XMP DataXMP', [3], 'xmp', [0], [0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2], 'PX', [0, 0x3b], 'APRES');
+    expect(E.inspectFileBytes(gif, 'a.gif', '').ai).toEqual(['Nom du générateur IA']);
+    const out = text(run(gif, 'a.gif'));
+    for (const kept of ['NETSCAPE2.0', 'PX']) expect(out).toContain(kept);
+    for (const gone of ['Midjourney', 'xmp', 'APRES']) expect(out).not.toContain(gone);
+  });
+
+  it('refuses the formats it cannot clean', () => {
+    expect(E.inspectFileBytes(box('ftyp', 'crx ', [0, 0, 0, 0]), 'a.cr3', '').kind).toBe('unsupported');
     expect(E.inspectFileBytes(cat([0, 0, 1, 0xba], 'x'.repeat(20)), 'a.mpg', 'video/mpeg').kind).toBe('unsupported');
+    expect(() => run(box('ftyp', 'heic', [0, 0, 0, 0]), 'a.heic')).toThrow(/introuvable/);
     expect(() => run(cat(box('ftyp', 'isom', [0, 0, 0, 0]), box('mdat', 'x')), 'a.mp4')).toThrow(/structure/);
   });
 });
@@ -220,12 +259,13 @@ describe('screen', () => {
     names.length = 0;
     $('#exCleanEachBtn').click();
     await settle();
-    expect(names).toEqual(['a-clean.jpg']); // no dialog for each remaining file
+    expect(names).toEqual(['photo-1.jpg']); // no dialog for each remaining file
     expect(toasts.pop()).toMatch(/^0 fichier\(s\) sur 2/);
   });
 
   it('keeps both files of the same name in the archive', async () => {
     await add([file(jpeg(), 'IMG_1.jpg'), file(jpeg(), 'IMG_1.jpg')]);
+    $('#exNeutralName').checked = false;
     $('#exCleanZipBtn').click();
     await settle();
     const buf = await new Promise((r) => { const f = new FileReader(); f.onload = () => r(f.result); f.readAsArrayBuffer(blobs[0]); });
