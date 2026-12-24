@@ -13,6 +13,8 @@ pub mod overlay;
 #[cfg(target_os = "windows")]
 pub mod screen;
 #[cfg(target_os = "windows")]
+pub mod session;
+#[cfg(target_os = "windows")]
 pub mod shellmenu;
 #[cfg(target_os = "windows")]
 pub mod tools;
