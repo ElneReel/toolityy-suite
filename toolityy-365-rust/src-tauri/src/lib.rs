@@ -1,3 +1,4 @@
+mod archives;
 mod calc_engine;
 mod crypto_fs;
 mod dlna_server;
@@ -1404,6 +1405,24 @@ pub fn run() {
             updater_prepare,
             updater_cancel,
             updater_restart,
+            archives::arc_cancel,
+            archives::arc_answer,
+            archives::arc_list,
+            archives::arc_extract,
+            archives::arc_test,
+            archives::arc_create,
+            archives::arc_open_entry,
+            archives::arc_preview,
+            archives::exp_transfer,
+            archives::exp_properties,
+            archives::exp_search,
+            archives::exp_places,
+            archives::exp_list,
+            archives::exp_resolve,
+            archives::exp_mkdir,
+            archives::exp_rename,
+            archives::exp_delete,
+            archives::exp_open,
             wintools::wt_state,
             wintools::wt_set_tool,
             wintools::wt_set_general,
@@ -1451,6 +1470,7 @@ pub fn run() {
                 crypto_fs::clear_secret_from_clipboard();
                 #[cfg(target_os = "windows")]
                 wintools::engine::shutdown();
+                archives::cleanup();
                 updater::install_on_exit();
             }
         });
