@@ -17,8 +17,8 @@ export const GROUPS: { id: string; name: string; tools: ToolText[] }[] = [
       { id: 'colorpicker', icon: '🎨', name: 'Pipette à couleurs', desc: 'Prend la couleur de n’importe quel point de l’écran et copie son code.', actions: { pick: 'Choisir une couleur' } },
       { id: 'textextract', icon: '🔤', name: 'Extracteur de texte', desc: 'Entourez une zone de l’écran : le texte qu’elle contient est copié.', actions: { capture: 'Entourer une zone' } },
       { id: 'ruler', icon: '📏', name: 'Règle d’écran', desc: 'Mesure les distances et les zones en pixels.', actions: { measure: 'Mesurer' } },
-      { id: 'zoomit', icon: '🔍', name: 'Zoom et dessin', desc: 'Agrandit l’écran, dessine dessus et affiche un minuteur, pour vos présentations.', actions: { zoom: 'Zoomer', draw: 'Dessiner', timer: 'Minuteur de pause' } },
-      { id: 'croplock', icon: '✂️', name: 'Rogner et verrouiller', desc: 'Garde sous les yeux une partie d’une autre fenêtre.', actions: { thumbnail: 'Créer une vignette', reparent: 'Recadrer la fenêtre' } },
+      { id: 'zoomit', icon: '🔍', name: 'Zoom et dessin', desc: 'Agrandit l’écran, dessine dessus et affiche un minuteur, pour vos présentations.', actions: { zoom: 'Zoomer', draw: 'Dessiner', live: 'Zoomer sans figer l’écran', timer: 'Minuteur de pause' } },
+      { id: 'croplock', icon: '✂️', name: 'Rogner et verrouiller', desc: 'Garde sous les yeux une partie d’une autre fenêtre.', actions: { thumbnail: 'Créer une vignette', screenshot: 'Garder une image fixe' } },
       { id: 'powerdisplay', icon: '🖥️', name: 'Réglage des écrans', desc: 'Luminosité et contraste de chaque écran, sans toucher à ses boutons.', actions: { panel: 'Ouvrir les réglages' } },
       { id: 'lightswitch', icon: '🌓', name: 'Clair ou sombre', desc: 'Passe Windows en clair ou en sombre, à la demande ou selon l’heure.', actions: { toggle: 'Changer maintenant' } },
       { id: 'shortcutguide', icon: '⌨️', name: 'Guide des raccourcis', desc: 'Affiche les raccourcis de la touche Windows.', actions: { show: 'Afficher le guide' } }

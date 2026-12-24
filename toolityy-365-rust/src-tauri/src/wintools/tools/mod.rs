@@ -25,8 +25,8 @@ tools! {
     colorpicker [("pick", "Win+Alt+C")];
     textextract [("capture", "Win+Alt+T")];
     ruler [("measure", "Win+Alt+L")];
-    zoomit [("zoom", "Win+Alt+Z"), ("draw", "Win+Alt+X"), ("timer", "")];
-    croplock [("thumbnail", "Win+Alt+J"), ("reparent", "")];
+    zoomit [("zoom", "Win+Alt+Z"), ("draw", "Win+Alt+X"), ("live", ""), ("timer", "")];
+    croplock [("thumbnail", "Win+Alt+J"), ("screenshot", "")];
     shortcutguide [("show", "Win+Alt+Q")];
     powerdisplay [("panel", "Win+Alt+Y")];
     lightswitch [("toggle", "Win+Alt+N")];
