@@ -109,7 +109,7 @@ export function mountCloudDrive(
                     ? `<button type="button" class="t-btn t-btn-primary t-btn-sm" data-cl-open="${esc(d.path)}" data-cl-name="${esc(d.name)}" style="flex:1;">📂 Parcourir</button>`
                     : `<button type="button" class="t-btn t-btn-primary t-btn-sm" data-cl-embed-id="${esc(d.id)}" data-cl-embed-name="${esc(d.name)}" data-cl-embed-url="${esc(d.webUrl)}" style="flex:1;">☁️ Ouvrir dans Toolityy</button>`
                   }
-                  <button type="button" class="t-btn t-btn-sm" data-cl-embed-id="${esc(d.id)}" data-cl-embed-name="${esc(d.name)}" data-cl-embed-url="${esc(d.webUrl)}" title="Ouvrir ${esc(d.name)} dans une fenêtre intégrée Toolityy Suite">🪟</button>
+                  <button type="button" class="t-btn t-btn-sm" data-cl-embed-id="${esc(d.id)}" data-cl-embed-name="${esc(d.name)}" data-cl-embed-url="${esc(d.webUrl)}" title="Ouvrir ${esc(d.name)} dans une fenêtre intégrée Toolityy Suite">🔲</button>
                 </div>
               </div>
             `).join('')}

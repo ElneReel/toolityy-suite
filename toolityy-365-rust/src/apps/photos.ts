@@ -394,7 +394,7 @@ export function mountPhotoViewer(
           <option value="linear">Linéaire</option><option value="radial">Radial</option>
         </select>
         <label style="display:flex;align-items:center;gap:4px;cursor:pointer"><input type="checkbox" id="psShapeFill" /> Remplir</label>
-        <button class="t-btn" id="psAutoCutoutTopBtn" style="padding:2px 8px;font-size:0.73rem" title="Détourer le fond automatiquement en 1 clic">🪄 Détourage auto</button>
+        <button class="t-btn" id="psAutoCutoutTopBtn" style="padding:2px 8px;font-size:0.73rem" title="Détourer le fond automatiquement en 1 clic">✨ Détourage auto</button>
         <span id="psMaskModeBadge" class="t-badge t-badge-amber" style="display:none">🎭 Édition du masque</span>
         <span id="psSelActions" style="display:none;margin-left:auto;gap:4px;align-items:center">
           <span class="t-badge t-badge-blue">Sélection</span>
@@ -418,7 +418,7 @@ export function mountPhotoViewer(
           <button class="ps-tbtn" data-tool="selEllipse" title="Sélection Elliptique">◯</button>
           <button class="ps-tbtn" data-tool="lasso" title="Lasso libre (L)">〰</button>
           <button class="ps-tbtn" data-tool="polyLasso" title="Lasso polygonal (clics points, double-clic = fermer)">⬠</button>
-          <button class="ps-tbtn" data-tool="wand" title="Baguette magique (W)">🪄</button>
+          <button class="ps-tbtn" data-tool="wand" title="Baguette magique (W)">✨</button>
           <button class="ps-tbtn" data-tool="selColor" title="Sélection par couleur">🎯</button>
           <div class="ps-tool-sep"></div>
           <button class="ps-tbtn" data-tool="move" title="Déplacer calque (V)">✥</button>
@@ -426,15 +426,15 @@ export function mountPhotoViewer(
           <button class="ps-tbtn" data-tool="pencil" title="Crayon dur pixel (N)">✏️</button>
           <button class="ps-tbtn" data-tool="airbrush" title="Aérographe">💨</button>
           <button class="ps-tbtn" data-tool="eraser" title="Gomme (E)">🧽</button>
-          <button class="ps-tbtn" data-tool="spotHeal" title="Correcteur localisé (J)">🩹✨</button>
-          <button class="ps-tbtn" data-tool="clone" title="Tampon de clonage (S / Alt+Clic)">🩹</button>
+          <button class="ps-tbtn" data-tool="spotHeal" title="Correcteur localisé (J)">🧽✨</button>
+          <button class="ps-tbtn" data-tool="clone" title="Tampon de clonage (S / Alt+Clic)">🧽</button>
           <button class="ps-tbtn" data-tool="liquify" title="Fluidité / Liquify (pousser les pixels)">🌊</button>
           <button class="ps-tbtn" data-tool="sponge" title="Éponge Saturation (Alt = N&B local)">🧽🎨</button>
           <button class="ps-tbtn" data-tool="smudge" title="Doigt / Étalement">👆</button>
           <button class="ps-tbtn" data-tool="dodge" title="Éclaircir (Dodge)">☀️</button>
           <button class="ps-tbtn" data-tool="burn" title="Assombrir (Burn)">🌑</button>
           <button class="ps-tbtn" data-tool="blur" title="Flou localisé">💧</button>
-          <button class="ps-tbtn" data-tool="bucket" title="Pot de peinture (G)">🪣</button>
+          <button class="ps-tbtn" data-tool="bucket" title="Pot de peinture (G)">🎨</button>
           <button class="ps-tbtn" data-tool="gradient" title="Dégradé FG → BG">🌈</button>
           <div class="ps-tool-sep"></div>
           <button class="ps-tbtn" data-tool="picker" title="Pipette (I)">💉</button>
@@ -503,7 +503,7 @@ export function mountPhotoViewer(
             </label>
             <div style="display:flex;gap:6px">
               <button class="t-btn" id="pvSendExifBtn" style="flex:1">🔍 Infos EXIF</button>
-              <button class="t-btn" id="pvSendIdBtn" style="flex:1">🪪 Photo ID</button>
+              <button class="t-btn" id="pvSendIdBtn" style="flex:1">🆔 Photo ID</button>
             </div>
             <div style="display:flex;gap:6px">
               <button class="t-btn" id="pvExplorerBtn" style="flex:1">📂 Dossier</button>
@@ -636,9 +636,9 @@ export function mountPhotoViewer(
               <button class="t-btn" data-gflt="noise">🎞️ Grain / Bruit</button>
               <button class="t-btn" data-gflt="posterize">🎭 Postériser</button>
               <button class="t-btn" data-gflt="threshold">⬛ Seuil N&B</button>
-              <button class="t-btn" data-gflt="desat">🩶 Désaturer</button>
+              <button class="t-btn" data-gflt="desat">⚪ Désaturer</button>
               <button class="t-btn" data-gflt="invert">🔄 Inverser</button>
-              <button class="t-btn" id="psAutoCutoutPaneBtn">🪄 Détourage auto</button>
+              <button class="t-btn" id="psAutoCutoutPaneBtn">✨ Détourage auto</button>
             </div>
           </div>
 
@@ -1629,22 +1629,22 @@ export function mountPhotoViewer(
       selEllipse: ['◯ Sél. Ellipse', 'Glissez pour sélectionner une ellipse', 'crosshair'],
       lasso:      ['〰 Lasso libre', 'Tracez à main levée la sélection', 'crosshair'],
       polyLasso:  ['⬠ Lasso polygonal', 'Cliquez les sommets, double-clic pour fermer', 'crosshair'],
-      wand:       ['🪄 Baguette magique', 'Sélectionne une zone (Alt+Clic = détourer)', 'crosshair'],
+      wand:       ['✨ Baguette magique', 'Sélectionne une zone (Alt+Clic = détourer)', 'crosshair'],
       selColor:   ['🎯 Sél. par couleur', 'Sélectionne les pixels de couleur similaire', 'crosshair'],
       move:       ['✥ Déplacer', 'Glissez le calque actif', 'grab'],
       brush:      ['🖌️ Pinceau', 'Peignez sur le calque ou son masque', 'crosshair'],
       pencil:     ['✏️ Crayon dur', 'Dessinez au pixel près', 'crosshair'],
       airbrush:   ['💨 Aérographe', 'Pulvérisation douce', 'crosshair'],
       eraser:     ['🧽 Gomme', 'Efface sur le calque actif', 'crosshair'],
-      spotHeal:   ['🩹✨ Correcteur localisé', 'Cliquez sur une tache ou défaut', 'crosshair'],
-      clone:      ['🩹 Tampon (Alt+Clic)', 'Alt+Clic source puis peignez', 'crosshair'],
+      spotHeal:   ['🧽✨ Correcteur localisé', 'Cliquez sur une tache ou défaut', 'crosshair'],
+      clone:      ['🧽 Tampon (Alt+Clic)', 'Alt+Clic source puis peignez', 'crosshair'],
       liquify:    ['🌊 Fluidité (Liquify)', 'Glissez pour pousser et modeler les pixels', 'crosshair'],
       sponge:     ['🧽🎨 Éponge', 'Glissez pour saturer (Alt+Glisser = désaturer)', 'crosshair'],
       smudge:     ['👆 Doigt', 'Étalez les pixels sous le curseur', 'crosshair'],
       dodge:      ['☀️ Éclaircir', 'Éclaircissez localement', 'crosshair'],
       burn:       ['🌑 Assombrir', 'Assombrissez localement', 'crosshair'],
       blur:       ['💧 Flou localisé', 'Floutez la zone peinte', 'crosshair'],
-      bucket:     ['🪣 Pot de peinture', 'Remplit la zone de couleur FG', 'cell'],
+      bucket:     ['🎨 Pot de peinture', 'Remplit la zone de couleur FG', 'cell'],
       gradient:   ['🌈 Dégradé FG → BG', 'Glissez pour tracer un dégradé', 'crosshair'],
       picker:     ['💉 Pipette', 'Prélevez une couleur sur l’image', 'copy'],
       text:       ['𝐓 Texte', 'Ajoutez un titre avec effet', 'text'],

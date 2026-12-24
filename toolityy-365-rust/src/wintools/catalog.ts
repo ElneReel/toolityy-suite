@@ -27,7 +27,7 @@ export const GROUPS: { id: string; name: string; tools: ToolText[] }[] = [
   {
     id: 'windows', name: 'Fenêtres', tools: [
       { id: 'alwaysontop', icon: '📌', name: 'Toujours devant', desc: 'Garde une fenêtre au-dessus des autres, avec un cadre de couleur.', actions: { pin: 'Épingler la fenêtre', more: 'Plus opaque', less: 'Plus transparente' } },
-      { id: 'fancyzones', icon: '🪟', name: 'Zones de fenêtres', desc: 'Range les fenêtres dans des zones que vous dessinez.', actions: { editor: 'Modifier les zones', nextTab: 'Fenêtre suivante de la zone', prevTab: 'Fenêtre précédente de la zone', nextLayout: 'Disposition suivante', rotate: 'Fenêtres vers l’autre écran' } },
+      { id: 'fancyzones', icon: '🔲', name: 'Zones de fenêtres', desc: 'Range les fenêtres dans des zones que vous dessinez.', actions: { editor: 'Modifier les zones', nextTab: 'Fenêtre suivante de la zone', prevTab: 'Fenêtre précédente de la zone', nextLayout: 'Disposition suivante', rotate: 'Fenêtres vers l’autre écran' } },
       { id: 'workspaces', icon: '🗂️', name: 'Espaces de travail', desc: 'Rouvre un groupe d’applications, chacune à sa place.', actions: { editor: 'Ouvrir les espaces' } },
       { id: 'grabmove', icon: '✊', name: 'Saisir et déplacer', desc: 'Déplace ou agrandit une fenêtre depuis n’importe quel endroit, avec une touche et la souris.' },
       { id: 'windowhopper', icon: '🔁', name: 'Fenêtre suivante', desc: 'Passe d’une fenêtre à l’autre dans la même application.', actions: { next: 'Fenêtre suivante', prev: 'Fenêtre précédente' } }
@@ -40,14 +40,14 @@ export const GROUPS: { id: string; name: string; tools: ToolText[] }[] = [
       { id: 'crosshairs', icon: '➕', name: 'Croix de visée', desc: 'Trace deux lignes qui suivent le pointeur.', actions: { toggle: 'Montrer ou cacher', glide: 'Glisser et cliquer sans la souris' } },
       { id: 'mousejump', icon: '🦘', name: 'Saut de souris', desc: 'Envoie le pointeur loin d’un clic sur une miniature de vos écrans.', actions: { jump: 'Ouvrir la miniature' } },
       { id: 'cursorwrap', icon: '🔄', name: 'Bord à bord', desc: 'Le pointeur qui sort d’un côté revient de l’autre.', actions: { toggle: 'Activer ou suspendre' } },
-      { id: 'cursorhide', icon: '🫥', name: 'Cacher le pointeur', desc: 'Cache le pointeur pendant que vous tapez.' },
+      { id: 'cursorhide', icon: '🙈', name: 'Cacher le pointeur', desc: 'Cache le pointeur pendant que vous tapez.' },
       { id: 'mouselock', icon: '🔒', name: 'Clic maintenu', desc: 'Garde un bouton de la souris enfoncé sans effort.' }
     ]
   },
   {
     id: 'files', name: 'Fichiers', tools: [
       { id: 'peek', icon: '👁️', name: 'Aperçu rapide', desc: 'Montre le fichier choisi dans l’Explorateur sans ouvrir de logiciel.', actions: { open: 'Voir le fichier choisi' } },
-      { id: 'archives', icon: '🗜️', name: 'Archives au clic droit', desc: 'Ajoute « Ouvrir l’archive », « Extraire ici » et « Compresser » au clic droit de l’Explorateur.' },
+      { id: 'archives', icon: '🗜️', name: 'Archives au clic droit', desc: 'Ajoute « Ouvrir avec Toolityy », « Extraire ici » et « Compresser en ZIP » au clic droit de l’Explorateur.' },
       { id: 'powerrename', icon: '🏷️', name: 'Renommer en lot', desc: 'Cherche et remplace dans les noms de fichiers, avec aperçu, depuis le clic droit.' },
       { id: 'imageresizer', icon: '🖼️', name: 'Redimensionner des images', desc: 'Change la taille de plusieurs images depuis le clic droit.' },
       { id: 'locksmith', icon: '🔓', name: 'Qui bloque ce fichier ?', desc: 'Trouve le programme qui empêche de supprimer un fichier ou un dossier.' },

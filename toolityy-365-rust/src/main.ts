@@ -3399,8 +3399,8 @@ async function renderSettingsView() {
   ];
 
   const isWin = info.platform === 'windows';
-  const osChoiceBtn = isWin ? '🪟 Choisir dans Windows' : '⚙️ Choisir sur ce système';
-  const osTitleIcon = isWin ? '🪟' : '⚙️';
+  const osChoiceBtn = isWin ? '🔲 Choisir dans Windows' : '⚙️ Choisir sur ce système';
+  const osTitleIcon = isWin ? '🔲' : '⚙️';
   const osFormatsReady = isWin ? 'Formats prêts dans Windows !' : 'Formats prêts sur ce système !';
   const osSettingsOpened = isWin ? 'Paramètres Windows ouverts.' : 'Paramètres système ouverts.';
 

@@ -54,7 +54,7 @@ export const MUSIC_PRESETS = [
 
 export const SFX_PRESETS = [
   { id: 'whoosh', label: '💨 Whoosh' },
-  { id: 'pop', label: '🫧 Pop' },
+  { id: 'pop', label: '💧 Pop' },
   { id: 'ding', label: '🔔 Ding' },
   { id: 'boom', label: '💥 Boom Ciné' },
   { id: 'riser', label: '📈 Riser' },

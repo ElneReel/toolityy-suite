@@ -6,7 +6,7 @@ import { GROUPS } from '../catalog';
 export interface Hit { id: string; kind: string; title: string; sub: string; data: string; ask: string }
 interface Copied { id: string; text: string; pinned?: boolean }
 
-const ICONS: Record<string, string> = { app: '🗔', window: '🪟', file: '📄', folder: '📁', url: '🌐', cmd: '💻', sys: '⚙️', reg: '🧱', copy: '🧮', paste: '📋', tool: '🧰', classic: '⚙️', service: '🔩', fill: '🔖', info: 'ℹ️' };
+const ICONS: Record<string, string> = { app: '🗔', window: '🔲', file: '📄', folder: '📁', url: '🌐', cmd: '💻', sys: '⚙️', reg: '🧱', copy: '🧮', paste: '📋', tool: '🧰', classic: '⚙️', service: '🔩', fill: '🔖', info: 'ℹ️' };
 const PREFIXES: [string, string][] = [
   ['.', 'Applications'], ['?', 'Fichiers'], ['<', 'Fenêtres ouvertes'], ['=', 'Calcul'], ['%%', 'Conversions'], ['$', 'Paramètres Windows'], ['>', 'Commande'], ['!!', 'Textes copiés'], ['@', 'Outils Toolityy'],
   [')', 'Heures et dates'], ['#', 'Identifiants, empreintes, Base64'], ['!', 'Services'], [':', 'Registre'], ['??', 'Web'], ['//', 'Adresse web'], ['C:\\', 'Dossiers']

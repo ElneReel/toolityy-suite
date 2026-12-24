@@ -143,7 +143,7 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
       <button type="button" class="tb-tab" data-tb="clip">📋 Copier-coller</button>
       <button type="button" class="tb-tab" data-tb="qrcode">📱 QR Code Libre</button>
       <button type="button" class="tb-tab" data-tb="exif">🧹 Infos photo / vidéo</button>
-      <button type="button" class="tb-tab" data-tb="idphoto">🪪 Photo d’identité</button>
+      <button type="button" class="tb-tab" data-tb="idphoto">🆔 Photo d’identité</button>
     </div>
     <div id="tbPane-sysmon" class="tb-pane"></div>
     <div id="tbPane-clean" class="tb-pane" style="display:none;"></div>
