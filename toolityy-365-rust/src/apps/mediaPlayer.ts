@@ -1,4 +1,6 @@
 import { FolderFileEntry, rustApi, SubtitleSearchHit } from '../api/tauriBridge';
+import { MediaTracks, videoTools } from '../api/videoTools';
+import { MIN_DURATION, resumeStore } from './resumeStore';
 
 export interface MediaPlayerController {
   openMediaPath: (filePath: string, refreshFolder?: boolean, startAtSec?: number) => Promise<void>;
@@ -72,6 +74,13 @@ const EQ_PRESETS: Record<string, number[]> = {
   rock: [5, 2, -1, 3, 5, 4]
 };
 
+/** Settings found again at the next start. */
+interface PlayerSettings { vol: number; muted: boolean; eq: number[]; preset: string; shuffle: boolean; loop: 'none' | 'one' | 'all'; subSize: number; subColor: string }
+const SETTINGS_KEY = 'media_settings';
+
+/** HLS (.m3u8) is read by some web engines only: ask instead of promising. */
+const readsHls = () => Boolean(document.createElement('video').canPlayType?.('application/vnd.apple.mpegurl'));
+
 export function mountMediaPlayer(
   root: HTMLElement,
   opts: { showToast: (m: string) => void; downloadBlob: (b: Blob, n: string) => Promise<void> }
@@ -111,12 +120,14 @@ export function mountMediaPlayer(
   let recChunks: Blob[] = [];
   let recRaf = 0;
 
+  const hls = readsHls();
+
   root.innerHTML = `
     <div class="mp-shell" id="mpShell">
       <div class="mp-topbar">
         <button type="button" class="t-btn t-btn-primary t-btn-sm" id="mpOpenBtn">📂 Ouvrir vidéo / musique</button>
         <button type="button" class="t-btn t-btn-sm" id="mpAddPlBtn">+ Ajouter à la liste</button>
-        <button type="button" class="t-btn t-btn-sm" id="mpStreamBtn" title="Ouvrir un flux réseau (HTTP, HTTPS, HLS .m3u8, radio MP3/AAC…)">📡 Flux réseau</button>
+        <button type="button" class="t-btn t-btn-sm" id="mpStreamBtn" title="Ouvrir un flux réseau (HTTP, HTTPS${hls ? ', HLS .m3u8' : ''}, radio MP3/AAC…)">📡 Flux réseau</button>
         <span id="mpTitleLabel" style="font-weight:700;font-size:0.86rem;color:var(--t-text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:340px;">Aucun média chargé</span>
         <div class="t-row" style="margin-left:auto;">
           <button type="button" class="t-btn t-btn-sm" id="mpFixCodecBtn" title="Si le son ou l’image ne s’affiche pas, convertir automatiquement pour une lecture parfaite">🔧 Pas de son / image ?</button>
@@ -135,6 +146,12 @@ export function mountMediaPlayer(
         </div>
       </div>
 
+      <div id="mpResumeBar" style="display:none;align-items:center;gap:10px;flex-wrap:wrap;padding:6px 14px;font-size:0.82rem;">
+        <span id="mpResumeMsg"></span>
+        <button type="button" class="t-btn t-btn-sm" id="mpRestart">Recommencer du début</button>
+        <button type="button" class="t-btn t-btn-sm" id="mpResumeClose" title="Fermer" aria-label="Fermer">✕</button>
+      </div>
+
       <div class="mp-main">
         <!-- VIDEO / AUDIO STAGE -->
         <div class="mp-stage" id="mpStage">
@@ -142,18 +159,19 @@ export function mountMediaPlayer(
             <div style="font-size:3.2rem;margin-bottom:10px;">🎬</div>
             <h2 style="margin:0 0 8px;color:#fff;">Lecteur Vidéo &amp; Flux Réseau</h2>
             <p style="color:#94a3b8;font-size:0.88rem;line-height:1.5;margin:0 0 18px;">
-              Lisez vos films, séries et musiques (MP4, MKV, WebM, MOV, AVI, MP3, FLAC, WAV…) ou ouvrez un flux réseau direct (HTTP/HTTPS, HLS, radio Web), avec sous-titres automatiques, son jusqu’à 200 % et retouche en direct. MKV, AVI, HEVC et WMA demandent un moteur vidéo, téléchargé une seule fois (Internet nécessaire).
+              Lisez vos films, séries et musiques (MP4, MKV, WebM, MOV, AVI, MP3, FLAC, WAV…) ou ouvrez un flux réseau direct (HTTP/HTTPS${hls ? ', HLS' : ''}, radio Web), avec sous-titres automatiques, son jusqu’à 200 % et retouche en direct. MKV, AVI, HEVC et WMA demandent un moteur vidéo, téléchargé une seule fois (Internet nécessaire).
             </p>
             <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-bottom:16px;">
               <button type="button" class="t-btn t-btn-primary" id="mpEmptyOpen">📂 Ouvrir une vidéo ou musique</button>
             </div>
             <div style="display:flex;gap:8px;max-width:480px;margin:0 auto;">
-              <input type="url" id="mpStreamUrlInput" class="t-input" placeholder="Ouvrir un flux réseau (https://… .mp4, .m3u8, radio…)" style="flex:1;background:rgba(15,23,42,0.85);color:#fff;border-color:#334155;" />
+              <input type="url" id="mpStreamUrlInput" class="t-input" placeholder="Ouvrir un flux réseau (https://… .mp4${hls ? ', .m3u8' : ''}, radio…)" style="flex:1;background:rgba(15,23,42,0.85);color:#fff;border-color:#334155;" />
               <button type="button" class="t-btn t-btn-sm" id="mpStreamUrlGo">📡 Lire le flux</button>
             </div>
           </div>
 
           <video id="mpVideo" style="display:none;width:100%;height:100%;object-fit:contain;" crossorigin="anonymous"></video>
+          <video id="mpRadio" style="display:none;width:100%;height:100%;object-fit:contain;"></video>
           <canvas id="mpAudioViz" width="840" height="320" style="display:none;width:90%;max-width:840px;height:300px;border-radius:14px;background:#090d16;border:1px solid #1e293b;"></canvas>
           <div id="mpSubOverlay" class="mp-sub-overlay" style="display:none;"></div>
         </div>
@@ -183,10 +201,19 @@ export function mountMediaPlayer(
               <div id="mpABLabel" style="font-size:0.72rem;color:var(--t-accent);margin-top:4px;"></div>
             </div>
             <div id="mpPlaylistItems" style="display:flex;flex-direction:column;gap:5px;"></div>
+            <div class="mu-card-box" style="margin-top:10px;">
+              <label style="display:flex;gap:8px;align-items:center;font-size:0.78rem;"><input type="checkbox" id="mpResumeOn" checked /> Reprendre les vidéos où je les ai laissées</label>
+              <div class="t-muted" style="font-size:0.72rem;margin:4px 0 6px;">Les positions restent sur cet ordinateur.</div>
+              <button type="button" class="t-btn t-btn-sm" id="mpResumeClear">Effacer les positions</button>
+            </div>
           </div>
 
           <!-- TAB 2: SUBTITLES + AUTO ONLINE SEARCH -->
           <div class="mp-spane" id="mpPane-subs" style="display:none;">
+            <div id="mpSubTrackBox" style="display:none;margin-bottom:10px;">
+              <label class="t-label" for="mpSubTrack">Sous-titres contenus dans la vidéo</label>
+              <select class="t-select" id="mpSubTrack"></select>
+            </div>
             <div style="font-size:0.76rem;font-weight:700;color:var(--t-accent);margin-bottom:6px;">🔍 RECHERCHE AUTOMATIQUE EN LIGNE</div>
             <input class="t-input" id="mpSubQuery" placeholder="Titre du film ou de la série…" style="margin-bottom:6px;" />
             <div class="t-row" style="margin-bottom:8px;">
@@ -253,6 +280,10 @@ export function mountMediaPlayer(
 
           <!-- TAB 4: AUDIO BOOST 200% + 6-BAND EQUALIZER -->
           <div class="mp-spane" id="mpPane-audio" style="display:none;">
+            <div id="mpAudTrackBox" style="display:none;margin-bottom:10px;">
+              <label class="t-label" for="mpAudTrack">Piste audio (langue)</label>
+              <select class="t-select" id="mpAudTrack"></select>
+            </div>
             <div style="font-size:0.76rem;font-weight:700;color:var(--t-accent);margin-bottom:6px;">🔊 AMPLIFICATEUR &amp; ÉGALISEUR</div>
             <label class="t-label">Volume amplifié (<span id="maBoostV">100</span>% — jusqu’à 200 %)</label>
             <input type="range" id="maBoost" min="0" max="200" value="100" style="width:100%;margin-bottom:10px;" />
@@ -303,8 +334,8 @@ export function mountMediaPlayer(
               <option value="1" selected>1× (Normal)</option><option value="1.25">1.25×</option>
               <option value="1.5">1.5×</option><option value="2">2×</option><option value="3">3×</option>
             </select>
-            <button type="button" class="t-btn t-btn-sm" id="mpMuteBtn">🔊</button>
-            <input type="range" id="mpVol" min="0" max="200" value="100" style="width:105px;" title="Volume jusqu'à 200 %" />
+            <button type="button" class="t-btn t-btn-sm" id="mpMuteBtn" title="Couper ou remettre le son (M)">🔊</button>
+            <input type="range" id="mpVol" min="0" max="200" value="100" style="width:105px;" title="Volume jusqu'à 200 % (flèches haut et bas)" />
             <span id="mpVolLbl" style="font-size:0.74rem;min-width:36px;">100%</span>
           </div>
         </div>
@@ -315,6 +346,19 @@ export function mountMediaPlayer(
   const $ = <T extends HTMLElement>(s: string) => root.querySelector(s) as T;
   const video = $<HTMLVideoElement>('#mpVideo');
   const vizCanvas = $<HTMLCanvasElement>('#mpAudioViz');
+  // Plain player for streams that refuse cross-origin reading: it never goes through the
+  // equalizer, which would mute them.
+  const radio = $<HTMLVideoElement>('#mpRadio');
+  let radioOn = false;
+  const player = () => (radioOn ? radio : video);
+  function stopRadio() {
+    if (!radioOn) return;
+    radioOn = false;
+    radio.pause();
+    radio.removeAttribute('src');
+    radio.load();
+    radio.style.display = 'none';
+  }
   const subOverlay = $('#mpSubOverlay');
 
   function initWebAudio() {
@@ -403,7 +447,86 @@ export function mountMediaPlayer(
     } else {
       video.volume = Math.min(1, clamped / 100);
     }
+    radio.volume = Math.min(1, clamped / 100);
     $('#mpMuteBtn').textContent = clamped === 0 || video.muted ? '🔇' : (clamped > 100 ? '📢' : '🔊');
+  }
+
+  // ---- Settings kept from one time to the next ----
+  let settingsTouched = false;
+  let settingsTimer = 0;
+  function saveSettings() {
+    settingsTouched = true;
+    window.clearTimeout(settingsTimer);
+    settingsTimer = window.setTimeout(() => {
+      const s: PlayerSettings = {
+        vol: Number($<HTMLInputElement>('#mpVol').value), muted: video.muted,
+        eq: EQ_BANDS.map((_, i) => Number(root.querySelector<HTMLInputElement>(`[data-eq="${i}"]`)?.value) || 0),
+        preset: $<HTMLSelectElement>('#maPreset').value, shuffle, loop: loopMode, subSize: subFontSize, subColor
+      };
+      rustApi.storeSet(SETTINGS_KEY, s).catch(() => {});
+    }, 400);
+  }
+  function setEq(i: number, g: number) {
+    const sl = root.querySelector<HTMLInputElement>(`[data-eq="${i}"]`);
+    if (sl) sl.value = String(g);
+    const lbl = root.querySelector(`#eqVal${i}`);
+    if (lbl) lbl.textContent = `${g > 0 ? '+' : ''}${g} dB`;
+    if (eqFilters[i]) eqFilters[i].gain.value = g;
+  }
+  function showModes() {
+    $('#mpShufBtn').textContent = `🔀 Aléatoire : ${shuffle ? 'Oui' : 'Non'}`;
+    $('#mpLoopBtn').textContent = `🔁 Boucle : ${loopMode === 'none' ? 'Non' : loopMode === 'all' ? 'Liste' : '1 piste'}`;
+  }
+  function setMuted(m: boolean) {
+    video.muted = m; radio.muted = m;
+    setVolumePct(Number($<HTMLInputElement>('#mpVol').value));
+  }
+  async function loadSettings() {
+    const s = await rustApi.storeGet<Partial<PlayerSettings> | null>(SETTINGS_KEY, null).catch(() => null);
+    if (!s || settingsTouched) return;
+    const num = (v: unknown, min: number, max: number, d: number) => (typeof v === 'number' && Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : d);
+    if (Array.isArray(s.eq)) EQ_BANDS.forEach((_, i) => setEq(i, num(s.eq![i], -12, 12, 0)));
+    if (s.preset && s.preset in EQ_PRESETS) $<HTMLSelectElement>('#maPreset').value = s.preset;
+    shuffle = s.shuffle === true;
+    if (s.loop === 'one' || s.loop === 'all') loopMode = s.loop;
+    subFontSize = num(s.subSize, 14, 48, 24);
+    $<HTMLInputElement>('#mpSubSize').value = String(subFontSize);
+    $('#mpSubSzLbl').textContent = String(subFontSize);
+    if (/^#[0-9a-f]{6}$/i.test(String(s.subColor))) subColor = String(s.subColor);
+    showModes();
+    setVolumePct(num(s.vol, 0, 200, 100));
+    setMuted(s.muted === true);
+  }
+
+  // ---- Resume a video where it was left ----
+  let srcSeq = -1; // opening whose file is really in the player
+  let lastSaved = 0;
+  function savePosition() {
+    if (!currentPath || isAudioOnly || srcSeq !== openSeq) return;
+    lastSaved = Date.now();
+    void resumeStore.save(currentPath, getCurrentTimeSec(), getTotalDurationSec());
+  }
+  const hideResume = () => { $('#mpResumeBar').style.display = 'none'; };
+
+  // ---- Audio and subtitle tracks held in the file ----
+  let audioTrack = 0;
+  let naturalMode: 'direct' | 'audio' | 'full' = 'direct';
+  const trackName = (tr: { lang: string; title: string; codec: string }, i: number) => {
+    let lang = '';
+    try { lang = tr.lang && tr.lang !== 'und' ? new Intl.DisplayNames(['fr'], { type: 'language' }).of(tr.lang) || tr.lang : ''; } catch { lang = tr.lang; }
+    return [`${i + 1}. ${lang || 'Langue inconnue'}`, tr.title].filter(Boolean).join(' – ');
+  };
+  async function loadTracks(filePath: string, seq: number) {
+    const tr: MediaTracks | null = await videoTools.tracks(filePath).catch(() => null);
+    if (seq !== openSeq || !tr) return;
+    if (tr.audio?.length > 1) {
+      $('#mpAudTrack').innerHTML = tr.audio.map((a, i) => `<option value="${a.index}">${esc(trackName(a, i))}</option>`).join('');
+      $('#mpAudTrackBox').style.display = 'block';
+    }
+    if (tr.subs?.length) {
+      $('#mpSubTrack').innerHTML = '<option value="">Aucun</option>' + tr.subs.map((s, i) => `<option value="${s.index}"${s.text ? '' : ' disabled'}>${esc(trackName(s, i))}${s.text ? '' : ' (en images : non lisible)'}</option>`).join('');
+      $('#mpSubTrackBox').style.display = 'block';
+    }
   }
 
   function renderPlaylist() {
@@ -446,8 +569,7 @@ export function mountMediaPlayer(
   // Loading a source resets the speed to the default one: the selector would lie.
   function applySpeed() {
     const v = Number($<HTMLSelectElement>('#mpSpeed').value) || 1;
-    video.defaultPlaybackRate = v;
-    video.playbackRate = v;
+    for (const el of [video, radio]) { el.defaultPlaybackRate = v; el.playbackRate = v; }
   }
 
   function setSubOffset(sec: number) {
@@ -455,7 +577,7 @@ export function mountMediaPlayer(
     $('#mpSubOffLbl').textContent = `${sec.toFixed(1)} s`;
   }
 
-  function syncPlayBtn() { $('#mpPlayBtn').textContent = video.paused ? '▶ Lire' : '⏸ Pause'; }
+  function syncPlayBtn() { $('#mpPlayBtn').textContent = player().paused ? '▶ Lire' : '⏸ Pause'; }
 
   /** Next entry of the list, or -1 at the end. In shuffle each file is played once per round. */
   function nextIndex(manual: boolean): number {
@@ -475,26 +597,40 @@ export function mountMediaPlayer(
   }
 
   function getCurrentTimeSec(): number {
-    const raw = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+    const at = player().currentTime;
+    const raw = Number.isFinite(at) ? at : 0;
     return playbackMode === 'direct' ? raw : liveBaseOffsetSec + raw;
   }
 
   function getTotalDurationSec(): number {
     if (probedDurationSec > 0) return probedDurationSec;
-    return Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+    const d = player().duration;
+    return Number.isFinite(d) && d > 0 ? d : 0;
   }
 
+  let liveSeq = 0;
   async function startLiveStream(mode: 'audio' | 'full', atSec: number) {
     if (!currentPath) return;
     playbackMode = mode;
     liveBaseOffsetSec = Math.max(0, atSec);
     const seq = openSeq;
-    const liveUrl = `${await rustApi.mediaLiveUrl(currentPath, liveBaseOffsetSec, mode)}&cb=${Date.now()}`;
-    if (seq !== openSeq) return; // another file was opened meanwhile
+    const live = ++liveSeq;
+    const path = currentPath;
+    const liveUrl = `${await rustApi.mediaLiveUrl(path, liveBaseOffsetSec, mode)}&a=${audioTrack}&cb=${Date.now()}`;
+    if (seq !== openSeq || live !== liveSeq) return; // another file or position was asked meanwhile
+    // The copied picture starts on the key image before the requested time: without the real
+    // start, the clock and the subtitles would be ahead by several seconds.
+    if (mode === 'audio' && !isAudioOnly && liveBaseOffsetSec > 0.1) {
+      const asked = liveBaseOffsetSec;
+      void videoTools.liveStart(path, asked).then((real) => {
+        if (seq === openSeq && live === liveSeq && Number.isFinite(real) && real !== null) liveBaseOffsetSec = real;
+      }).catch(() => {});
+    }
     video.pause();
     video.removeAttribute('src');
     video.load();
     video.src = liveUrl;
+    srcSeq = seq;
     video.load();
     applySpeed();
     initWebAudio();
@@ -506,7 +642,7 @@ export function mountMediaPlayer(
     const d = getTotalDurationSec();
     const clamped = Math.max(0, d > 0 ? Math.min(d, targetSec) : targetSec);
     if (playbackMode === 'direct') {
-      video.currentTime = clamped;
+      player().currentTime = clamped;
     } else {
       await startLiveStream(playbackMode, clamped);
     }
@@ -550,8 +686,15 @@ export function mountMediaPlayer(
   $('#mpAutoFixFull').addEventListener('click', () => fixVideoCompatibility(true));
 
   async function openMediaPath(filePath: string, refreshFolder = true, startAtSec = 0) {
+    savePosition(); // of the video being left
     const seq = ++openSeq;
+    liveSeq++;
     stopRecording(); // the clip belongs to the file being left
+    stopRadio();
+    hideResume();
+    audioTrack = 0;
+    $('#mpAudTrackBox').style.display = 'none';
+    $('#mpSubTrackBox').style.display = 'none';
     video.pause();
     currentPath = filePath;
     streamUrl = '';
@@ -590,6 +733,18 @@ export function mountMediaPlayer(
       $('#mpDurTime').textContent = fmtTime(probedDurationSec);
     }
 
+    if (!startAtSec && !isAudioOnly && !(probedDurationSec > 0 && probedDurationSec < MIN_DURATION)) {
+      const at = await resumeStore.get(filePath);
+      if (seq !== openSeq) return;
+      if (at > 0 && !(probedDurationSec > 0 && at >= probedDurationSec - 5)) {
+        startAtSec = at;
+        $('#mpResumeMsg').textContent = `Reprise à ${fmtTime(at)}`;
+        $('#mpResumeBar').style.display = 'flex';
+        window.setTimeout(() => { if (seq === openSeq) hideResume(); }, 15000);
+      }
+    }
+    naturalMode = probe && probe.ffmpegReady ? probe.recommendedMode as typeof naturalMode : 'direct';
+
     if (probe && probe.ffmpegReady && probe.recommendedMode !== 'direct') {
       await startLiveStream(probe.recommendedMode, startAtSec || 0);
     } else {
@@ -597,6 +752,7 @@ export function mountMediaPlayer(
       const url = await rustApi.mediaStreamUrl(filePath);
       if (seq !== openSeq) return;
       video.src = url;
+      srcSeq = seq;
       applySpeed();
       if (startAtSec > 0.2) {
         video.addEventListener('loadedmetadata', () => { if (seq === openSeq) video.currentTime = startAtSec; }, { once: true });
@@ -606,6 +762,7 @@ export function mountMediaPlayer(
       video.play().catch(syncPlayBtn);
     }
 
+    if (!isAudioOnly) void loadTracks(filePath, seq);
     const sibs = await rustApi.listSiblingMedia(filePath).catch(() => null);
     if (seq !== openSeq) return;
     if (refreshFolder) {
@@ -645,10 +802,10 @@ export function mountMediaPlayer(
     window.dispatchEvent(new CustomEvent('t365-nowplaying', {
       detail: {
         source: 'media',
-        active: active && Boolean((currentPath || streamUrl) && video.src),
+        active: active && Boolean((currentPath || streamUrl) && player().src),
         title: currentName || '',
         cover: '',
-        playing: !video.paused,
+        playing: !player().paused,
         cur: getCurrentTimeSec(),
         dur: getTotalDurationSec()
       }
@@ -663,14 +820,14 @@ export function mountMediaPlayer(
     else if (d.cmd === 'next') $('#mpNextBtn').click();
     else if (d.cmd === 'detach') {
       const at = getCurrentTimeSec();
-      video.pause();
+      player().pause();
       miniOn = false;
       emitVideoMiniState(false);
       if (!currentPath) return showToast('Un flux réseau ne peut pas être détaché dans une fenêtre.');
       rustApi.openAppWindow('media', currentName || 'Lecteur Vidéo', currentPath, at, true)
         .catch((err) => showToast(`Fenêtre non ouverte : ${String(err)}`));
     }
-    else if (d.cmd === 'stop') { video.pause(); miniOn = false; emitVideoMiniState(false); }
+    else if (d.cmd === 'stop') { player().pause(); miniOn = false; emitVideoMiniState(false); }
   });
 
   // Playback events
@@ -682,6 +839,7 @@ export function mountMediaPlayer(
       $('#mpDurTime').textContent = fmtTime(d);
       if (d > 0) $<HTMLInputElement>('#mpSeek').value = String(Math.min(1000, Math.round((t / d) * 1000)));
     }
+    if (!video.paused && Date.now() - lastSaved > 5000) savePosition();
     // pause() also fires this event: it must not bring a closed mini-player back.
     if (miniOn) emitVideoMiniState(true);
     if (loopA !== null && loopB !== null && loopB > loopA && t >= loopB && !video.paused) {
@@ -706,6 +864,7 @@ export function mountMediaPlayer(
 
   video.addEventListener('ended', () => {
     stopRecording();
+    if (currentPath && !isAudioOnly && srcSeq === openSeq) void resumeStore.forget(currentPath);
     const abLoop = loopA !== null && loopB !== null && loopB > loopA;
     if (abLoop || loopMode === 'one') {
       // A live stream only holds what follows its starting point: ask for it again.
@@ -717,7 +876,22 @@ export function mountMediaPlayer(
     else syncPlayBtn();
   });
   video.addEventListener('play', () => { miniOn = true; syncPlayBtn(); });
-  video.addEventListener('pause', syncPlayBtn);
+  video.addEventListener('pause', () => { syncPlayBtn(); if (!video.ended) savePosition(); });
+  window.addEventListener('pagehide', savePosition);
+  radio.addEventListener('play', () => { miniOn = true; syncPlayBtn(); });
+  radio.addEventListener('pause', syncPlayBtn);
+  radio.addEventListener('ended', syncPlayBtn);
+  radio.addEventListener('timeupdate', () => {
+    if (!radioOn) return;
+    const [now, d] = [getCurrentTimeSec(), getTotalDurationSec()];
+    if (!userSeeking) {
+      $('#mpCurTime').textContent = fmtTime(now);
+      $('#mpDurTime').textContent = d > 0 ? fmtTime(d) : 'En direct';
+      if (d > 0) $<HTMLInputElement>('#mpSeek').value = String(Math.round((now / d) * 1000));
+    }
+    if (miniOn) emitVideoMiniState(true);
+  });
+  radio.addEventListener('error', () => { if (radioOn && radio.src) streamFailed(); });
 
   video.addEventListener('loadedmetadata', () => {
     if (!isAudioOnly && video.videoWidth === 0 && currentPath && playbackMode !== 'full') {
@@ -772,8 +946,17 @@ export function mountMediaPlayer(
       return;
     }
     const audioStream = /\.(mp3|aac|ogg|opus|flac|wav|m4a)(\?|$)/i.test(clean);
-    openSeq++;
+    if (/\.m3u8(\?|$)/i.test(clean) && !hls) {
+      showToast('Les flux HLS (.m3u8) ne sont pas lus par ce système. Essayez l’adresse directe du flux (MP3, AAC, MP4).');
+      return;
+    }
+    savePosition();
+    openSeq++; liveSeq++;
     stopRecording();
+    stopRadio();
+    hideResume();
+    $('#mpAudTrackBox').style.display = 'none';
+    $('#mpSubTrackBox').style.display = 'none';
     video.pause();
     currentPath = null;
     streamUrl = clean;
@@ -801,21 +984,27 @@ export function mountMediaPlayer(
   }
 
   function onStreamError() {
-    // Most web radios do not allow cross-origin reading. Playing them without it works
-    // as long as the sound does not go through the equalizer (it would be muted).
-    if (video.hasAttribute('crossorigin') && !audioConnected) {
-      video.removeAttribute('crossorigin');
-      playStream();
-      return;
-    }
+    // Most web radios do not allow cross-origin reading. They still play in the plain
+    // player, whose sound does not go through the equalizer (it would be muted).
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
+    video.style.display = 'none';
+    radioOn = true;
+    radio.style.display = isAudioOnly ? 'none' : 'block';
+    radio.src = streamUrl;
+    applySpeed();
+    setMuted(video.muted);
+    radio.play().catch(syncPlayBtn);
+  }
+
+  function streamFailed() {
     syncPlayBtn();
-    showToast(audioConnected
-      ? 'Flux illisible. Si c’est une radio Web, redémarrez Toolityy et ouvrez-la avant tout autre fichier : l’égaliseur, déjà actif, bloque ces flux.'
-      : 'Flux illisible : adresse incorrecte, serveur injoignable ou format non pris en charge.');
+    showToast('Flux illisible : adresse incorrecte, serveur injoignable ou format non pris en charge.');
   }
 
   $('#mpStreamBtn').addEventListener('click', () => {
-    const url = window.prompt('URL du flux réseau (HTTP/HTTPS, MP4, WebM, HLS, radio MP3/AAC…) :', 'https://');
+    const url = window.prompt(`URL du flux réseau (HTTP/HTTPS, MP4, WebM${hls ? ', HLS' : ''}, radio MP3/AAC…) :`, 'https://');
     if (url && url.trim() !== 'https://') openNetworkStream(url);
   });
   $('#mpStreamUrlGo').addEventListener('click', () => {
@@ -827,9 +1016,10 @@ export function mountMediaPlayer(
   });
 
   function togglePlay() {
-    if (!video.src) return;
-    if (video.paused) video.play().catch(() => { showToast('Lecture impossible pour ce média.'); syncPlayBtn(); });
-    else video.pause();
+    const el = player();
+    if (!el.src) return;
+    if (el.paused) el.play().catch(() => { showToast('Lecture impossible pour ce média.'); syncPlayBtn(); });
+    else el.pause();
   }
   $('#mpPlayBtn').addEventListener('click', togglePlay);
   video.addEventListener('play', () => startSpectrum());
@@ -838,6 +1028,7 @@ export function mountMediaPlayer(
     .observe(root, { attributes: true, attributeFilter: ['class'] });
 
   video.addEventListener('click', togglePlay);
+  radio.addEventListener('click', togglePlay);
   $('#mpBack10').addEventListener('click', () => { seekToSec(getCurrentTimeSec() - 10); });
   $('#mpFwd10').addEventListener('click', () => { seekToSec(getCurrentTimeSec() + 10); });
   $('#mpFrameBtn').addEventListener('click', () => { video.pause(); video.currentTime += 1 / 30; });
@@ -853,7 +1044,7 @@ export function mountMediaPlayer(
     const target = (Number(seekEl.value) / 1000) * d;
     $('#mpCurTime').textContent = fmtTime(target);
     if (playbackMode === 'direct') {
-      video.currentTime = target;
+      player().currentTime = target;
     }
   });
   seekEl.addEventListener('change', async () => {
@@ -865,18 +1056,18 @@ export function mountMediaPlayer(
   });
   window.addEventListener('pointerup', () => { userSeeking = false; });
   $('#mpSpeed').addEventListener('change', applySpeed);
-  $('#mpVol').addEventListener('input', (e) => setVolumePct(Number((e.target as HTMLInputElement).value)));
-  $('#maBoost').addEventListener('input', (e) => setVolumePct(Number((e.target as HTMLInputElement).value)));
-  $('#mpMuteBtn').addEventListener('click', () => { video.muted = !video.muted; $('#mpMuteBtn').textContent = video.muted ? '🔇' : '🔊'; });
+  $('#mpVol').addEventListener('input', (e) => { setVolumePct(Number((e.target as HTMLInputElement).value)); saveSettings(); });
+  $('#maBoost').addEventListener('input', (e) => { setVolumePct(Number((e.target as HTMLInputElement).value)); saveSettings(); });
+  $('#mpMuteBtn').addEventListener('click', () => { setMuted(!video.muted); saveSettings(); });
 
   $('#mpShufBtn').addEventListener('click', () => {
     shuffle = !shuffle;
     shuffleDone = new Set(currentPath ? [currentPath] : []);
-    $('#mpShufBtn').textContent = `🔀 Aléatoire : ${shuffle ? 'Oui' : 'Non'}`;
+    showModes(); saveSettings();
   });
   $('#mpLoopBtn').addEventListener('click', () => {
     loopMode = loopMode === 'none' ? 'all' : (loopMode === 'all' ? 'one' : 'none');
-    $('#mpLoopBtn').textContent = `🔁 Boucle : ${loopMode === 'none' ? 'Non' : loopMode === 'all' ? 'Liste' : '1 piste'}`;
+    showModes(); saveSettings();
   });
   function showLoop() {
     // In converted playback video.currentTime starts at 0 after each seek: use the real position.
@@ -953,8 +1144,8 @@ export function mountMediaPlayer(
   $('#mpSubMinus').addEventListener('click', () => setSubOffset(subOffsetSec - 0.5));
   $('#mpSubZero').addEventListener('click', () => setSubOffset(0));
   $('#mpSubPlus').addEventListener('click', () => setSubOffset(subOffsetSec + 0.5));
-  $('#mpSubSize').addEventListener('input', (e) => { subFontSize = Number((e.target as HTMLInputElement).value); $('#mpSubSzLbl').textContent = String(subFontSize); });
-  root.querySelectorAll<HTMLButtonElement>('[data-subc]').forEach((b) => b.addEventListener('click', () => { subColor = b.dataset.subc || '#ffffff'; }));
+  $('#mpSubSize').addEventListener('input', (e) => { subFontSize = Number((e.target as HTMLInputElement).value); $('#mpSubSzLbl').textContent = String(subFontSize); saveSettings(); });
+  root.querySelectorAll<HTMLButtonElement>('[data-subc]').forEach((b) => b.addEventListener('click', () => { subColor = b.dataset.subc || '#ffffff'; saveSettings(); }));
 
   // Live Video Retouch wiring
   $('#mvBri').addEventListener('input', (e) => { vBri = Number((e.target as HTMLInputElement).value); $('#mvBriV').textContent = String(vBri); applyVideoFilters(); });
@@ -979,22 +1170,58 @@ export function mountMediaPlayer(
   // EQ wiring
   $('#maPreset').addEventListener('change', (e) => {
     const vals = EQ_PRESETS[(e.target as HTMLSelectElement).value] || EQ_PRESETS.flat;
-    vals.forEach((g, i) => {
-      const sl = root.querySelector<HTMLInputElement>(`[data-eq="${i}"]`);
-      if (sl) sl.value = String(g);
-      const lbl = root.querySelector(`#eqVal${i}`);
-      if (lbl) lbl.textContent = `${g > 0 ? '+' : ''}${g} dB`;
-      if (eqFilters[i]) eqFilters[i].gain.value = g;
-    });
+    vals.forEach((g, i) => setEq(i, g));
+    saveSettings();
   });
   root.querySelectorAll<HTMLInputElement>('[data-eq]').forEach((sl) => {
-    sl.addEventListener('input', () => {
-      const i = Number(sl.dataset.eq);
-      const g = Number(sl.value);
-      const lbl = root.querySelector(`#eqVal${i}`);
-      if (lbl) lbl.textContent = `${g > 0 ? '+' : ''}${g} dB`;
-      if (eqFilters[i]) eqFilters[i].gain.value = g;
-    });
+    sl.addEventListener('input', () => { setEq(Number(sl.dataset.eq), Number(sl.value)); saveSettings(); });
+  });
+
+  // Resume
+  $('#mpRestart').addEventListener('click', () => {
+    hideResume();
+    if (!currentPath) return;
+    void resumeStore.forget(currentPath);
+    void seekToSec(0);
+  });
+  $('#mpResumeClose').addEventListener('click', hideResume);
+  $('#mpResumeOn').addEventListener('change', (e) => {
+    const on = (e.target as HTMLInputElement).checked;
+    resumeStore.setOn(on).then(() => showToast(on ? 'Les vidéos reprendront où vous les avez laissées.' : 'Reprise désactivée : plus aucune position n’est enregistrée.'))
+      .catch((err) => showToast('Réglage non enregistré : ' + String(err)));
+  });
+  $('#mpResumeClear').addEventListener('click', () => {
+    resumeStore.clear().then(() => { hideResume(); showToast('Toutes les positions ont été effacées.'); }).catch((err) => showToast('Effacement impossible : ' + String(err)));
+  });
+  resumeStore.isOn().then((on) => { $<HTMLInputElement>('#mpResumeOn').checked = on; }).catch(() => {});
+
+  // Tracks of the file
+  $('#mpAudTrack').addEventListener('change', async (e) => {
+    if (!currentPath) return;
+    const at = getCurrentTimeSec();
+    audioTrack = Number((e.target as HTMLSelectElement).value) || 0;
+    await startLiveStream(naturalMode === 'full' || playbackMode === 'full' ? 'full' : 'audio', at);
+  });
+  $('#mpSubTrack').addEventListener('change', async (e) => {
+    const sel = e.target as HTMLSelectElement;
+    if (!sel.value) { cues = []; return; }
+    if (!currentPath) return;
+    const seq = openSeq;
+    const asked = sel.value;
+    showToast('Lecture des sous-titres de la vidéo… (plus long pour un gros fichier)');
+    try {
+      const found = parseSrtOrVtt(await videoTools.extractSubtitle(currentPath, Number(asked)));
+      if (seq !== openSeq || sel.value !== asked) return;
+      if (!found.length) throw 'cette piste ne contient aucune réplique lisible.';
+      cues = found;
+      subEnabled = true;
+      $<HTMLInputElement>('#mpSubToggle').checked = true;
+      showToast(`Sous-titres affichés (${found.length} répliques).`);
+    } catch (err) {
+      if (seq !== openSeq) return;
+      sel.value = '';
+      showToast('Sous-titres non lus : ' + String(err));
+    }
   });
 
   /** Draws the current frame as displayed: colours, rotation and mirror included. */
@@ -1080,7 +1307,7 @@ export function mountMediaPlayer(
   $('#mpPipBtn').addEventListener('click', async () => {
     try {
       if (document.pictureInPictureElement) await document.exitPictureInPicture();
-      else if (video.requestPictureInPicture) await video.requestPictureInPicture();
+      else if (player().requestPictureInPicture) await player().requestPictureInPicture();
     } catch { showToast('Mini-lecteur indisponible pour ce média.'); }
   });
   $('#mpFullBtn').addEventListener('click', () => {
@@ -1094,11 +1321,19 @@ export function mountMediaPlayer(
     if (!root.classList.contains('active')) return;
     if (e.target instanceof HTMLElement && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
     if (e.code === 'Space') { e.preventDefault(); togglePlay(); }
-    else if (e.key === 'ArrowRight') { e.preventDefault(); if (video.src) seekToSec(getCurrentTimeSec() + 5); }
-    else if (e.key === 'ArrowLeft') { e.preventDefault(); if (video.src) seekToSec(getCurrentTimeSec() - 5); }
+    else if (e.key === 'ArrowRight') { e.preventDefault(); if (player().src) seekToSec(getCurrentTimeSec() + 5); }
+    else if (e.key === 'ArrowLeft') { e.preventDefault(); if (player().src) seekToSec(getCurrentTimeSec() - 5); }
+    else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      setVolumePct(Number($<HTMLInputElement>('#mpVol').value) + (e.key === 'ArrowUp' ? 5 : -5));
+      saveSettings();
+    }
+    else if ((e.key === 'm' || e.key === 'M') && !e.ctrlKey && !e.metaKey) { $('#mpMuteBtn').click(); }
     else if (e.key === 'f' || e.key === 'F') { $('#mpFullBtn').click(); }
     else if (e.key === 'e' || e.key === 'E') { $('#mpFrameBtn').click(); }
   });
+
+  void loadSettings();
 
   return { openMediaPath: (p, refreshFolder = true, startAtSec = 0) => openMediaPath(p, refreshFolder, startAtSec) };
 }

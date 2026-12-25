@@ -1,4 +1,5 @@
 import { CloudDrive, CloudEntry, rustApi } from '../api/tauriBridge';
+import { fmtDate, isCancel, job } from './archiveUi';
 
 const esc = (s: unknown) =>
   String(s ?? '').replace(/[&<>"']/g, (m) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m] || m));
@@ -33,7 +34,7 @@ interface CustomCloudFolder {
 
 export function mountCloudDrive(
   root: HTMLElement,
-  opts: { showToast: (m: string) => void; openPath: (p: string) => Promise<void> }
+  opts: { showToast: (m: string) => void; openPath: (p: string) => Promise<void>; /** Explorer of the suite, where files can be copied, renamed and deleted. */ openInExplorer?: (p: string) => unknown }
 ) {
   const { showToast, openPath } = opts;
   let detectedDrives: CloudDrive[] = [];
@@ -43,10 +44,15 @@ export function mountCloudDrive(
   let currentDir = '';
   let entries: CloudEntry[] = [];
   let searchQ = '';
+  /** Why the folder could not be read. */
+  let readError = '', drivesError = '';
+  /** Results of a search in the folders below. */
+  let results: { query: string; more: boolean } | null = null;
+  let turn = 0;
 
   async function loadAllDrives() {
     const [d, custom] = await Promise.all([
-      rustApi.cloudListDrives().catch(() => []),
+      rustApi.cloudListDrives().then((x) => { drivesError = ''; return x; }).catch((e) => { drivesError = String(e); return []; }),
       rustApi.storeGet<CustomCloudFolder[]>('cloud_custom_folders', []).catch(() => [])
     ]);
     detectedDrives = d || [];
@@ -59,19 +65,37 @@ export function mountCloudDrive(
         await openDir(first.path);
         return;
       }
-    }
-    render();
+      render();
+    } else await openDir(currentDir);
   }
 
   async function openDir(dirPath: string) {
-    currentDir = dirPath;
+    const t = ++turn;
+    let list: CloudEntry[] = [], error = '';
     try {
-      entries = await rustApi.cloudListDir(dirPath);
+      list = await rustApi.cloudListDir(dirPath);
     } catch (e) {
-      entries = [];
-      showToast(String(e));
+      error = String(e);
     }
+    // Another folder was opened meanwhile.
+    if (t !== turn) return;
+    [currentDir, entries, readError, results] = [dirPath, list, error, null];
     render();
+  }
+
+  async function searchBelow() {
+    const query = searchQ.trim(), dir = currentDir;
+    if (!query) return;
+    try {
+      const r = await job<{ entries: { name: string; path: string; dir: boolean; size: number; mtime: number | null }[]; more: boolean }>('Recherche', 'exp_search', { path: dir, query, hidden: false });
+      if (dir !== currentDir) return;
+      entries = r.entries.map((e) => ({ name: e.name, path: e.path, isDir: e.dir, size: e.size, ext: e.dir ? '' : (/\.([^.]+)$/.exec(e.name)?.[1] || '').toLowerCase(), modified: fmtDate(e.mtime) }) as CloudEntry);
+      results = { query, more: r.more };
+      searchQ = '';
+      render();
+    } catch (e) {
+      if (!isCancel(e)) showToast(String(e));
+    }
   }
 
   function parentDirOf(p: string): string {
@@ -120,6 +144,7 @@ export function mountCloudDrive(
                 <button type="button" class="t-btn t-btn-sm t-btn-danger" data-cl-rm="${esc(c.id)}" title="Retirer">✕</button>
               </div>
             `).join('')}
+            ${drivesError ? `<p style="margin:0;font-size:0.8rem;">Les clouds de ce PC n’ont pas pu être cherchés : ${esc(drivesError)}</p>` : ''}
           </div>
 
           <button type="button" class="t-btn t-btn-primary" id="clAddCustomBtn" style="margin-top:auto;">+ Lier un dossier Cloud / Réseau</button>
@@ -144,13 +169,16 @@ export function mountCloudDrive(
                 <span class="t-muted t-mono" style="font-size:0.74rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(currentDir)}</span>
               </div>
               <div class="t-row">
-                <input class="t-input" id="clSearch" value="${esc(searchQ)}" placeholder="🔍 Filtrer…" style="width:180px;padding:5px 9px;font-size:0.8rem;" />
-                <button type="button" class="t-btn t-btn-sm" id="clOpenWinBtn" title="Ouvrir dans l’explorateur de fichiers">📁 Dossier</button>
+                <input class="t-input" id="clSearch" value="${esc(searchQ)}" placeholder="Filtrer, Entrée : sous-dossiers" title="Entrée cherche aussi dans les sous-dossiers" aria-label="Filtrer" style="width:220px;padding:5px 9px;font-size:0.8rem;" />
+                ${opts.openInExplorer ? '<button type="button" class="t-btn t-btn-sm" id="clExplorerBtn" title="Copier, renommer, supprimer">Gérer les fichiers</button>' : ''}
+                <button type="button" class="t-btn t-btn-sm" id="clOpenWinBtn" title="Ouvrir ce dossier dans Windows">Dossier</button>
               </div>
             </div>
 
             <div style="flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:4px;">
-              ${!filtered.length ? '<p class="t-muted" style="padding:16px;">Ce dossier est vide.</p>' : filtered.map((e) => `
+              ${results ? `<div class="t-row" style="padding:4px 8px;"><span class="t-muted">${entries.length} résultat${entries.length > 1 ? 's' : ''} pour « ${esc(results.query)} »${results.more ? ', les premiers seulement' : ''}</span><button type="button" class="t-btn t-btn-sm" id="clEndSearch">Revenir au dossier</button></div>` : ''}
+              ${readError ? `<div style="padding:16px;" role="alert"><strong>Ce dossier n’a pas pu être lu.</strong><p class="t-muted">${esc(readError)}</p><p class="t-muted">Vérifiez que le disque est branché ou que le programme du cloud est connecté.</p><button type="button" class="t-btn t-btn-sm" id="clRetry">Réessayer</button></div>`
+                : !filtered.length ? `<p class="t-muted" style="padding:16px;">${results || searchQ ? 'Aucun fichier trouvé.' : 'Ce dossier est vide.'}</p>` : filtered.map((e) => `
                 <div class="ps-layer-row" data-cl-item="${esc(e.path)}" data-cl-dir="${e.isDir ? '1' : '0'}" style="padding:8px 11px;">
                   <span style="font-size:1.15rem;">${iconForEntry(e)}</span>
                   <span style="flex:1;font-weight:${e.isDir ? '700' : '500'};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(e.name)}</span>
@@ -209,7 +237,11 @@ export function mountCloudDrive(
     });
 
     root.querySelector('#clUpBtn')?.addEventListener('click', () => openDir(parentDirOf(currentDir)));
-    root.querySelector('#clOpenWinBtn')?.addEventListener('click', () => { if (currentDir) rustApi.showItemInFolder(currentDir); });
+    root.querySelector('#clOpenWinBtn')?.addEventListener('click', () => { if (currentDir) rustApi.photoOpenFolder(currentDir).catch((e) => showToast(String(e))); });
+    root.querySelector('#clExplorerBtn')?.addEventListener('click', () => void opts.openInExplorer?.(currentDir));
+    root.querySelector('#clRetry')?.addEventListener('click', () => void openDir(currentDir));
+    root.querySelector('#clEndSearch')?.addEventListener('click', () => void openDir(currentDir));
+    root.querySelector('#clSearch')?.addEventListener('keydown', (e) => { if ((e as KeyboardEvent).key === 'Enter') void searchBelow(); });
     root.querySelector('#clSearch')?.addEventListener('input', (e) => {
       searchQ = (e.target as HTMLInputElement).value;
       render();

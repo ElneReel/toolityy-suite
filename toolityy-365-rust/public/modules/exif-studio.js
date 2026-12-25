@@ -1495,7 +1495,135 @@
     return { ...info, ...parsed, meta, ai };
   }
 
+  // =========================================================================
+  // 8b. POSITION ONLY - the file keeps its size, its picture and everything else
+  // =========================================================================
+  // Returns true when a position was found in this TIFF block, and removes it in place.
+  function wipeTiffGps(b) {
+    if (b.length < 14 || (b[0] !== 0x49 && b[0] !== 0x4D)) return false;
+    const le = b[0] === 0x49;
+    const set16 = (o, v) => { b[o] = le ? v & 255 : v >> 8; b[o + 1] = le ? v >> 8 : v & 255; };
+    const ifd = readU32(b, 4, le);
+    if (ifd + 2 > b.length) return false;
+    const count = readU16(b, ifd, le), end = ifd + 2 + count * 12;
+    if (end > b.length) return false;
+    const SIZE = [0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8];
+    for (let i = 0; i < count; i++) {
+      const e = ifd + 2 + i * 12;
+      if (readU16(b, e, le) !== 0x8825) continue;
+      const gps = readU32(b, e + 8, le);
+      if (gps + 2 <= b.length) {
+        const n = readU16(b, gps, le);
+        for (let k = 0; k < n && gps + 14 + k * 12 <= b.length; k++) {
+          const g = gps + 2 + k * 12, size = (SIZE[readU16(b, g + 2, le)] || 1) * readU32(b, g + 4, le), at = readU32(b, g + 8, le);
+          if (size > 4 && at + size <= b.length) b.fill(0, at, at + size);
+        }
+        b.fill(0, gps, Math.min(b.length, gps + 2 + n * 12 + 4));
+      }
+      // The entry leaves the list; what follows it moves up.
+      const tail = end + 4 <= b.length ? end + 4 : end;
+      b.copyWithin(e, e + 12, tail);
+      b.fill(0, tail - 12, tail);
+      set16(ifd, count - 1);
+      return true;
+    }
+    return false;
+  }
+
+  // XMP repeats the position as text: blanked with spaces, so that no length changes.
+  function wipeXmpGps(b) {
+    const s = tdLatin1.decode(b);
+    let found = false;
+    for (const re of [/\s[\w-]+:GPS\w+\s*=\s*("[^"]*"|'[^']*')/g, /<([\w-]+:GPS\w+)\b[^>]*?(\/>|>[^]*?<\/\1\s*>)/g]) {
+      for (const m of s.matchAll(re)) { b.fill(0x20, m.index, m.index + m[0].length); found = true; }
+    }
+    return found;
+  }
+
+  const NO_GPS = 'aucune position GPS dans ce fichier, rien à enregistrer';
+  function removeGpsOnly(src, info) {
+    const u8 = src.slice();
+    let found = false;
+    const part = (a, b) => u8.subarray(a, b);
+    if (info.kind === 'jpeg') {
+      const { segs, trailing } = jpegSegments(u8);
+      // Phones add other pictures after the first one, each with its own EXIF.
+      for (let at = u8.length - trailing; trailing && at + 6 < u8.length; at++) {
+        at = u8.indexOf(0x45, at);
+        if (at < 0) break;
+        if (startsWithText(u8, at, 'Exif\0\0')) found = wipeTiffGps(part(at + 6, Math.min(u8.length, at + 6 + 65527))) || found;
+      }
+      for (const s of segs) {
+        if (s.marker !== 0xE1) continue;
+        found = (startsWithText(u8, s.dataStart, 'Exif\0\0') ? wipeTiffGps(part(s.dataStart + 6, s.end)) : wipeXmpGps(part(s.dataStart, s.end))) || found;
+      }
+    } else if (info.kind === 'png') {
+      for (let off = 8; off + 12 <= u8.length;) {
+        const len = readU32(u8, off, false), type = readFourCC(u8, off + 4), end = off + 12 + len;
+        if (end > u8.length) break;
+        const data = part(off + 8, off + 8 + len);
+        if (type === 'eXIf' ? wipeTiffGps(data) : type === 'iTXt' && wipeXmpGps(data)) {
+          found = true;
+          u8.set(u32be(crc32(part(off + 4, off + 8 + len))), off + 8 + len);
+        }
+        off = end;
+      }
+    } else if (info.kind === 'webp') {
+      for (let off = 12; off + 8 <= u8.length;) {
+        const id = readFourCC(u8, off), size = readU32(u8, off + 4, true);
+        const data = part(off + 8, Math.min(u8.length, off + 8 + size));
+        if (id === 'EXIF') found = wipeTiffGps(startsWithText(data, 0, 'Exif\0\0') ? data.subarray(6) : data) || found;
+        else if (id === 'XMP ') found = wipeXmpGps(data) || found;
+        off += 8 + size + (size % 2);
+      }
+    } else if (info.kind === 'heif') {
+      const box = heifMetaBox(u8);
+      const { infos, locs } = box ? readHeifItems(u8, box) : { infos: [], locs: [] };
+      for (const it of infos.filter((x) => x.priv)) {
+        const loc = locs.find((l) => l.id === it.id);
+        if (!loc || loc.extents.length !== 1) continue;
+        const [a, n] = loc.extents[0], data = part(a, a + n);
+        if (it.type === 'Exif' && n > 8) found = wipeTiffGps(data.subarray(4 + readU32(data, 0, false))) || found;
+        else if (it.type === 'mime') found = wipeXmpGps(data) || found;
+      }
+    } else if (info.kind === 'mp4') {
+      // Boxes holding a position become unused space of the same size.
+      const walk = (a, b) => {
+        for (const x of iterBoxes(u8, a, b)) {
+          if (x.type === '\xA9xyz' || x.type === 'loci') { u8.set(fourCC('free'), x.start + 4); u8.fill(0, x.dataStart, x.end); found = true; }
+          else if (['moov', 'udta', 'trak'].includes(x.type)) walk(x.dataStart, x.end);
+          else if (x.type === 'meta') {
+            const skip = readFourCC(u8, x.dataStart + 4) === 'hdlr' ? 0 : 4;
+            const inner = iterBoxes(u8, x.dataStart + skip, x.end), keys = inner.find((k) => k.type === 'keys'), list = inner.find((k) => k.type === 'ilst');
+            if (!keys || !list) { walk(x.dataStart + skip, x.end); continue; }
+            // iPhone: numbered values, whose names are in a separate list.
+            const names = [];
+            for (let o = keys.dataStart + 8; o + 8 <= keys.end;) {
+              const n = readU32(u8, o, false);
+              if (n < 8 || o + n > keys.end) break;
+              names.push(tdLatin1.decode(u8.subarray(o + 8, o + n)));
+              o += n;
+            }
+            for (const item of iterBoxes(u8, list.dataStart, list.end)) {
+              if (!/\.location\./.test(names[readU32(u8, item.start + 4, false) - 1] || '')) continue;
+              for (const d of iterBoxes(u8, item.dataStart, item.end)) if (d.type === 'data') { u8.fill(0x20, d.dataStart + 8, d.end); found = true; }
+            }
+          } else if (x.type === 'ilst') walk(x.dataStart, x.end);
+        }
+      };
+      walk(0, u8.length);
+    } else throw new Error('ce format ne contient pas de position GPS');
+    const left = inspectFileBytes(u8, `x.${info.ext}`, info.mime);
+    const track = left.extras.some((x) => /GPS/.test(x));
+    if (left.meta.gpsLat || left.meta.gpsLon || track) throw new Error('la position ne peut pas être retirée seule de ce fichier : utilisez « Tout effacer »');
+    if (!found) throw new Error(NO_GPS);
+    return u8;
+  }
+
+  const canEdit = (info) => !!info && ['jpeg', 'png', 'webp', 'mp3', 'wav', 'mp4'].includes(info.kind);
+
   function transformFileBytes(u8, info, mode, newMeta, coverOpt) {
+    if (mode === 'gps') return removeGpsOnly(u8, info);
     if (newMeta && newMeta.date && info.kind !== 'mp4') newMeta = { ...newMeta, date: normalizeDate(newMeta.date) || newMeta.date };
     if (info.kind === 'jpeg') return processJpeg(u8, mode, newMeta);
     if (info.kind === 'png') return processPng(u8, mode, newMeta);
@@ -1563,7 +1691,8 @@
                 <span>Renommer aussi les photos et vidéos : leur nom peut révéler la date ou le logiciel</span>
               </label>
               <button type="button" class="btn btn-primary" id="exCleanEachBtn" style="flex:1;">⬇️ Tout effacer (fichiers un par un)</button>
-              <button type="button" class="btn btn-secondary" id="exCleanZipBtn" style="flex:1;display:none;">📦 Tout effacer en .ZIP</button>
+              <button type="button" class="btn btn-secondary" id="exWipeGpsBtn" style="flex:1;" title="L’image et les autres informations ne changent pas">📍 Effacer GPS seul</button>
+          <button type="button" class="btn btn-secondary" id="exCleanZipBtn" style="flex:1;display:none;">📦 Tout effacer en .ZIP</button>
               <div style="flex:1 1 100%;font-size:0.78rem;color:var(--text-muted);">Sont effacés : EXIF, GPS, XMP, IPTC, étiquettes IA, signature C2PA et prompt. Un filigrane invisible mêlé aux pixels (SynthID par exemple) n’est pas une métadonnée : il n’est ni détecté ni retiré.</div>
             </div>
           </div>
@@ -1582,12 +1711,12 @@
             </div>
 
             <!-- EDIT PANEL (Visible in Edit Mode) -->
-            <div id="exEditForm" style="display:none;padding:16px;border-radius:12px;border:1px solid var(--border);background:var(--bg-card);">
+            <div id="exNoEdit" style="display:none;padding:14px;border-radius:12px;border:1px solid var(--border);font-size:0.86rem;">Les informations de ce format ne peuvent pas être modifiées. Vous pouvez les effacer, ou n’effacer que la position GPS, avec le mode Effacer.</div>
+          <div id="exEditForm" style="display:none;padding:16px;border-radius:12px;border:1px solid var(--border);background:var(--bg-card);">
               <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
                 <strong style="font-size:0.94rem;">✏️ Éditeur complet des métadonnées</strong>
                 <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                  <button type="button" class="btn btn-sm" id="exWipeGpsBtn">📍 Effacer GPS seul</button>
-                  <button type="button" class="btn btn-sm" id="exBlankFieldsBtn">🗑 Vider tous les champs</button>
+                        <button type="button" class="btn btn-sm" id="exBlankFieldsBtn">🗑 Vider tous les champs</button>
                 </div>
               </div>
               <div style="font-size:0.78rem;color:var(--text-muted);background:var(--bg-soft);border:1px solid var(--border);border-radius:8px;padding:7px 10px;margin-bottom:12px;">
@@ -1648,6 +1777,11 @@
     `;
 
     let mode = 'clean'; // 'clean' | 'edit'
+    const showEditForm = () => {
+      const it = getActive(), on = mode === 'edit' && !!it;
+      $('#exEditForm', root).style.display = on && canEdit(it.info) ? 'block' : 'none';
+      $('#exNoEdit', root).style.display = on && !canEdit(it.info) ? 'block' : 'none';
+    };
     let items = []; // { id, file, bytes, info, editedMeta, customCover, removeCover, previewUrl }
     let activeId = null;
 
@@ -1666,7 +1800,7 @@
       bClean.className = mode === 'clean' ? 'btn btn-primary' : 'btn btn-secondary';
       bEdit.className = mode === 'edit' ? 'btn btn-primary' : 'btn btn-secondary';
       $('#exCleanActions', root).style.display = mode === 'clean' ? 'flex' : 'none';
-      $('#exEditForm', root).style.display = (mode === 'edit' && items.length) ? 'block' : 'none';
+      showEditForm();
       if (mode === 'edit' && getActive()) loadFormFromItem(getActive());
     }
 
@@ -1693,6 +1827,7 @@
     }
 
     function loadFormFromItem(it) {
+      showEditForm();
       const m = it.editedMeta;
       $('#exFTitle', root).value = m.title || '';
       $('#exFArtist', root).value = m.artist || '';
@@ -1740,13 +1875,7 @@
       });
     });
 
-    $('#exWipeGpsBtn', root).addEventListener('click', () => {
-      $('#exFGpsLat', root).value = '';
-      $('#exFGpsLon', root).value = '';
-      const cur = getActive();
-      if (cur) cur.editedMeta = readFormMeta();
-      showToast('Coordonnées GPS effacées du formulaire.');
-    });
+    $('#exWipeGpsBtn', root).addEventListener('click', () => exportBatch('gps', null, false));
 
     $('#exBlankFieldsBtn', root).addEventListener('click', () => {
       const cur = getActive();
@@ -1852,7 +1981,7 @@
         return;
       }
       $('#exifWork', root).style.display = 'block';
-      $('#exEditForm', root).style.display = mode === 'edit' ? 'block' : 'none';
+      showEditForm();
       $('#exCleanZipBtn', root).style.display = items.length > 1 ? 'inline-flex' : 'none';
       $('#exSaveAllBtn', root).style.display = items.length > 1 ? 'inline-flex' : 'none';
       $('#exSaveAllEachBtn', root).style.display = items.length > 1 ? 'inline-flex' : 'none';
@@ -1921,7 +2050,7 @@
           throw new Error('des informations n’ont pas pu être effacées, fichier non enregistré');
         }
       }
-      const suffix = useMode === 'clean' ? 'clean' : 'edited';
+      const suffix = useMode === 'clean' ? 'clean' : useMode === 'gps' ? 'sans-gps' : 'edited';
       const neutral = useMode === 'clean' && it.info.group !== 'audio' && $('#exNeutralName', root).checked;
       const dot = it.file.name.lastIndexOf('.');
       const base = dot > 0 ? it.file.name.slice(0, dot) : it.file.name;
@@ -1954,13 +2083,32 @@
         return showToast(`${it.file.name} : ${err.message || 'traitement impossible'}.`);
       }
       incrementProcessed(1);
-      showToast(useMode === 'clean' ? 'Fichier nettoyé et vérifié : plus aucune métadonnée détectée.' : 'Métadonnées modifiées et enregistrées !');
+      showToast(useMode === 'clean' ? 'Fichier nettoyé et vérifié : plus aucune métadonnée détectée.' : useMode === 'gps' ? 'Position GPS retirée et vérifiée. Les autres informations sont gardées.' : 'Métadonnées modifiées et enregistrées !');
+    }
+
+    // Desktop app: one question for the whole batch, then every file goes to that folder.
+    const desktop = window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke;
+    const toBase64 = (u8) => {
+      let s = '';
+      for (let i = 0; i < u8.length; i += 30000) s += btoa(String.fromCharCode(...u8.subarray(i, i + 30000)));
+      return s;
+    };
+    async function writeNew(folder, name, bytes) {
+      const sep = folder.includes('\\') ? '\\' : '/', dir = folder.replace(/[\\/]+$/, '');
+      const dot = name.lastIndexOf('.'), stem = dot > 0 ? name.slice(0, dot) : name, ext = dot > 0 ? name.slice(dot) : '';
+      for (let k = 1; ; k++) {
+        const path = `${dir}${sep}${k > 1 ? `${stem} (${k})` : stem}${ext}`;
+        // Never over a file that is already there.
+        let there = true;
+        try { await desktop('fs_hash_file', { filePath: path }); } catch { there = false; }
+        if (!there) return desktop('fs_write_base64', { filePath: path, base64Data: toBase64(bytes) });
+      }
     }
 
     let batchRunning = false;
     async function exportBatch(useMode, sharedMeta, asZip) {
       if (batchRunning) return;
-      const valid = items.filter((x) => x.info.kind !== 'unsupported');
+      const valid = items.filter((x) => (useMode === 'edit' ? canEdit(x.info) : x.info.kind !== 'unsupported'));
       if (!valid.length) return showToast('Aucun fichier pris en charge.');
       const problem = sharedMeta && metaProblem(sharedMeta);
       if (problem) return showToast(problem);
@@ -1973,7 +2121,13 @@
       try {
         // The desktop app makes this box asynchronous.
         if (sharedMeta && !(await window.confirm(`Les champs du formulaire (titre, date, piste… vides compris) remplaceront ceux des ${valid.length} fichiers. Continuer ?`))) return;
+        let folder = null;
+        if (desktop && !asZip) {
+          folder = await desktop('plugin:dialog|open', { options: { title: 'Dossier où enregistrer les fichiers', directory: true, multiple: false } });
+          if (typeof folder !== 'string' || !folder) return;
+        }
         const failed = [];
+        let without = 0;
         const used = new Set();
         const zip = asZip ? new window.JSZip() : null;
         let done = 0;
@@ -1982,6 +2136,7 @@
           try {
             res = await buildOutputForItem(it, useMode, sharedMeta);
           } catch (err) {
+            if (err.message === NO_GPS) { without++; continue; }
             console.error(err);
             failed.push(it.file.name);
             continue;
@@ -1992,6 +2147,14 @@
             for (let k = 2; used.has(name.toLowerCase()); k++) name = res.fileName.replace(/(\.[^.]*)$/, ` (${k})$1`);
             used.add(name.toLowerCase());
             zip.file(name, res.bytes);
+          } else if (folder) {
+            try {
+              await writeNew(folder, res.fileName, res.bytes);
+            } catch (err) {
+              console.error(err);
+              failed.push(it.file.name);
+              continue;
+            }
           } else if (await downloadBlob(new Blob([res.bytes], { type: res.mime }), res.fileName) === false) {
             break; // cancelled: do not open the dialog again for each remaining file
           }
@@ -2003,8 +2166,8 @@
           if (await downloadBlob(zipBlob, name) === false) return;
         }
         if (done) incrementProcessed(done);
-        const rest = failed.length ? ` Échec : ${failed.slice(0, 3).join(', ')}${failed.length > 3 ? '…' : ''}.` : '';
-        showToast(`${done} fichier(s) sur ${valid.length} ${useMode === 'clean' ? 'nettoyé(s)' : 'modifié(s)'} et enregistré(s).${rest}`);
+        const rest = (without ? ` ${without} fichier(s) sans position, non recopié(s).` : '') + (failed.length ? ` Échec : ${failed.slice(0, 3).join(', ')}${failed.length > 3 ? '…' : ''}.` : '');
+        showToast(`${done} fichier(s) sur ${valid.length} ${useMode === 'clean' ? 'nettoyé(s)' : useMode === 'gps' ? 'sans position GPS' : 'modifié(s)'} et enregistré(s).${rest}`);
       } catch (err) {
         console.error(err);
         showToast('Traitement du lot impossible (fichiers trop volumineux ?).');
@@ -2073,5 +2236,19 @@
 
     bindDropzone($('#exifDrop', root), $('#exifInput', root), addFiles);
     setMode('clean');
+
+    // Photo sent by the photo app: waiting when this page opens, or announced later.
+    function takeSentPhoto() {
+      const sent = window.__TOOLITYY_PHOTO__;
+      if (!sent || sent.tab !== 'exif') return;
+      window.__TOOLITYY_PHOTO__ = null;
+      setMode(sent.mode === 'edit' ? 'edit' : 'clean');
+      items.forEach((it) => { if (it.previewUrl) URL.revokeObjectURL(it.previewUrl); });
+      items = [];
+      activeId = null;
+      addFiles([sent.file]);
+    }
+    window.addEventListener('toolityy:photo', takeSentPhoto);
+    takeSentPhoto();
   };
 })();

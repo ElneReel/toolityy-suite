@@ -1,6 +1,6 @@
 import {
-  CareCategory, CareReport, FoundFile, ImagePreflight, ImageResult, InstalledProgram, JobKind, JobStatus,
-  RecoverResult, RegistryIssue, ScanResult, StartupItem, rustApi
+  CareCategory, CareReport, FoundFile, ImageLeftOut, ImagePreflight, ImageResult, InstalledProgram, JobKind, JobStatus,
+  LeftOutItem, PreviewResult, RecoverResult, RegistryIssue, ScanResult, StartupItem, rustApi
 } from '../api/tauriBridge';
 
 type Toast = (msg: string) => void;
@@ -262,7 +262,14 @@ export function mountCleaner(pane: HTMLElement, showToast: Toast) {
   }
 
   function viewRegistry(body: HTMLElement) {
-    const KIND: Record<string, string> = { run: 'Démarrage', apppath: 'Raccourci d’application', uninstall: 'Programme désinstallé', muicache: 'Nom mémorisé' };
+    // Ticked only when Windows writes the entry again by itself, or nothing can need it.
+    const KIND: Record<string, [string, boolean, string]> = {
+      muicache: ['Nom mémorisé', true, 'Sans risque : Windows le recrée au besoin.'],
+      apppath: ['Raccourci d’application', true, 'Sans risque : il mène à un programme absent.'],
+      run: ['Démarrage', false, 'À vérifier : le programme est peut-être sur un disque débranché.'],
+      uninstall: ['Programme désinstallé', false, 'À vérifier : le programme disparaîtra de la liste de Windows, même s’il en reste une partie.']
+    };
+    const kindOf = (k: string): [string, boolean, string] => KIND[k] || [k, false, 'À vérifier.'];
     body.innerHTML = `
       <div class="t-card">
         <div class="t-between" style="gap:10px;flex-wrap:wrap;">
@@ -278,7 +285,7 @@ export function mountCleaner(pane: HTMLElement, showToast: Toast) {
       catch (e) { l.textContent = `Lecture impossible : ${errText(e)}`; return; }
       l.innerHTML = !issues.length ? '<p>Aucun reste trouvé.</p>' : `
         <div style="max-height:46vh;overflow-y:auto;">${issues.map((i, n) => `
-          <label style="display:flex;gap:9px;padding:6px 0;border-top:1px solid var(--t-border);"><input type="checkbox" data-n="${n}" checked /><span style="min-width:0;word-break:break-all;">${esc(KIND[i.kind] || i.kind)}<span class="t-muted" style="display:block;font-size:0.75rem;">${esc(i.missing)}</span></span></label>`).join('')}</div>
+          <label style="display:flex;gap:9px;padding:6px 0;border-top:1px solid var(--t-border);"><input type="checkbox" data-n="${n}" ${kindOf(i.kind)[1] ? 'checked' : ''} /><span style="min-width:0;word-break:break-word;">${esc(kindOf(i.kind)[0])}<span class="t-muted" style="display:block;font-size:0.75rem;">Fichier absent : ${esc(i.missing)}<br>${esc(kindOf(i.kind)[2])}</span></span></label>`).join('')}</div>
         <button type="button" class="t-btn t-btn-danger" data-fix style="margin-top:10px;">Sauvegarder puis supprimer</button>`;
       l.querySelector('[data-fix]')?.addEventListener('click', async () => {
         const chosen = Array.from(l.querySelectorAll<HTMLInputElement>('[data-n]:checked'), (x) => issues[Number(x.dataset.n)]);
@@ -362,13 +369,14 @@ export async function mountRecovery(pane: HTMLElement, showToast: Toast) {
         </div>
         ${r.partialTable ? '<p class="t-muted">Le catalogue de ce disque est morcelé : la liste est incomplète. Essayez aussi l’analyse approfondie.</p>' : ''}
         <div data-l style="max-height:48vh;overflow-y:auto;"></div>
-        <div class="t-between" style="gap:10px;flex-wrap:wrap;margin-top:10px;"><button type="button" class="t-btn t-btn-sm" data-all>Sélectionner les fichiers affichés</button><div class="t-row"><span data-s></span><button type="button" class="t-btn t-btn-primary" data-r disabled>Récupérer vers…</button></div></div>
+        <div class="t-between" style="gap:10px;flex-wrap:wrap;margin-top:10px;"><button type="button" class="t-btn t-btn-sm" data-all>Sélectionner les fichiers affichés</button><div class="t-row" style="flex-wrap:wrap;"><span data-s></span><button type="button" class="t-btn" data-v disabled title="Images et textes, 12 fichiers au plus">Aperçu</button><button type="button" class="t-btn t-btn-primary" data-r disabled>Récupérer vers…</button></div></div>
+        ${r.items.some((f) => f.folder) ? '<label style="display:flex;gap:6px;align-items:center;margin-top:8px;"><input type="checkbox" data-k checked /> Recréer les dossiers d’origine quand ils sont connus</label>' : ''}
       </div>
       <div data-p style="margin-top:12px;"></div>`;
     const el = <T extends HTMLElement>(s: string) => out.querySelector(s) as T;
     const sum = () => {
       el('[data-s]').textContent = picked.size ? `${picked.size} fichier(s), ${fmtSize([...picked].reduce((a, f) => a + f.size, 0))}` : '';
-      el<HTMLButtonElement>('[data-r]').disabled = !picked.size;
+      el<HTMLButtonElement>('[data-r]').disabled = el<HTMLButtonElement>('[data-v]').disabled = !picked.size;
     };
     const draw = () => {
       const rows = filterFound(r.items, el<HTMLInputElement>('[data-q]').value, el<HTMLInputElement>('[data-h]').checked);
@@ -390,6 +398,17 @@ export async function mountRecovery(pane: HTMLElement, showToast: Toast) {
       sum();
     });
     el('[data-all]').addEventListener('click', () => { shown.filter(isRecoverable).forEach((f) => picked.add(f)); draw(); sum(); });
+    el('[data-v]').addEventListener('click', async () => {
+      const p = el('[data-p]');
+      const busy = (on: boolean) => { go.disabled = on; if (on) el<HTMLButtonElement>('[data-r]').disabled = el<HTMLButtonElement>('[data-v]').disabled = true; else sum(); };
+      busy(true);
+      try {
+        const res = await runJob<PreviewResult>('recover', { volume: r.volume, preview: true, items: [...picked].slice(0, 12) }, progressCard(p));
+        p.innerHTML = `<div class="t-card"><strong>Aperçu${picked.size > 12 ? ' des 12 premiers fichiers' : ''}</strong><div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:12px;margin-top:8px;">${res.previews.map((f) => `
+          <figure style="margin:0;min-width:0;">${f.image ? `<img src="${esc(f.image)}" alt="" style="max-width:100%;max-height:200px;border-radius:6px;" />` : f.text !== undefined ? `<pre style="margin:0;max-height:200px;overflow:auto;white-space:pre-wrap;font-size:0.75rem;">${esc(f.text)}</pre>` : `<span class="t-muted">${esc(f.error)}</span>`}<figcaption style="font-size:0.78rem;word-break:break-word;">${esc(f.name)}</figcaption></figure>`).join('')}</div></div>`;
+      } catch (e) { p.innerHTML = `<div class="t-card">${esc(errText(e))}</div>`; }
+      busy(false);
+    });
     el('[data-r]').addEventListener('click', async () => {
       const dest = await rustApi.pickFolder();
       if (!dest) return;
@@ -399,7 +418,7 @@ export async function mountRecovery(pane: HTMLElement, showToast: Toast) {
       btn.disabled = true;
       go.disabled = true;
       try {
-        const res = await runJob<RecoverResult>('recover', { volume: r.volume, dest, items: [...picked] }, progressCard(p));
+        const res = await runJob<RecoverResult>('recover', { volume: r.volume, dest, items: [...picked], keepFolders: !!el<HTMLInputElement>('[data-k]')?.checked }, progressCard(p));
         p.innerHTML = `<div class="t-card"><strong>${res.recovered} fichier(s) copié(s), ${fmtSize(res.bytes)}</strong><p class="t-muted" style="margin:4px 0;">Ouvrez-les pour vérifier : un fichier copié peut quand même être abîmé.</p>${res.failed.slice(0, 20).map((f) => `<div class="t-muted">${esc(f.name)} : ${esc(f.error)}</div>`).join('')}<button type="button" class="t-btn t-btn-sm" data-o style="margin-top:8px;">Ouvrir le dossier</button></div>`;
         p.querySelector('[data-o]')!.addEventListener('click', () => void rustApi.photoOpenFolder(dest));
       } catch (e) { p.innerHTML = `<div class="t-card">${esc(errText(e))}</div>`; }
@@ -410,6 +429,26 @@ export async function mountRecovery(pane: HTMLElement, showToast: Toast) {
 }
 
 // ----------------------------------------------------------- system image
+
+const leftOutRows = (items: LeftOutItem[]) =>
+  items.map((i) => `<div style="padding:3px 0;word-break:break-all;">${esc(i.path)} <span class="t-muted">${esc(i.reason)}${i.size ? `, ${fmtSize(i.size)}` : ''}</span></div>`).join('');
+
+/** Shows what the image will not contain, and waits for the answer. */
+function confirmLeftOut(host: HTMLElement, r: ImageLeftOut): Promise<boolean> {
+  const n = (x: number) => x.toLocaleString('fr-FR');
+  host.innerHTML = `
+    <div class="t-card">
+      <strong>Ne seront pas dans la copie</strong>
+      ${r.onlineCount ? `<details open><summary>${n(r.onlineCount)} élément(s) OneDrive ou cloud absents de ce PC (${fmtSize(r.onlineBytes)})</summary><div style="max-height:26vh;overflow:auto;font-size:0.8rem;">${leftOutRows(r.online)}${r.onlineCount > r.online.length ? `<p class="t-muted">Et ${n(r.onlineCount - r.online.length)} autres : la liste complète sera dans NON-COPIE.txt.</p>` : ''}</div><p class="t-muted">Pour les inclure : dans l’Explorateur, clic droit, « Toujours conserver sur cet appareil », attendez la fin du téléchargement, puis recommencez.</p></details>` : ''}
+      <details ${r.onlineCount ? '' : 'open'}><summary>${n(r.items.length)} dossier(s) ou fichier(s) du disque</summary><div style="max-height:26vh;overflow:auto;font-size:0.8rem;">${leftOutRows(r.items)}</div></details>
+      ${r.localCount ? `<p>${n(r.localCount)} fichier(s) OneDrive ou cloud présents sur ce PC (${fmtSize(r.localBytes)}) seront copiés dans un dossier à part, à côté de l’image.</p>` : ''}
+      <div class="t-row" style="margin-top:8px;"><button type="button" class="t-btn t-btn-primary" data-yes>Créer l’image</button><button type="button" class="t-btn" data-no>Annuler</button></div>
+    </div>`;
+  return new Promise((ok) => {
+    host.querySelector('[data-yes]')!.addEventListener('click', () => ok(true));
+    host.querySelector('[data-no]')!.addEventListener('click', () => ok(false));
+  });
+}
 
 export async function mountSystemImage(pane: HTMLElement, showToast: Toast) {
   let info: ImagePreflight;
@@ -422,13 +461,13 @@ export async function mountSystemImage(pane: HTMLElement, showToast: Toast) {
       <p class="t-muted" style="margin:0 0 12px;">Crée une image de Windows avec vos comptes, vos réglages et ce que vous choisissez ci-dessous, plus un script pour la réinstaller depuis une clé USB d’installation de Windows. ${esc(info.systemDrive)} contient ${fmtSize(info.used)} ; prévoyez au moins la moitié sur l’autre disque.</p>
       <div style="display:flex;flex-direction:column;gap:9px;">
         <label style="display:flex;gap:9px;"><input type="checkbox" checked disabled /><span>Windows, comptes et réglages</span></label>
-        <label style="display:flex;gap:9px;"><input type="checkbox" data-files checked /><span>Fichiers personnels<span class="t-muted" style="display:block;font-size:0.78rem;">Bureau, Documents, Téléchargements, Images, Musique, Vidéos.</span></span></label>
+        <label style="display:flex;gap:9px;"><input type="checkbox" data-files checked /><span>Fichiers personnels<span class="t-muted" style="display:block;font-size:0.78rem;">Bureau, Documents, Téléchargements, Images, Musique, Vidéos. Les fichiers OneDrive présents sur ce PC sont copiés à côté de l’image ; ceux qui sont seulement en ligne ne sont pas téléchargés.</span></span></label>
         <label style="display:flex;gap:9px;"><input type="checkbox" data-progs checked /><span>Logiciels installés (${info.programFolders.length} dossiers)<span class="t-muted" style="display:block;font-size:0.78rem;">Sans eux, leurs raccourcis et leurs services resteront et afficheront des erreurs : il faudra les réinstaller.</span></span></label>
         ${info.rootFolders.length ? `<details><summary>Autres dossiers de ${esc(info.systemDrive)} (${info.rootFolders.length}, tous gardés)</summary>${info.rootFolders.map((f) => `<label style="display:flex;gap:9px;padding:3px 0;"><input type="checkbox" data-root="${esc(f)}" checked />${esc(f)}</label>`).join('')}</details>` : ''}
         <label style="display:flex;gap:9px;"><input type="checkbox" data-max /><span>Compression maximale (plus petit, nettement plus long)</span></label>
       </div>
-      <p style="margin:12px 0;padding:10px 12px;border-radius:9px;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.3);font-size:0.84rem;">L’image n’est pas chiffrée : quiconque a le disque peut lire vos données. Les dossiers OneDrive n’y sont pas. Restaurer efface entièrement le disque choisi. Prévu pour ce PC ; sur un autre, l’activation et les pilotes peuvent poser problème.</p>
-      ${usable.length ? `<button type="button" class="t-btn t-btn-primary" data-go>Choisir le dossier et créer l’image…</button>` : '<strong>Branchez un disque externe NTFS ou exFAT, puis actualisez.</strong> <button type="button" class="t-btn t-btn-sm" data-again>Actualiser</button>'}
+      <p style="margin:12px 0;padding:10px 12px;border-radius:9px;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.3);font-size:0.84rem;">L’image n’est pas chiffrée : quiconque a le disque peut lire vos données. Restaurer efface entièrement le disque choisi. Prévu pour ce PC ; sur un autre, l’activation et les pilotes peuvent poser problème.</p>
+      ${usable.length ? `<button type="button" class="t-btn t-btn-primary" data-go>Choisir le dossier…</button>` : '<strong>Branchez un disque externe NTFS ou exFAT, puis actualisez.</strong> <button type="button" class="t-btn t-btn-sm" data-again>Actualiser</button>'}
       <div data-p style="margin-top:12px;"></div>
     </div>`;
   pane.querySelector('[data-again]')?.addEventListener('click', () => void mountSystemImage(pane, showToast));
@@ -440,10 +479,17 @@ export async function mountSystemImage(pane: HTMLElement, showToast: Toast) {
     const on = (s: string) => (pane.querySelector(s) as HTMLInputElement).checked;
     const skipRoot = Array.from(pane.querySelectorAll<HTMLInputElement>('[data-root]:not(:checked)'), (i) => i.dataset.root!);
     const p = pane.querySelector('[data-p]') as HTMLElement;
+    const options = { dest, keepFiles: on('[data-files]'), keepPrograms: on('[data-progs]'), skipRoot, maxCompression: on('[data-max]') };
     go.disabled = true;
     try {
-      const r = await runJob<ImageResult>('image', { dest, keepFiles: on('[data-files]'), keepPrograms: on('[data-progs]'), skipRoot, maxCompression: on('[data-max]') }, progressCard(p));
-      p.innerHTML = `<strong>Image créée : ${fmtSize(r.size)}</strong><p class="t-muted" style="word-break:break-all;">${esc(r.folder)}<br>Lisez LISEZMOI.txt pour la restauration, et gardez une copie séparée de vos fichiers importants tant que vous n’avez pas testé.</p>${r.unsureExclusions ? '<p>Des dossiers à exclure ont un nom accentué : vérifiez la taille de l’image, ils ont pu être copiés quand même.</p>' : ''}<button type="button" class="t-btn t-btn-sm" data-o>Ouvrir le dossier</button>`;
+      p.textContent = 'Recherche de ce qui ne sera pas copié…';
+      if (!await confirmLeftOut(p, await rustApi.imageLeftOut(options))) { p.textContent = ''; go.disabled = false; return; }
+      const r = await runJob<ImageResult>('image', options, progressCard(p));
+      const check = r.verified === 'ok' ? '<p><strong>Vérifiée :</strong> l’image a été relue en entier, elle est intacte.</p>'
+        : r.verified === 'damaged' ? `<p style="color:#dc2626;"><strong>Image abîmée, ne comptez pas dessus.</strong> ${esc(r.verifyNote)} Recommencez, de préférence sur un autre disque.</p>`
+          : `<p><strong>Non vérifiée.</strong> ${esc(r.verifyNote)}</p>`;
+      const cloud = r.cloudCopied || r.cloudFailed ? `<p>${r.cloudCopied.toLocaleString('fr-FR')} fichier(s) OneDrive copié(s) dans « Fichiers-cloud ».${r.cloudFailed ? ` <strong>${r.cloudFailed.toLocaleString('fr-FR')} n’ont pas pu l’être :</strong> voir NON-COPIE.txt.` : ''}</p>` : '';
+      p.innerHTML = `<strong>Image créée : ${fmtSize(r.size)}</strong>${check}${cloud}<p class="t-muted" style="word-break:break-all;">${esc(r.folder)}<br>Lisez LISEZMOI.txt pour la restauration, et gardez une copie séparée de vos fichiers importants tant que vous n’avez pas testé.</p>${r.unsureExclusions ? '<p>Des dossiers à exclure ont un nom accentué : vérifiez la taille de l’image, ils ont pu être copiés quand même.</p>' : ''}<button type="button" class="t-btn t-btn-sm" data-o>Ouvrir le dossier</button>`;
       p.querySelector('[data-o]')!.addEventListener('click', () => void rustApi.photoOpenFolder(r.folder));
     } catch (e) { p.textContent = errText(e); }
     go.disabled = false;

@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lecteur réseau</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:Segoe UI,system-ui,sans-serif;background:#090d16;color:#f8fafc}
+[hidden]{display:none!important}
+header{position:sticky;top:0;z-index:10;background:#0b1120;border-bottom:1px solid #1e293b;padding:12px 20px;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+h1{margin:0;font-size:1.15rem;color:#38bdf8}
+input,select{padding:8px 12px;border-radius:9px;border:1px solid #334155;background:#0f172a;color:#fff;font:inherit;font-size:.9rem;max-width:340px}
+#q{flex:1;min-width:180px}
+main{padding:18px 20px;max-width:1400px;margin:0 auto}
+.muted{color:#a3b1c6}.bad{color:#fca5a5}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:14px}
+.card{background:#111827;border:1px solid #1e293b;border-radius:14px;padding:14px;cursor:pointer;display:flex;flex-direction:column;gap:8px;color:inherit;font:inherit;text-align:left}
+.card:hover,.card:focus{border-color:#38bdf8;outline:none}
+.thumb{height:110px;border-radius:10px;background:#1e293b;display:flex;align-items:center;justify-content:center;font-size:1rem;color:#a3b1c6;overflow:hidden}
+.thumb img{width:100%;height:100%;object-fit:cover}
+.title{font-weight:700;font-size:.88rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.meta{font-size:.74rem;color:#a3b1c6;display:flex;justify-content:space-between;gap:8px}
+.meta span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#player{position:fixed;inset:0;background:rgba(0,0,0,.94);z-index:99;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:16px}
+#bar{width:100%;max-width:1100px;display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:10px;flex-wrap:wrap}
+#box{width:100%;display:flex;justify-content:center}
+video,audio,#box img{width:100%;max-width:1100px;max-height:78vh;border-radius:12px;object-fit:contain}
+.btn{padding:8px 13px;border-radius:8px;border:1px solid #334155;background:#1e293b;color:#fff;cursor:pointer;font:inherit;font-weight:600;text-decoration:none;font-size:.84rem}
+#login{max-width:340px;margin:12vh auto;display:flex;flex-direction:column;gap:12px}
+</style>
+</head>
+<body>
+<form id="login" hidden>
+  <h1>Code d’accès</h1>
+  <input id="code" type="password" autocomplete="off" aria-label="Code d’accès">
+  <button class="btn">Entrer</button>
+  <div id="why" class="bad" role="alert"></div>
+</form>
+<div id="app" hidden>
+<header>
+  <h1 id="name"></h1>
+  <input id="q" placeholder="Rechercher…" aria-label="Rechercher">
+  <select id="kind" aria-label="Type"><option value="">Tout</option><option value="video">Vidéos</option><option value="audio">Musiques</option><option value="photo">Photos</option></select>
+  <select id="folder" aria-label="Dossier"></select>
+  <a class="btn" id="m3u" download>Liste pour VLC ou Kodi</a>
+</header>
+<main><div class="grid" id="grid"></div><p id="more" style="text-align:center"><button class="btn">Afficher la suite</button></p></main>
+</div>
+<div id="player" hidden>
+  <div id="bar"><strong id="title"></strong><div><button class="btn" id="compat">La vidéo ne se lit pas ?</button> <a class="btn" id="dl" download>Télécharger</a> <button class="btn" id="close">Fermer</button></div></div>
+  <div id="box"></div>
+</div>
+<script>
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text) e.textContent = text; return e; };
+const size = (n) => n > 1e9 ? (n / 1e9).toFixed(2) + ' Go' : n > 1e6 ? (n / 1e6).toFixed(1) + ' Mo' : Math.round(n / 1024) + ' Ko';
+const STEP = 200, KINDS = { video: 'Vidéo', audio: 'Musique', photo: 'Photo' };
+let lib = { items: [] }, count = STEP, now = null;
+
+async function load() {
+  const r = await fetch('/api/library').catch(() => null);
+  $('login').hidden = !r || r.status !== 401;
+  if (!r || !r.ok) { if (!r) document.body.textContent = 'Le serveur ne répond pas. Est-il toujours démarré sur l’ordinateur ?'; return; }
+  lib = await r.json();
+  document.title = $('name').textContent = lib.name;
+  $('m3u').href = lib.playlist;
+  const all = [...new Set(lib.items.map((i) => i.folder))].sort((a, b) => a.localeCompare(b));
+  $('folder').replaceChildren(new Option('Tous les dossiers', ''), ...all.map((f) => new Option(f, f)));
+  $('app').hidden = false;
+  draw();
+}
+$('login').onsubmit = async (e) => {
+  e.preventDefault();
+  const r = await fetch('/login', { method: 'POST', body: $('code').value }).catch(() => null);
+  $('why').textContent = r ? (r.ok ? '' : await r.text()) : 'Le serveur ne répond pas.';
+  if (r && r.ok) load();
+};
+function draw() {
+  const q = $('q').value.trim().toLowerCase(), k = $('kind').value, f = $('folder').value;
+  const list = lib.items.filter((x) => (!k || x.kind === k) && (!f || x.folder === f || x.folder.startsWith(f + ' / ')) && (!q || x.name.toLowerCase().includes(q)));
+  $('grid').replaceChildren(...list.slice(0, count).map((x) => {
+    const c = el('button', 'card'), t = el('div', 'thumb', x.kind === 'photo' ? '' : KINDS[x.kind]), m = el('div', 'meta'), n = el('div', 'title', x.name);
+    if (x.kind === 'photo') { const i = el('img'); i.loading = 'lazy'; i.alt = ''; i.src = '/media/' + x.id; t.append(i); }
+    n.title = x.name;
+    m.append(el('span', '', x.folder), el('span', '', size(x.size)));
+    c.append(t, n, m);
+    c.onclick = () => play(x, false);
+    return c;
+  }));
+  if (!list.length) $('grid').append(el('p', 'muted', 'Aucun fichier.'));
+  $('more').hidden = list.length <= count;
+}
+function play(x, compat) {
+  now = x;
+  $('title').textContent = x.name;
+  $('dl').href = '/media/' + x.id;
+  $('compat').hidden = x.kind !== 'video' || compat || !lib.compat;
+  const m = el(x.kind === 'photo' ? 'img' : x.kind);
+  if (x.kind !== 'photo') { m.controls = true; m.autoplay = true; m.playsInline = true; }
+  m.src = (compat ? '/transcode/' : '/media/') + x.id;
+  $('box').replaceChildren(m);
+  $('player').hidden = false;
+  $('close').focus();
+}
+function stop() { const m = $('box').firstChild; if (m && m.pause) { m.pause(); m.removeAttribute('src'); m.load(); } $('box').replaceChildren(); $('player').hidden = true; }
+$('compat').onclick = () => { const x = now; stop(); play(x, true); };
+$('close').onclick = stop;
+document.onkeydown = (e) => { if (e.key === 'Escape') stop(); };
+$('q').oninput = $('kind').onchange = $('folder').onchange = () => { count = STEP; draw(); };
+$('more').onclick = () => { count += STEP; draw(); };
+load();
+</script>
+</body>
+</html>

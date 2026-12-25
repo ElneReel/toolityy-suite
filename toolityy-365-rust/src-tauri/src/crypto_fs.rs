@@ -511,6 +511,8 @@ pub struct DupCleanGroup {
 #[derive(Debug, Default, Serialize)]
 pub struct TrashReport {
     pub trashed: Vec<String>,
+    /// Copies on a disk without a recycle bin: nothing was done to them.
+    pub no_bin: Vec<String>,
     pub errors: Vec<TrashError>,
 }
 
@@ -520,9 +522,24 @@ pub struct TrashError {
     pub error: String,
 }
 
+pub enum Trashed {
+    Done,
+    NoBin,
+}
+
+/// Sends a file to the recycle bin, never erases it. Only `permanent`, accepted
+/// by the user, erases it for good. Not to be called from an async function.
+pub fn trash_or_refuse(path: &str, permanent: bool) -> Result<Trashed, String> {
+    let r = tauri::async_runtime::block_on(crate::archives::exp_delete(vec![path.to_string()], permanent))?;
+    if let Some(e) = r["errors"].as_array().and_then(|l| l.first()).and_then(|e| e.as_str()) {
+        return Err(e.strip_prefix(path).map(|t| t.trim_start_matches(" : ")).unwrap_or(e).to_string());
+    }
+    Ok(if r["noBin"].as_array().is_some_and(|l| !l.is_empty()) { Trashed::NoBin } else { Trashed::Done })
+}
+
 /// Sends copies to the Recycle Bin after checking again that the kept file is
 /// still there and still the same: the scan may be hours old.
-pub fn trash_duplicates(groups: Vec<DupCleanGroup>) -> TrashReport {
+pub fn trash_duplicates(groups: Vec<DupCleanGroup>, permanent: bool) -> TrashReport {
     let mut report = TrashReport::default();
     for g in groups {
         let keep = Path::new(&g.keep);
@@ -536,10 +553,11 @@ pub fn trash_duplicates(groups: Vec<DupCleanGroup>) -> TrashReport {
             } else if same_file || id != keep_id {
                 Err("Le fichier a changé depuis l’analyse : copie conservée.".to_string())
             } else {
-                trash::delete(p).map_err(|e| e.to_string())
+                trash_or_refuse(&path, permanent)
             };
             match res {
-                Ok(()) => report.trashed.push(path),
+                Ok(Trashed::Done) => report.trashed.push(path),
+                Ok(Trashed::NoBin) => report.no_bin.push(path),
                 Err(error) => report.errors.push(TrashError { path, error }),
             }
         }
@@ -555,6 +573,19 @@ pub struct FolderFileEntry {
     pub size: u64,
 }
 
+/// Hidden and system files (desktop.ini, .git...) must keep their name.
+fn is_hidden(ent: &fs::DirEntry) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // HIDDEN | SYSTEM
+        if ent.metadata().is_ok_and(|m| m.file_attributes() & 0x6 != 0) {
+            return true;
+        }
+    }
+    ent.file_name().to_string_lossy().starts_with('.')
+}
+
 pub fn list_folder_for_rename(folder_path: &str, ext_filter: &str) -> Result<Vec<FolderFileEntry>, String> {
     let wanted: Vec<String> = ext_filter
         .split(',')
@@ -564,7 +595,7 @@ pub fn list_folder_for_rename(folder_path: &str, ext_filter: &str) -> Result<Vec
     let mut out = Vec::new();
     for ent in fs::read_dir(folder_path).map_err(|e| e.to_string())?.flatten() {
         let p = ent.path();
-        if !p.is_file() { continue; }
+        if !p.is_file() || is_hidden(&ent) { continue; }
         let name = ent.file_name().to_string_lossy().to_string();
         let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
         if !wanted.is_empty() && !wanted.contains(&ext) { continue; }
@@ -669,7 +700,7 @@ pub struct SiblingImagesResult {
 }
 
 pub fn list_sibling_images(file_path: &str) -> SiblingImagesResult {
-    list_siblings_by_exts(file_path, &["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "ico", "avif"])
+    list_siblings_by_exts(file_path, &["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "ico", "avif", "heic", "heif", "tif", "tiff", "tga", "cr2", "cr3", "nef", "arw", "dng", "raf", "orf", "rw2", "pef", "srw"])
 }
 
 #[derive(Debug, Serialize)]
@@ -817,7 +848,7 @@ pub struct TaskManagerSnapshot {
 }
 
 #[cfg(target_os = "windows")]
-fn detect_gpus() -> Vec<GpuDto> {
+pub fn detect_gpus() -> Vec<GpuDto> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x08000000;
 
@@ -867,21 +898,24 @@ fn detect_gpus() -> Vec<GpuDto> {
                         name: parts[0].trim().to_string(),
                         usage_pct: usage,
                         vram_used_mb: None,
-                        vram_total_mb: vram_mb.filter(|&x| x > 0),
+                        // Windows cannot count above 4 GB here.
+                        vram_total_mb: vram_mb.filter(|&x| x > 0 && x < 4095),
                         temp_c: None,
                     });
                 }
             }
-            if !gpus.is_empty() {
-                return gpus;
+            // The counter is for the whole computer, not for one card among several.
+            if gpus.len() > 1 {
+                gpus.iter_mut().for_each(|g| g.usage_pct = None);
             }
+            return gpus;
         }
     }
     vec![]
 }
 
 #[cfg(not(target_os = "windows"))]
-fn detect_gpus() -> Vec<GpuDto> {
+pub fn detect_gpus() -> Vec<GpuDto> {
     vec![]
 }
 
@@ -1327,13 +1361,43 @@ fn clipboard_is_private() -> bool {
         fn RegisterClipboardFormatW(name: *const u16) -> u32;
         fn IsClipboardFormatAvailable(format: u32) -> i32;
     }
-    ["ExcludeClipboardContentFromMonitorProcessing", "Clipboard Viewer Ignore"].iter().any(|n| {
+    let format = |n: &str| {
         let wide: Vec<u16> = n.encode_utf16().chain(Some(0)).collect();
-        unsafe {
-            let f = RegisterClipboardFormatW(wide.as_ptr());
-            f != 0 && IsClipboardFormatAvailable(f) != 0
-        }
-    })
+        unsafe { Some(RegisterClipboardFormatW(wide.as_ptr())).filter(|f| *f != 0 && IsClipboardFormatAvailable(*f) != 0) }
+    };
+    if ["ExcludeClipboardContentFromMonitorProcessing", "Clipboard Viewer Ignore"].iter().any(|n| format(n).is_some()) {
+        return true;
+    }
+    // A number: 0 keeps the content out of the Windows history.
+    format("CanIncludeInClipboardHistory").is_some_and(|f| !clipboard_number(f).is_some_and(|n| n != 0))
+}
+
+#[cfg(target_os = "windows")]
+fn clipboard_number(format: u32) -> Option<u32> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    // Another program may hold the clipboard for an instant.
+    if !(0..5).any(|i| {
+        std::thread::sleep(Duration::from_millis(i * 20));
+        unsafe { OpenClipboard(None).is_ok() }
+    }) {
+        return None;
+    }
+    unsafe {
+        let n = GetClipboardData(format).ok().and_then(|h| {
+            let g = HGLOBAL(h.0);
+            let p = GlobalLock(g);
+            if p.is_null() {
+                return None;
+            }
+            let n = (GlobalSize(g) >= 4).then(|| p.cast::<u32>().read_unaligned());
+            let _ = GlobalUnlock(g);
+            n
+        });
+        let _ = CloseClipboard();
+        n
+    }
 }
 
 /// Text for the copy history: empty when it is a password.
@@ -1737,11 +1801,11 @@ mod tests {
         let d = tmp("trash");
         let (a, b) = (d.join("a"), d.join("b"));
         fs::write(&b, b"copy").unwrap();
-        let run = || trash_duplicates(vec![DupCleanGroup { keep: st(&a), remove: vec![st(&b)] }]);
+        let run = || trash_duplicates(vec![DupCleanGroup { keep: st(&a), remove: vec![st(&b)] }], false);
         assert_eq!(run().errors.len(), 1);
         fs::write(&a, b"diff").unwrap();
         assert_eq!(run().errors.len(), 1);
-        let same = trash_duplicates(vec![DupCleanGroup { keep: st(&b), remove: vec![st(&b)] }]);
+        let same = trash_duplicates(vec![DupCleanGroup { keep: st(&b), remove: vec![st(&b)] }], false);
         assert_eq!(same.errors.len(), 1);
         assert!(b.exists());
         let _ = fs::remove_dir_all(&d);

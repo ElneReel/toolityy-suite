@@ -43,13 +43,13 @@ impl Format {
     }
 }
 
-type Src = BufReader<Source>;
+type Src = BufReader<parts::Source>;
 /// Receives the index of an entry and its content; false stops.
 pub type Sink<'a> = &'a mut dyn FnMut(usize, &mut dyn Read) -> Res<bool>;
 type Want<'a> = &'a dyn Fn(usize) -> bool;
 
 fn open(path: &Path, ctx: &Arc<Ctx>) -> Res<Src> {
-    Ok(BufReader::with_capacity(256 * 1024, Source::open(path, ctx)?))
+    Ok(BufReader::with_capacity(256 * 1024, parts::Source::open(path, ctx)?))
 }
 
 fn damaged<T>(_: impl std::fmt::Display) -> Res<T> {
@@ -101,9 +101,6 @@ pub fn detect(path: &Path, ctx: &Arc<Ctx>) -> Res<Format> {
     if matches!(ext.as_str(), "lzma" | "tlz") || head.starts_with(b"\x5D\0\0") {
         return Ok(Format::Lzma);
     }
-    if ext == "001" {
-        return msg("Cette archive est coupée en plusieurs parties (.001) : ce type n’est pas pris en charge.");
-    }
     // A ZIP can follow something else (self-extracting program).
     if zip_full::ZipArchive::new(open(path, ctx)?).map(|z| !z.is_empty()).unwrap_or(false) {
         return Ok(Format::Zip);
@@ -112,7 +109,7 @@ pub fn detect(path: &Path, ctx: &Arc<Ctx>) -> Res<Format> {
 }
 
 pub fn list(path: &Path, password: Option<&str>, ctx: &Arc<Ctx>) -> Res<Listing> {
-    let size = std::fs::metadata(path).map_err(|e| format!("{} : {}", path.display(), io_text(&e)))?.len();
+    let size = parts::Source::open(path, ctx)?.len();
     ctx.set_total(0);
     ctx.set_read_total(size);
     let format = detect(path, ctx)?;
@@ -178,7 +175,7 @@ impl Read for Broken {
 
 type Zip = zip_full::ZipArchive<Src>;
 
-fn zip_open(path: &Path, ctx: &Arc<Ctx>) -> Res<Zip> {
+pub fn zip_open(path: &Path, ctx: &Arc<Ctx>) -> Res<Zip> {
     zip_full::ZipArchive::new(open(path, ctx)?).or_else(|e| damaged(e))
 }
 
@@ -297,6 +294,11 @@ fn sevenz_open(path: &Path, password: Option<&str>, ctx: &Arc<Ctx>) -> Res<(Seve
     }
 }
 
+/// The entries as the format writes them, in the order of `list`.
+pub fn sevenz_entries(path: &Path, password: Option<&str>, ctx: &Arc<Ctx>) -> Res<Vec<sevenz_rust2::ArchiveEntry>> {
+    Ok(sevenz_open(path, password, ctx)?.0 .0.files)
+}
+
 fn sevenz_visit(path: &Path, password: Option<&str>, want: Want, ctx: &Arc<Ctx>, sink: Sink) -> Res<()> {
     use sevenz_rust2::{BlockDecoder, Error, Password};
     let (Seven(a), mut f) = sevenz_open(path, password, ctx)?;
@@ -379,8 +381,29 @@ fn rar_options(password: Option<&str>) -> rars::ArchiveReadOptions<'_> {
         .with_threads(2)
 }
 
+/// First file of the set to which this one belongs: "a.part1.rar" for "a.part3.rar", "a.rar" for "a.r05".
+fn rar_first(path: &Path) -> PathBuf {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+    let low = name.to_ascii_lowercase();
+    if let Some((base, n)) = low.strip_suffix(".rar").and_then(|s| s.rsplit_once(".part")) {
+        if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) {
+            let start = base.len() + ".part".len();
+            return path.with_file_name(format!("{}{:0w$}{}", &name[..start], 1, &name[start + n.len()..], w = n.len()));
+        }
+    }
+    let e = ext(path);
+    if e.len() == 3 && e.starts_with('r') && e[1..].bytes().all(|b| b.is_ascii_digit()) { path.with_extension("rar") } else { path.into() }
+}
+
 /// Every volume of the set, and its entries.
 fn rar_open(path: &Path, password: Option<&str>) -> Res<(Vec<rars::Archive>, Vec<Entry>)> {
+    if parts::is_split(path) {
+        return msg("Cette archive RAR a été coupée par un autre programme (.001) : réunissez d’abord ses parties.");
+    }
+    let path = &rar_first(path);
+    if !path.exists() {
+        return msg(format!("Il manque une partie de l’archive : {}.", path.file_name().unwrap_or_default().to_string_lossy()));
+    }
     let read = |p: &Path| rars::ArchiveReader::read_path_with_options(p, rar_options(password)).map_err(|e| rar_fail(&e));
     let mut all = vec![read(path)?];
     if all[0].is_volume() {

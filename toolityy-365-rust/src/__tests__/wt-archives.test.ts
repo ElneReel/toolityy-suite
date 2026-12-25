@@ -159,6 +159,61 @@ it('copies, cuts and pastes', async () => {
   expect(last('exp_transfer')).toMatchObject({ files: ['C:\\d\\b2.txt'], dest: 'C:\\d', cut: true });
 });
 
+it('pastes what another program copied, and takes it back', async () => {
+  reply.exp_transfer = () => report();
+  reply.exp_clip_read = () => ({ files: ['D:\\x.txt'], cut: false, seq: 4 });
+  reply.exp_undo_label = () => 'copie';
+  reply.exp_undo = () => report({ done: 1 });
+  await mount();
+  row('b2').click(); press('c', { ctrlKey: true });
+  expect(last('exp_clip_write')).toEqual({ files: ['C:\\d\\b2.txt'], cut: false });
+  press('v', { ctrlKey: true }); await tick();
+  expect(last('exp_transfer')).toMatchObject({ files: ['D:\\x.txt'], cut: false });
+  button('Annuler : copie').click(); await tick();
+  expect(toasts.join()).toContain('Action annulée');
+});
+
+it('changes a ZIP but not an archive inside it', async () => {
+  reply.arc_open_entry = () => 'C:\\tmp\\interne.zip';
+  reply.arc_edit = () => report({ done: 2 });
+  reply.exp_clip_read = () => ({ files: ['D:\\x.txt'], cut: true, seq: 1 });
+  window.confirm = vi.fn(async () => true) as any;
+  await mount();
+  row('a.zip').dispatchEvent(new MouseEvent('dblclick', { bubbles: true })); await tick();
+  row('dossier').click(); press('Delete'); await tick();
+  expect(last('arc_edit').req).toMatchObject({ archive: 'C:\\d\\a.zip', add: [], delete: ['dossier'] });
+  row('dossier').dispatchEvent(new MouseEvent('dblclick', { bubbles: true })); await tick();
+  press('v', { ctrlKey: true }); await tick();
+  expect(last('arc_edit').req).toMatchObject({ add: ['D:\\x.txt'], into: 'dossier', delete: [] });
+  row('interne').dispatchEvent(new MouseEvent('dblclick', { bubbles: true })); await tick();
+  expect(button('Ajouter des fichiers')).toBeUndefined();
+});
+
+it('searches by type and size without a word, and keeps favourites', async () => {
+  reply.exp_search = () => ({ entries: [file('gros.mp4')], more: false });
+  await mount();
+  const f = (k: string, v: string) => { const s = root.querySelector<HTMLSelectElement>(`[data-f=${k}]`)!; s.value = v; s.dispatchEvent(new Event('change')); };
+  f('kind', 'video'); f('size', '1048576-'); await tick();
+  expect(last('exp_search').filter).toMatchObject({ min: 1048576, exts: expect.arrayContaining(['mp4']) });
+  expect(names()[0]).toContain('gros.mp4');
+  press('F5'); await tick();
+  row('sous').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  button('Ajouter aux favoris').click(); await tick();
+  expect(last('store_set')).toEqual({ key: 'exp_favorites', value: ['C:\\d\\sous'] });
+});
+
+it('says that a cloud folder cannot be read instead of calling it empty', async () => {
+  reply.cloud_list_drives = () => [{ id: 'x', name: 'Drive', path: 'G:\\', connected: true, icon: '', webUrl: '' }];
+  reply.cloud_list_dir = () => { throw 'introuvable'; };
+  const { mountCloudDrive } = await import('../apps/cloudDrive');
+  const go = vi.fn();
+  mountCloudDrive(root, { showToast: () => {}, openPath: async () => {}, openInExplorer: go }); await tick();
+  expect(root.textContent).toContain('n’a pas pu être lu');
+  expect(root.textContent).not.toContain('Ce dossier est vide');
+  root.querySelector<HTMLElement>('#clExplorerBtn')!.click();
+  expect(go).toHaveBeenCalledWith('G:\\');
+});
+
 it('escapes names that look like a page', async () => {
   reply.exp_list = () => ({ entries: [file('<img src=x onerror=1>.txt')] });
   await mount();

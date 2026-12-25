@@ -60,13 +60,13 @@ describe('.pptx', () => {
     expect(r.deck.slides[9].items.find((x: any) => x.type === 'text').text).toBe('Page 10\nx & <y>');
     expect(r.deck.slides[0].notes).toBe('note 1\nnote 2');
     const items = r.deck.slides[0].items;
-    // The dark background of the theme becomes a block that fills the slide.
-    expect(items[0]).toMatchObject({ type: 'shape', x: 0, y: 0, w: 1, h: 1, bg: '#0f172a' });
+    // The background is behind the slide, not among its blocks.
+    expect(r.deck.slides[0].back[0]).toMatchObject({ type: 'shape', x: 0, y: 0, w: 1, h: 1, bg: '#0f172a', bg2: '#1e293b' });
     const t = items.find((x: any) => x.type === 'text');
     expect(t).toMatchObject({ size: 24, bold: true, color: '#aabbcc', align: 'center' });
     expect(t.x).toBeCloseTo(0.1, 4);
     expect(t.h).toBeCloseTo(0.3, 4);
-    expect(items[2]).toMatchObject({ type: 'shape', bg: '#ff0000', radius: 0 });
+    expect(items[1]).toMatchObject({ type: 'shape', bg: '#ff0000', radius: 0 });
     // A square image in a 16:9 frame is not stretched.
     const im = items.find((x: any) => x.type === 'image');
     expect(im.src).toBe(PNG);
@@ -80,7 +80,7 @@ describe('.pptx', () => {
     await expect(io.readRealPptx(await z.generateAsync({ type: 'uint8array' }))).rejects.toThrow('pas une présentation');
   });
 
-  it('finds the position of placeholders in the layout and lists losses', async () => {
+  it('finds the position of placeholders in the layout and loses nothing', async () => {
     const { zip } = await exportDeck({ title: 't', theme: 'blue', slides: [{ id: 's', notes: '', items: [text()] }] });
     const layout = await zip.file('ppt/slideLayouts/slideLayout1.xml').async('string');
     zip.file('ppt/slideLayouts/slideLayout1.xml', layout.replace('</p:grpSpPr>', '</p:grpSpPr><p:sp><p:nvSpPr><p:cNvPr id="2" name=""/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="914400" y="514350"/><a:ext cx="4572000" cy="1028700"/></a:xfrm></p:spPr></p:sp>'));
@@ -90,7 +90,8 @@ describe('.pptx', () => {
     const title = r.deck.slides[0].items.find((x: any) => x.text === 'Mon titre');
     expect(title.x).toBeCloseTo(0.1, 4);
     expect(title.w).toBeCloseTo(0.5, 4);
-    expect(r.warnings.join('|')).toMatch(/graphiques.*animations/);
+    expect(r.warnings).toEqual([]);
+    expect(r.deck.slides[0].items.map((x: any) => x.label).filter(Boolean)).toEqual(['Objet incorporé']);
   });
 });
 

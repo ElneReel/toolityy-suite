@@ -9,6 +9,7 @@ vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: vi.fn() }));
 vi.mock('../utils/qr', () => ({ renderQrToElement: vi.fn() }));
 
 import { findSubtitle, mountMediaPlayer, parseSrtOrVtt } from '../apps/mediaPlayer';
+import { isFinished, withPosition } from '../apps/resumeStore';
 import { mountMediaServerView } from '../apps/mediaServer';
 
 const f = (name: string) => ({ path: `C:\\v\\${name}`, name, ext: '', size: 1 });
@@ -184,10 +185,91 @@ describe('video player: playback', () => {
     $('#mpStreamUrlGo').click();
     expect(video().getAttribute('crossorigin')).toBe('anonymous');
     video().dispatchEvent(new Event('error'));
-    expect(video().hasAttribute('crossorigin')).toBe(false);
-    expect(video().paused).toBe(false);
-    video().dispatchEvent(new Event('error'));
+    const radio = $<HTMLVideoElement>('#mpRadio') as any;
+    expect(radio.hasAttribute('crossorigin')).toBe(false);
+    expect(radio.src).toContain('radio.example');
+    expect([radio.paused, video().hasAttribute('src')]).toEqual([false, false]);
+    radio.dispatchEvent(new Event('error'));
     expect(toasts.pop()).toContain('Flux illisible');
+  });
+
+  it('plays a web radio after a local file, then goes back to the file', async () => {
+    const p = mount();
+    await p.openMediaPath('C:\\v\\E1.mp4'); await flush();
+    $<HTMLInputElement>('#mpStreamUrlInput').value = 'https://radio.example/live.mp3';
+    $('#mpStreamUrlGo').click();
+    video().dispatchEvent(new Event('error'));
+    const radio = $<HTMLVideoElement>('#mpRadio') as any;
+    expect([radio.paused, label()]).toEqual([false, '⏸ Pause']);
+    $('#mpPlayBtn').click();
+    expect(radio.paused).toBe(true);
+    await p.openMediaPath('C:\\v\\E2.mp4'); await flush();
+    expect(radio.hasAttribute('src')).toBe(false);
+    expect(srcPath()).toBe('C:\\v\\E2.mp4');
+  });
+});
+
+describe('video player: resume, tracks and settings', () => {
+  it('knows what is worth remembering', () => {
+    const none = { on: true, items: {} };
+    expect(isFinished(7000, 7200)).toBe(false);
+    expect(isFinished(7100, 7200)).toBe(true);
+    expect(withPosition(none, 'a', 5, 1000)).toBeNull();
+    expect(withPosition(none, 'a', 20, 50)).toBeNull();
+    expect(withPosition({ on: false, items: {} }, 'a', 20, 1000)).toBeNull();
+    const one = withPosition(none, 'a', 200, 1000, 1)!;
+    expect(one.items.a.t).toBe(200);
+    expect(withPosition(one, 'a', 995, 1000)!.items).toEqual({});
+  });
+
+  it('resumes a film where it stopped, starts again on request, and remembers the volume', async () => {
+    const store: Record<string, any> = {};
+    const base = invoke.getMockImplementation()!;
+    invoke.mockImplementation(async (cmd: string, a: any) => {
+      if (cmd === 'store_get') return store[a.key] ?? a.fallback;
+      if (cmd === 'store_set') { store[a.key] = JSON.parse(JSON.stringify(a.value)); return true; }
+      return base(cmd, a);
+    });
+    const p = mount();
+    await p.openMediaPath('C:\\v\\E1.mp4'); await flush();
+    at(42);
+    video().pause();
+    await flush(); await flush();
+    expect(store.media_resume.items['C:\\v\\E1.mp4'].t).toBe(42);
+    await p.openMediaPath('C:\\v\\E2.mp4'); await flush();
+    expect($('#mpResumeBar').style.display).toBe('none');
+    await p.openMediaPath('C:\\v\\E1.mp4'); await flush(); await flush();
+    expect($('#mpResumeMsg').textContent).toBe('Reprise à 00:42');
+    video()._t = 0;
+    video().dispatchEvent(new Event('loadedmetadata'));
+    expect(video().currentTime).toBe(42);
+    $('#mpRestart').click(); await flush(); await flush();
+    expect(video().currentTime).toBe(0);
+    expect(store.media_resume.items['C:\\v\\E1.mp4']).toBeUndefined();
+    $<HTMLInputElement>('#mpVol').value = '35';
+    $('#mpVol').dispatchEvent(new Event('input'));
+    await new Promise((r) => setTimeout(r, 450));
+    mount(); await flush();
+    expect($<HTMLInputElement>('#mpVol').value).toBe('35');
+  });
+
+  it('switches to another language and keeps the clock on the real start', async () => {
+    const base = invoke.getMockImplementation()!;
+    const t = (index: number, lang: string) => ({ index, lang, title: '', codec: 'aac', default: index === 0, text: true });
+    invoke.mockImplementation(async (cmd: string, a: any) => cmd === 'media_tracks' ? { audio: [t(0, 'fr'), t(1, 'en')], subs: [t(0, 'fr')] }
+      : cmd === 'media_live_start' ? a.startSec - 4 : cmd === 'media_extract_subtitle' ? srt('Dedans') : base(cmd, a));
+    const p = mount();
+    await p.openMediaPath('C:\\v\\E1.mp4'); await flush();
+    at(50);
+    const s = $<HTMLSelectElement>('#mpAudTrack');
+    expect([...s.options].map((o) => o.textContent)).toEqual(['1. français', '2. anglais']);
+    s.value = '1'; s.dispatchEvent(new Event('change')); await flush();
+    expect(video().src).toContain('&t=50&mode=audio&a=1');
+    at(2);
+    expect($('#mpCurTime').textContent).toBe('00:48');
+    const sub = $<HTMLSelectElement>('#mpSubTrack');
+    sub.value = '0'; sub.dispatchEvent(new Event('change')); await flush();
+    expect(toasts.pop()).toContain('Sous-titres affichés');
   });
 
   it('a mini-player closed with its stop button stays closed', async () => {

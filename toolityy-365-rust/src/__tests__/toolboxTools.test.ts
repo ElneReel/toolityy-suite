@@ -11,8 +11,9 @@ const api = vi.hoisted(() => new Proxy({} as Record<string, any>, {
 }));
 vi.mock('../api/tauriBridge', () => ({ rustApi: api }));
 vi.mock('../apps/pcCare', () => ({ mountCleaner: vi.fn(), mountRecovery: vi.fn(), mountSystemImage: vi.fn() }));
+vi.mock('../apps/folderBackup', () => ({ mountFolderBackup: vi.fn() }));
 
-import { extractChecksum, mountRustToolbox, parentFolder, removeFromDiskReport } from '../apps/toolbox';
+import { extractChecksum, genPassword, mountRustToolbox, parentFolder, removeFromDiskReport, webAddress } from '../apps/toolbox';
 import { buildVCard, qrGenerator } from '../utils/qr';
 
 const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
@@ -82,6 +83,64 @@ describe('vault', () => {
     expect(q('#vList').textContent).not.toContain('secret!');
   });
 
+  it('gives the form back after the lock, and typing delays the lock', async () => {
+    await click('[data-vc-e="v1"]');
+    await vi.advanceTimersByTimeAsync(170_000);
+    q<HTMLTextAreaElement>('#vNotes').value = 'en cours';
+    q('#vNotes').dispatchEvent(new Event('input', { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(170_000);
+    expect(q('#vNotes')).not.toBeNull();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(q('#vNotes')).toBeNull();
+    expect(root.innerHTML).not.toContain('secret!');
+    type('#vPinInput', '1234');
+    await click('#vPinBtn');
+    expect(q<HTMLTextAreaElement>('#vNotes').value).toBe('en cours');
+    await click('#vSaveBtn');
+    expect(api.vaultSave).toHaveBeenCalledWith({ ...entry, notes: 'en cours' });
+  });
+
+  it('shows two-factor codes, copies them privately and never sends an unchanged key', async () => {
+    api.vaultList.mockResolvedValue([{ ...entry, has_totp: true }]);
+    api.vaultTotpCodes.mockResolvedValue([{ id: 'v1', code: '287082', period: 30, leftMs: 5000 }]);
+    await open('vault');
+    expect(q('[data-totp="v1"]').textContent).toContain('287 082');
+    await click('[data-vc-t="v1"]');
+    expect(api.copySecret).toHaveBeenLastCalledWith('287082');
+    expect(api.copyText).not.toHaveBeenCalled();
+    await click('[data-vc-e="v1"]');
+    await click('#vSaveBtn');
+    expect('totp' in api.vaultSave.mock.calls[0][0]).toBe(false);
+    await click('[data-vc-e="v1"]');
+    await click('#vTotpDrop');
+    await click('#vSaveBtn');
+    expect(api.vaultSave.mock.calls[1][0].totp).toBe('');
+    type('#vTitle', 'Neuf'); type('#vPass', 'p'); type('#vTotp', 'GEZD GNBV');
+    q<HTMLSelectElement>('#vDigits').value = '8';
+    await click('#vSaveBtn');
+    expect(api.vaultSave.mock.calls[2][0].totp).toBe('otpauth://totp/Neuf?secret=GEZD%20GNBV&algorithm=SHA1&digits=8&period=30');
+  });
+
+  it('opens an address only after showing its domain', async () => {
+    vi.mocked(confirm).mockReturnValueOnce(false);
+    await click('[data-vc-url="v1"]');
+    expect(vi.mocked(confirm).mock.calls[0][0]).toContain('b.fr');
+    expect(api.openExternal).not.toHaveBeenCalled();
+    await click('[data-vc-url="v1"]');
+    expect(api.openExternal).toHaveBeenCalledWith('https://b.fr/');
+  });
+
+  it('explains the risk before opening a filled vault nobody can vouch for', async () => {
+    await click('#vLockNowBtn');
+    api.vaultSetPin.mockRejectedValueOnce('VAULT_NO_PROOF').mockResolvedValue(true);
+    await click('#vForgot');
+    type('#vPinInput', '5678');
+    await click('#vPinBtn');
+    expect(vi.mocked(confirm).mock.calls[0][0]).toContain('rien ne permet de vérifier');
+    expect(api.vaultSetPin.mock.calls).toEqual([['5678', true], ['5678', true, true]]);
+    expect(q('#vTitle')).not.toBeNull();
+  });
+
   it('asks twice for the backup password', async () => {
     await click('#vExp');
     type('#vBkPass', 'motdepasse'); type('#vBkPass2', 'autrechose');
@@ -121,6 +180,47 @@ describe('files', () => {
     expect(api.trashDuplicates).toHaveBeenCalledWith([{ keep: 'a', remove: ['b', 'c'] }]);
     expect(root.querySelectorAll('.dup-row')).toHaveLength(2);
     expect(q('#tbPane-dups').textContent).toContain('verrouillé');
+  });
+
+  it('asks again before erasing on a disk without a recycle bin', async () => {
+    const f = (p: string) => ({ path: p, name: p, size: 10 });
+    api.pickFolder.mockResolvedValue('E:\\d');
+    api.scanDuplicates.mockResolvedValue({ folderPath: 'E:\\d', scannedFiles: 2, totalBytes: 20, reclaimableBytes: 10, elapsedMs: 1, groups: [{ hash: 'h', size: 10, files: [f('a'), f('b')] }] });
+    api.trashDuplicates.mockResolvedValue({ trashed: [], no_bin: ['b'], errors: [] });
+    await open('dups');
+    await click('#dupBtn');
+    vi.mocked(confirm).mockReturnValueOnce(true).mockReturnValueOnce(false);
+    await click('#dupCleanAllBtn');
+    expect(api.trashDuplicates).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(confirm).mock.calls[1][0]).toContain('SUPPRESSION DÉFINITIVE');
+    expect(root.querySelectorAll('.dup-row')).toHaveLength(2);
+    api.trashItem.mockRejectedValue('SANS_CORBEILLE : x');
+    api.erasePermanently.mockResolvedValue({ deleted: 1, errors: [] });
+    await click('[data-dt="b"]');
+    expect(api.erasePermanently).toHaveBeenCalledWith('b');
+  });
+
+  it('leaves unticked files out of a rename', async () => {
+    api.pickFolder.mockResolvedValue('C:\\d');
+    api.listFolderRename.mockResolvedValue(['a.jpg', 'b.jpg'].map((name) => ({ name, path: 'C:\\d\\' + name, ext: 'jpg', size: 1 })));
+    api.executeRename.mockResolvedValue([{ ok: true }]);
+    await open('rename');
+    await click('#rnPick');
+    type('#rnPre', 'x_');
+    await click('[data-rn="0"]');
+    await click('#rnGo');
+    expect(api.executeRename.mock.calls[0][0]).toEqual([{ from: 'C:\\d\\b.jpg', to: 'C:\\d\\x_b.jpg' }]);
+  });
+
+  it('shows the state of the copy history and the texts that were cut', async () => {
+    api.clipState.mockResolvedValue({ recording: true, items: [{ id: 'c', text: 'abc', pinned: false, at: '2026-01-01', fullLength: 60000 }] });
+    await open('clip');
+    expect(q('#clList').textContent).toContain('Texte coupé');
+    q<HTMLInputElement>('#clOn').checked = false;
+    q('#clOn').dispatchEvent(new Event('change'));
+    await flush();
+    expect(api.clipSetRecording).toHaveBeenCalledWith(false);
+    expect(q('#tbPane-clip').textContent).toContain('Enregistrement arrêté');
   });
 
   it('shows a duplicate scan that fails', async () => {
@@ -211,6 +311,15 @@ describe('helpers', () => {
     removeFromDiskReport(r, 'D:\\v\\a.mp4');
     removeFromDiskReport(r, 'D:\\b.iso');
     expect([r.totalBytes, r.fileCount, r.topSubfolders[0].bytes, r.topSubfolders[1].bytes]).toEqual([10, 0, 10, 0]);
+  });
+
+  it('makes passwords of the asked kind and refuses odd addresses', () => {
+    for (let i = 0; i < 50; i++) {
+      expect(genPassword({ length: 20, symbols: false, readable: false })).toMatch(/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)[A-Za-z0-9]{20}$/);
+      expect(genPassword({ length: 12, symbols: true, readable: true })).toMatch(/^[^0O1Il-]{4}(-[^0O1Il-]{4}){2}$/);
+    }
+    expect(webAddress('site.fr/login')?.href).toBe('https://site.fr/login');
+    expect([webAddress('javascript:alert(1)'), webAddress('file:///c:/a.exe'), webAddress('note libre')]).toEqual([null, null, null]);
   });
 
   it('finds parent folders and checksums', () => {

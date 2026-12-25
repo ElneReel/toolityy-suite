@@ -44,6 +44,10 @@ import {
   type VideoVfxKind,
   type VidTrackState
 } from '../utils/projectFormat';
+import { videoTools } from '../api/videoTools';
+import { openScreenRecorder } from './screenRecorder';
+import { cleanCrop, type ClipExtras, createCubeRenderer, cropRect, type CubeLut, fontCss, lutsToJson, parseCube, restoreExtras, rippleRemove, TEXT_FONTS } from './videoExtras';
+import { GPU_KEY, gpuAllowed, runVideoTool } from './videoToolDialog';
 
 export interface VideoEditorController {
   addMediaPath(path: string): Promise<void>;
@@ -54,7 +58,7 @@ export interface VideoEditorController {
 type TrackKind = 'video1' | 'video2' | 'text' | 'audio';
 type LibTabKind = 'luts' | 'vfx' | 'audio' | 'templates';
 
-interface TimelineClip extends SerializedVideoClip {
+interface TimelineClip extends SerializedVideoClip, ClipExtras {
   mediaUrl?: string;
   videoEl?: HTMLVideoElement;
   imgEl?: HTMLImageElement;
@@ -173,6 +177,11 @@ export function mountVideoEditor(
   // Bytes of the media that have no file on disk, by clip id. Kept after a deletion so that undo can restore them.
   const embedded = new Map<string, Blob>();
   const embeddedUrls = new WeakMap<Blob, string>();
+  /** .cube filters of this project, by key. */
+  let customLuts = new Map<string, CubeLut>();
+  const applyCube = createCubeRenderer();
+  /** Where each clip is drawn, from back to front, to pick it on the monitor. */
+  let hitBoxes: { clip: TimelineClip; x: number; y: number; w: number; h: number }[] = [];
   const playablePaths = new Map<string, Promise<string>>();
   const peaksByPath = new Map<string, Promise<number[]>>();
   const isDirty = () => clips.length > 0 && revision !== savedRevision;
@@ -193,9 +202,10 @@ export function mountVideoEditor(
         <button class="t-btn" id="veAutoSubBtn" title="Repérer les passages parlés et y placer des sous-titres à compléter (le texte n’est pas reconnu)">🎙️ Repérer la parole</button>
         <button class="t-btn" id="veEditSubsBtn" title="Éditer tous les sous-titres en tableau">💬 Éditer subs</button>
         <button class="t-btn" id="veCutSilencesBtn" title="Couper automatiquement les silences du clip sélectionné">✂️ Sans silences</button>
-        <button class="t-btn" id="veBeatsBtn" title="Détecter les temps forts musicaux sur la règle">🥁 Beats</button>
-        <button class="t-btn" id="veMarkerBtn" title="Poser un repère / chapitre au curseur (M)">🔖 Repère</button>
+        <button class="t-btn" id="veBeatsBtn" title="Détecter les temps forts musicaux sur la règle · Maj+clic : les effacer">🥁 Beats</button>
+        <button class="t-btn" id="veMarkerBtn" title="Poser un repère au curseur, ou retirer celui qui s’y trouve (M)">🔖 Repère</button>
         <button class="t-btn" id="veRecMicBtn" title="Enregistrer une voix-off au micro">🔴 Micro</button>
+        <button class="t-btn" id="veRecScreenBtn" title="Filmer l’écran ou une fenêtre">🖥️ Écran</button>
         <span style="width:1px;height:20px;background:var(--t-border)"></span>
         <button class="t-btn" id="veUndoBtn" title="Annuler (Ctrl+Z)" disabled>↶</button>
         <button class="t-btn" id="veRedoBtn" title="Rétablir (Ctrl+Y)" disabled>↷</button>
@@ -206,6 +216,7 @@ export function mountVideoEditor(
         <button class="t-btn" id="veSnapFrameBtn" title="Exporter l’image actuelle (Miniature PNG)">📸 Frame</button>
         <button class="t-btn" id="veSnapBtn" title="Aimantation magnétique" style="border-color:var(--t-accent)">🧲</button>
         <button class="t-btn" id="veDelClipBtn" style="color:#ef4444" title="Supprimer (Suppr)">🗑️</button>
+        <button class="t-btn" id="veRippleBtn" style="color:#ef4444" title="Supprimer et recoller la suite de la piste (Maj+Suppr)">🗑️⇤</button>
         <div style="margin-left:auto;display:flex;gap:4px;align-items:center">
           <button class="t-btn" id="veOpenProjBtn" title="Ouvrir .toolityy-vid">📂</button>
           <button class="t-btn" id="veSaveProjBtn" title="Enregistrer .toolityy-vid (Ctrl+S) · Maj+clic : enregistrer sous">💼</button>
@@ -225,6 +236,11 @@ export function mountVideoEditor(
             <option value="30" selected>30fps</option>
             <option value="60">60fps</option>
           </select>
+          <select class="t-select" id="veCodecSel" title="Format des vidéos MP4" style="width:112px;padding:3px 4px;font-size:0.73rem">
+            <option value="h264">MP4 H.264 (lu partout)</option>
+            <option value="hevc">MP4 HEVC / H.265 (plus léger, appareils récents)</option>
+          </select>
+          <label style="display:flex;gap:4px;align-items:center;font-size:0.72rem" title="Exporter avec la carte graphique quand elle en est capable"><input type="checkbox" id="veGpu" checked /> Carte graphique</label>
           <button class="t-btn t-btn-primary" id="veExportBtn">💾 Exporter</button>
         </div>
       </div>
@@ -234,7 +250,7 @@ export function mountVideoEditor(
         <!-- LEFT LIBRARY WITH LIVE PREVIEWS -->
         <aside style="background:var(--t-surface);border-right:1px solid var(--t-border);display:flex;flex-direction:column;min-height:0;overflow:hidden">
           <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:3px;padding:6px;border-bottom:1px solid var(--t-border);background:var(--t-surface-2)">
-            <button class="t-btn ve-lib-tab t-btn-primary" data-ltab="luts" style="padding:4px 2px;font-size:0.68rem" title="14 Filtres LUT avec aperçu">🎨 LUTs</button>
+            <button class="t-btn ve-lib-tab t-btn-primary" data-ltab="luts" style="padding:4px 2px;font-size:0.68rem" title="Filtres de couleur avec aperçu">🎨 LUTs</button>
             <button class="t-btn ve-lib-tab" data-ltab="vfx" style="padding:4px 2px;font-size:0.68rem" title="Effets visuels temps réel">✨ VFX</button>
             <button class="t-btn ve-lib-tab" data-ltab="audio" style="padding:4px 2px;font-size:0.68rem" title="Musiques & SFX avec écoute">🎵 Sons</button>
             <button class="t-btn ve-lib-tab" data-ltab="templates" style="padding:4px 2px;font-size:0.68rem" title="Modèles & Floutage visage">🧩 Mod.</button>
@@ -254,10 +270,11 @@ export function mountVideoEditor(
             <div style="font-size:2.4rem;margin-bottom:6px">🎞️</div>
             <strong>Studio de Montage Vidéo Pro 4K</strong>
             <p style="font-size:0.79rem;opacity:0.85;margin:6px 0 12px">
-              Aperçu direct des 14 LUTs, 10 effets VFX, musiques libres de droits &amp; SFX, sous-titres karaoké, floutage visage/plaque, fond vert, masques, courbes de vitesse et export 4K FFmpeg.
+              Aperçu direct de ${VIDEO_LUTS.filter((l) => l.id !== 'none').length} filtres de couleur et de vos filtres .cube, ${VFX_CATALOG.filter((v) => v.id !== 'none').length} effets, boucles musicales et sons de synthèse, sous-titres karaoké, floutage de visage, fond vert, masques, courbes de vitesse et export 4K.
             </p>
             <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
               <button class="t-btn t-btn-primary" id="veEmptyAddBtn">🎬 Importer des médias</button>
+              <button class="t-btn" id="veEmptyRecBtn">🖥️ Filmer l’écran</button>
               <button class="t-btn" id="veRecoverBtn" style="display:none">♻️ Récupérer le dernier projet</button>
               <button class="t-btn" id="veRecoverPrevBtn" style="display:none">♻️ Récupérer l’avant-dernier</button>
             </div>
@@ -314,6 +331,8 @@ export function mountVideoEditor(
                 <input type="color" id="veClipColor" value="#ffffff" title="Couleur texte" style="width:100%;height:26px" />
                 <input type="color" id="veClipHiCol" value="#facc15" title="Couleur surlignage karaoké" style="width:100%;height:26px" />
               </div>
+              <label>Police <input class="t-input" id="veClipFont" list="veFontList" placeholder="Segoe UI" title="Choisissez une police, ou écrivez le nom d’une police installée" /></label>
+              <datalist id="veFontList"></datalist>
               <label>Taille <span class="t-mono" id="veClipFszVal">54</span><input type="range" id="veClipFsz" min="18" max="140" value="54" style="width:100%" /></label>
             </div>
 
@@ -370,6 +389,16 @@ export function mountVideoEditor(
               <summary style="cursor:pointer;font-weight:700;font-size:0.76rem">🎨 Étalonnage Couleur &amp; Transformation</summary>
               <div style="display:flex;flex-direction:column;gap:4px;margin-top:6px">
                 <select class="t-select" id="veLutSel" style="padding:3px;font-size:0.73rem"></select>
+                <div style="display:flex;gap:4px;align-items:center"><button class="t-btn" id="veCubeBtn" style="flex:1;padding:3px 7px;font-size:0.72rem" title="Appliquer un filtre de couleur .cube">📥 Filtre .cube…</button><button class="t-btn" id="veCubeDelBtn" style="padding:3px 7px;font-size:0.72rem" title="Retirer le filtre .cube">✕</button></div>
+                <div id="veCubeName" class="t-muted" style="font-size:0.69rem"></div>
+                <span>Recadrer (% retirés : gauche, haut, droite, bas)</span>
+                <div style="display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:4px">
+                  <input type="number" min="0" max="90" class="t-input" id="veCropL" title="À gauche" />
+                  <input type="number" min="0" max="90" class="t-input" id="veCropT" title="En haut" />
+                  <input type="number" min="0" max="90" class="t-input" id="veCropR" title="À droite" />
+                  <input type="number" min="0" max="90" class="t-input" id="veCropB" title="En bas" />
+                </div>
+                <button class="t-btn" id="veStabBtn" style="padding:3px 7px;font-size:0.72rem">🎥 Stabiliser cette vidéo…</button>
                 <label>Opacité <span class="t-mono" id="veClipOpVal">100%</span><input type="range" id="veClipOp" min="0" max="100" value="100" style="width:100%" /></label>
                 <label>Échelle <span class="t-mono" id="veClipScaleVal">100%</span><input type="range" id="veClipScale" min="20" max="250" value="100" style="width:100%" /></label>
                 <div style="display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:4px">
@@ -408,10 +437,11 @@ export function mountVideoEditor(
                   <option value="normal">Égaliseur Audio : Normal</option>
                   <option value="podcast">🎙️ Voix Podcast / Radio</option>
                   <option value="bass">🔊 Bass Boost</option>
-                  <option value="denoise">🧹 Filtre Anti-Bruit</option>
+                  <option value="denoise">Coupe graves et aigus</option>
                   <option value="phone">📞 Effet Téléphone</option>
                   <option value="echo">🏛️ Écho Cathédrale</option>
                 </select>
+                <button class="t-btn" id="veDenoiseBtn" style="padding:3px 7px;font-size:0.72rem">🧹 Réduire le bruit de fond…</button>
                 <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px">
                   <label>Fondu in (s)<input type="number" step="0.1" min="0" max="5" class="t-input" id="veClipFadeIn" /></label>
                   <label>Fondu out (s)<input type="number" step="0.1" min="0" max="5" class="t-input" id="veClipFadeOut" /></label>
@@ -426,7 +456,7 @@ export function mountVideoEditor(
       <div style="height:242px;background:var(--t-surface);border-top:1px solid var(--t-border);display:flex;flex-direction:column;overflow:hidden">
         <div style="display:flex;align-items:center;gap:10px;padding:5px 12px;background:var(--t-surface-2);border-bottom:1px solid var(--t-border);font-size:0.74rem">
           <strong>⏱️ Timeline Multipiste</strong>
-          <span class="t-muted">Glissez le centre = déplacer · Bords = rogner · 👁/🔊/🔒 par piste · ←/→ = image par image · Survolez LUT/VFX à gauche = aperçu direct</span>
+          <span class="t-muted">Glissez le centre = déplacer, aussi d’une piste à l’autre · Bords = rogner · 👁/🔊/🔒 par piste · ←/→ = image par image · Survolez LUT/VFX à gauche = aperçu direct</span>
           <label style="margin-left:auto;display:flex;align-items:center;gap:5px">Zoom <input type="range" id="veZoom" min="20" max="150" value="52" style="width:80px" /></label>
         </div>
         <div id="veTimelineScroll" style="flex:1;overflow:auto;position:relative;user-select:none">
@@ -471,6 +501,7 @@ export function mountVideoEditor(
   const canvas = $<HTMLCanvasElement>('#veCanvas');
   const ctx = canvas.getContext('2d')!;
   $<HTMLSelectElement>('#veLutSel').innerHTML = VIDEO_LUTS.map((l) => `<option value="${l.id}">${esc(l.label)}</option>`).join('');
+  $('#veFontList').innerHTML = TEXT_FONTS.map((f) => `<option value="${f}"></option>`).join('');
   $<HTMLSelectElement>('#veVfxSel').innerHTML = VFX_CATALOG.map((v) => `<option value="${v.id}">${esc(v.label)}</option>`).join('');
 
   // Kept in memory: the first automatic save of this session would otherwise replace it.
@@ -510,6 +541,7 @@ export function mountVideoEditor(
   }
 
   function addSynthAudioToTimeline(label: string, samples: Float32Array, durSec: number, withUndo = true) {
+    if (isLocked('audio')) return;
     stopSoundPreview();
     if (withUndo) pushUndo();
     clipSeq++;
@@ -530,6 +562,7 @@ export function mountVideoEditor(
   }
 
   function addCensorBoxClip() {
+    if (isLocked('video2')) return;
     pushUndo(); clipSeq++;
     const c: TimelineClip = {
       id: 'vc_' + clipSeq, track: 'video2', name: '🕶️ Zone Flou / Censure', mediaType: 'censor',
@@ -566,6 +599,7 @@ export function mountVideoEditor(
           const target = clips.find((c) => c.id === selectedClipId && (c.mediaType === 'video' || c.mediaType === 'image'))
             || clips.find((c) => c.mediaType === 'video' || c.mediaType === 'image');
           if (!target) return showToast('Importez d’abord une vidéo ou image.');
+          if (isLocked(target.track)) return;
           pushUndo();
           target.lutPreset = btn.dataset.lut || 'none';
           selectedClipId = target.id;
@@ -593,6 +627,7 @@ export function mountVideoEditor(
           const target = clips.find((c) => c.id === selectedClipId && (c.mediaType === 'video' || c.mediaType === 'image'))
             || clips.find((c) => c.mediaType === 'video' || c.mediaType === 'image');
           if (!target) return showToast('Importez d’abord une vidéo ou image.');
+          if (isLocked(target.track)) return;
           pushUndo();
           target.vfxKind = (btn.dataset.vfx as VideoVfxKind) || 'none';
           selectedClipId = target.id;
@@ -604,7 +639,7 @@ export function mountVideoEditor(
 
     if (activeLibTab === 'audio') {
       body.innerHTML = `
-        <div class="t-muted" style="font-size:0.7rem">Musiques libres de droits (▶ écouter / + ajouter) :</div>
+        <div class="t-muted" style="font-size:0.7rem">Boucles de synthèse de 8 secondes, libres de droits (▶ écouter / + ajouter) :</div>
         ${MUSIC_PRESETS.map((m) => `
           <div style="display:flex;align-items:center;gap:4px;padding:4px 6px;border:1px solid var(--t-border);border-radius:7px;background:var(--t-surface-2)">
             <button class="t-btn ve-prev-beat ${previewAudioKey === 'm:' + m.id ? 't-btn-primary' : ''}" data-pbeat="${m.id}" style="padding:2px 6px">${previewAudioKey === 'm:' + m.id ? '⏹' : '▶'}</button>
@@ -660,16 +695,19 @@ export function mountVideoEditor(
     `;
     $('#veTplCensor').addEventListener('click', addCensorBoxClip);
     $('#veTplSub').addEventListener('click', () => {
+      if (isLocked('text')) return;
       pushUndo(); clipSeq++;
       clips.push({ id: 'vc_' + clipSeq, track: 'text', name: '🔔 S’abonner', startSec: playheadSec, durationSec: 3.5, inOffsetSec: 0, mediaType: 'text', text: '🔔 ABONNE-TOI & ACTIVE LA CLOCHE', textColor: '#ffffff', hiColor: '#ef4444', fontSize: 44, subtitleStyle: 'pill', volume: 100, speed: 1, opacity: 100, brightness: 100, contrast: 100, saturate: 100, fadeInSec: 0.2, fadeOutSec: 0.2, scale: 100, xOffset: 0, yOffset: 0 });
       renderTimeline(); renderFrame();
     });
     $('#veTplLower').addEventListener('click', () => {
+      if (isLocked('text')) return;
       pushUndo(); clipSeq++;
       clips.push({ id: 'vc_' + clipSeq, track: 'text', name: '📺 Bandeau', startSec: playheadSec, durationSec: 4, inOffsetSec: 0, mediaType: 'text', text: 'ALEX MARTIN • CRÉATEUR VIDÉO', textColor: '#ffffff', hiColor: '#3b82f6', fontSize: 42, subtitleStyle: 'pill', volume: 100, speed: 1, opacity: 100, brightness: 100, contrast: 100, saturate: 100, fadeInSec: 0.2, fadeOutSec: 0.2, scale: 100, xOffset: Math.round(-140 * refScale()), yOffset: Math.round(20 * refScale()) });
       renderTimeline(); renderFrame();
     });
     $('#veTplCount').addEventListener('click', () => {
+      if (isLocked('text')) return;
       pushUndo();
       ['3', '2', '1', 'GO ! 🚀'].forEach((n, idx) => {
         clipSeq++;
@@ -750,8 +788,9 @@ export function mountVideoEditor(
     for (const c of list) { const url = await embeddedDataUrl(c.id); if (url) c.embeddedMedia = url; }
     return {
       format: 'toolityy-vid', version: 1, id: 'vid_' + Date.now(), name: projName, width: projW, height: projH, fps: projFps,
-      savedAt: new Date().toISOString(), playheadSec, clips: list, markers: manualMarkers, beatMarkers, trackState
-    };
+      savedAt: new Date().toISOString(), playheadSec, clips: list, markers: manualMarkers, beatMarkers, trackState,
+      ...(clips.some((c) => c.cubeId) ? { customLuts: lutsToJson(customLuts, new Set(clips.map((c) => c.cubeId))) } : {})
+    } as ToolityyVidProject;
   }
 
   /** Every element is created here: without CORS the canvas and the audio mix would be locked by the browser. */
@@ -954,13 +993,16 @@ export function mountVideoEditor(
       if (b > total) continue;
       const dot = document.createElement('span');
       dot.style.cssText = `position:absolute;left:${b * pxPerSec}px;bottom:0;width:3px;height:9px;background:#facc15`;
-      dot.title = `Beat ${b.toFixed(2)}s`; ruler.appendChild(dot);
+      dot.title = `Temps fort à ${b.toFixed(2)} s · clic droit : retirer`; ruler.appendChild(dot);
+      dot.addEventListener('contextmenu', (e) => { e.preventDefault(); beatMarkers = beatMarkers.filter((x) => x !== b); markChanged(); renderTimeline(); });
     }
     for (const m of manualMarkers) {
       if (m > total) continue;
       const dot = document.createElement('span');
-      dot.style.cssText = `position:absolute;left:${m * pxPerSec}px;bottom:0;width:4px;height:12px;background:#38bdf8`;
-      dot.title = `Repère ${m.toFixed(2)}s`; ruler.appendChild(dot);
+      dot.style.cssText = `position:absolute;left:${m * pxPerSec}px;bottom:0;width:7px;height:14px;margin-left:-3px;background:#38bdf8;border-radius:2px;z-index:2`;
+      dot.title = `Repère à ${m.toFixed(2)} s · clic : y aller · clic droit : retirer`; ruler.appendChild(dot);
+      dot.addEventListener('mousedown', (e) => { e.stopPropagation(); if (e.button === 0) setPlayhead(m); });
+      dot.addEventListener('contextmenu', (e) => { e.preventDefault(); manualMarkers = manualMarkers.filter((x) => x !== m); markChanged(); renderTimeline(); });
     }
 
     root.querySelectorAll<HTMLElement>('.ve-track-lane').forEach((lane) => {
@@ -1001,7 +1043,7 @@ export function mountVideoEditor(
         let dragMode: 'move' | 'trimL' | 'trimR' | null = null;
         el.addEventListener('mousedown', (ev) => {
           ev.stopPropagation(); selectedClipId = clip.id; syncInspector(); renderTimeline();
-          if (trackState[tk].locked) return showToast('🔒 Cette piste est verrouillée.');
+          if (isLocked(tk)) return;
           if (ev.target === leftHandle) dragMode = 'trimL'; else if (ev.target === rightHandle) dragMode = 'trimR'; else dragMode = 'move';
           const before = snapshot();
           let changed = false;
@@ -1009,8 +1051,11 @@ export function mountVideoEditor(
           const maxDur = maxClipDuration(orig, mediaDuration(clip));
           const onMove = (mEv: MouseEvent) => {
             const dx = (mEv.clientX - startX) / pxPerSec;
-            if (!changed && Math.abs(mEv.clientX - startX) < 2) return;
+            const over = dragMode === 'move' ? trackAt(mEv.clientY) : null;
+            const to = over && over !== clip.track && !trackState[over].locked && tracksFor(clip).includes(over) ? over : null;
+            if (!changed && !to && Math.abs(mEv.clientX - startX) < 2) return;
             if (!changed) { changed = true; pushUndo(before); }
+            if (to) clip.track = to;
             if (dragMode === 'move') clip.startSec = Math.max(0, snapMove(Math.round((origStart + dx) * 20) / 20, origDur, clip.id));
             else if (dragMode === 'trimR') {
               const rawEnd = snapTime(Math.max(origStart + 0.2, Math.round((origStart + origDur + dx) * 20) / 20), clip.id);
@@ -1029,6 +1074,7 @@ export function mountVideoEditor(
     updateTimecodeUi();
   }
 
+  const CROP_IDS = [['#veCropL', 'l'], ['#veCropT', 't'], ['#veCropR', 'r'], ['#veCropB', 'b']] as const;
   function syncInspector() {
     const c = clips.find((x) => x.id === selectedClipId) || null;
     if (!c) { $('#veNoClip').style.display = 'block'; $('#veInspector').style.display = 'none'; return; }
@@ -1043,6 +1089,11 @@ export function mountVideoEditor(
     $<HTMLSelectElement>('#veVfxSel').value = c.vfxKind || 'none';
     $<HTMLInputElement>('#veAutoBlurBg').checked = Boolean(c.autoBlurBg);
     $<HTMLSelectElement>('#veLutSel').value = c.lutPreset || 'none';
+    const cube = c.cubeId ? customLuts.get(c.cubeId) : undefined;
+    $('#veCubeName').textContent = cube ? `Filtre .cube : ${cube.name}` : ''; $('#veCubeDelBtn').style.display = cube ? '' : 'none';
+    for (const [id, k] of CROP_IDS) $<HTMLInputElement>(id).value = String(Math.round((c.crop?.[k] || 0) * 10) / 10);
+    $('#veStabBtn').style.display = c.mediaType === 'video' && c.sourcePath && !c.problem ? '' : 'none';
+    $('#veDenoiseBtn').style.display = (c.mediaType === 'video' || c.mediaType === 'audio') && c.sourcePath && !c.problem ? '' : 'none';
     $<HTMLInputElement>('#veClipOp').value = String(c.opacity); $('#veClipOpVal').textContent = `${c.opacity}%`;
     $<HTMLInputElement>('#veClipScale').value = String(c.scale); $('#veClipScaleVal').textContent = `${c.scale}%`;
     $<HTMLInputElement>('#veClipX').value = String(c.xOffset); $<HTMLInputElement>('#veClipY').value = String(c.yOffset);
@@ -1076,6 +1127,7 @@ export function mountVideoEditor(
       $<HTMLInputElement>('#veClipText').value = c.text || ''; $<HTMLSelectElement>('#veSubStyle').value = c.subtitleStyle || 'karaoke';
       $<HTMLInputElement>('#veClipColor').value = c.textColor || '#ffffff';
       $<HTMLInputElement>('#veClipHiCol').value = c.hiColor || '#facc15';
+      $<HTMLInputElement>('#veClipFont').value = c.fontFamily || '';
       $<HTMLInputElement>('#veClipFsz').value = String(c.fontSize || 54);
       $('#veClipFszVal').textContent = String(c.fontSize || 54);
     } else tp.style.display = 'none';
@@ -1085,7 +1137,7 @@ export function mountVideoEditor(
   function drawStyledSubtitle(c: TimelineClip, localT: number, originY: number) {
     const txt = c.text || ''; if (!txt.trim()) return;
     const baseSz = Math.round((c.fontSize || 54) * (projH / 720)), style = (c.subtitleStyle || 'karaoke') as SubtitleStyleKind;
-    const setFont = (px: number) => { ctx.font = `900 ${px}px "Segoe UI", system-ui, sans-serif`; };
+    const setFont = (px: number) => { ctx.font = `900 ${px}px ${fontCss(c.fontFamily)}`; };
     setFont(baseSz); ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
     const { size: sz, lines } = layoutSubtitle(txt, baseSz, projW * 0.94, 3, (t) => ctx.measureText(t).width);
     setFont(sz);
@@ -1132,6 +1184,7 @@ export function mountVideoEditor(
     const bh = Math.max(24, Math.round(((c.censorH ?? 26) / 100) * projH));
     const x0 = Math.max(0, Math.min(projW - bw, Math.round(projW / 2 + kf.x - bw / 2)));
     const y0 = Math.max(0, Math.min(projH - bh, Math.round(projH / 2 + kf.y - bh / 2)));
+    hitBoxes.push({ clip: c, x: x0, y: y0, w: bw, h: bh });
     ctx.save();
     if (c.censorMode === 'black') {
       ctx.fillStyle = '#000000'; ctx.fillRect(x0, y0, bw, bh);
@@ -1186,6 +1239,7 @@ export function mountVideoEditor(
     canvas.width = projW; canvas.height = projH;
     ctx.fillStyle = '#000000'; ctx.fillRect(0, 0, projW, projH);
 
+    hitBoxes = [];
     const active = clips.filter(isInside), held = heldClips();
     for (const tk of ['video1', 'video2', 'text'] as TrackKind[]) {
       if (trackState[tk].hidden) continue;
@@ -1206,18 +1260,21 @@ export function mountVideoEditor(
           drawCensorBox(c, kf);
         } else if ((c.mediaType === 'video' && c.videoEl && c.videoEl.readyState >= 2) || (c.mediaType === 'image' && c.imgEl)) {
           const srcEl = c.mediaType === 'video' ? c.videoEl! : c.imgEl!;
-          const sw = c.mediaType === 'video' ? (c.videoEl!.videoWidth || projW) : (c.imgEl!.naturalWidth || projW);
-          const sh = c.mediaType === 'video' ? (c.videoEl!.videoHeight || projH) : (c.imgEl!.naturalHeight || projH);
+          const fullW = c.mediaType === 'video' ? (c.videoEl!.videoWidth || projW) : (c.imgEl!.naturalWidth || projW);
+          const fullH = c.mediaType === 'video' ? (c.videoEl!.videoHeight || projH) : (c.imgEl!.naturalHeight || projH);
+          const { x: sx, y: sy, w: sw, h: sh } = cropRect(fullW, fullH, c.crop);
 
           if (c.autoBlurBg) {
             const bgScale = Math.max(projW / sw, projH / sh) * 1.08;
             ctx.save(); ctx.globalAlpha = Math.max(0, Math.min(1, alpha)); ctx.filter = 'blur(26px) brightness(72%)';
-            ctx.drawImage(srcEl, (projW - sw * bgScale) / 2, (projH - sh * bgScale) / 2, sw * bgScale, sh * bgScale);
+            ctx.drawImage(srcEl, sx, sy, sw, sh, (projW - sw * bgScale) / 2, (projH - sh * bgScale) / 2, sw * bgScale, sh * bgScale);
             ctx.restore();
           }
 
           const baseScale = Math.min(projW / sw, projH / sh) * ((kf.scale * tr.scaleMul * vfx.scaleMul) / 100);
           const dw = sw * baseScale, dh = sh * baseScale;
+          if (isInside(c)) hitBoxes.push({ clip: c, x: projW / 2 + kf.x - dw / 2, y: projH / 2 + kf.y - dh / 2, w: dw, h: dh });
+          const cube = hoverLutCss === null && c.cubeId ? customLuts.get(c.cubeId) : undefined;
           ctx.save();
           ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
           ctx.globalCompositeOperation = (c.blendMode || 'source-over') as GlobalCompositeOperation;
@@ -1232,12 +1289,15 @@ export function mountVideoEditor(
             // Same proportions as the source; more pixels for a file than for the live preview.
             const k = Math.min(1, Math.sqrt((isExporting || cleanFrame ? 1280 * 720 : 640 * 360) / (sw * sh)));
             const cw = Math.max(1, Math.round(sw * k)), ch = Math.max(1, Math.round(sh * k));
-            chromaCanvas.width = cw; chromaCanvas.height = ch; chromaCtx.drawImage(srcEl, 0, 0, cw, ch);
+            chromaCanvas.width = cw; chromaCanvas.height = ch; chromaCtx.drawImage(srcEl, sx, sy, sw, sh, 0, 0, cw, ch);
             const img = chromaCtx.getImageData(0, 0, cw, ch);
             applyChromaKeyBuffer(img.data, c.chromaKey.color, c.chromaKey.tolerance);
-            chromaCtx.putImageData(img, 0, 0); ctx.drawImage(chromaCanvas, -dw / 2, -dh / 2, dw, dh);
+            chromaCtx.putImageData(img, 0, 0); ctx.drawImage(cube ? applyCube(chromaCanvas, cw, ch, cube) : chromaCanvas, -dw / 2, -dh / 2, dw, dh);
           } else {
-            ctx.drawImage(srcEl, -dw / 2, -dh / 2, dw, dh);
+            const pic = cube ? applyCube(srcEl, fullW, fullH, cube) : srcEl;
+            // The slow path of a filter gives a smaller picture.
+            const k = pic instanceof HTMLCanvasElement ? pic.width / fullW : 1;
+            ctx.drawImage(pic, sx * k, sy * k, sw * k, sh * k, -dw / 2, -dh / 2, dw, dh);
           }
           ctx.restore();
 
@@ -1249,7 +1309,8 @@ export function mountVideoEditor(
           }
         } else if (c.mediaType === 'text') {
           ctx.save(); ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
-          const cy = projH * 0.84 + kf.y;
+          const cy = projH * 0.84 + kf.y, bandH = (c.fontSize || 54) * (projH / 720) * 1.6 * (kf.scale / 100);
+          hitBoxes.push({ clip: c, x: projW * 0.05 + kf.x, y: cy - bandH / 2, w: projW * 0.9, h: bandH });
           if (tr.wipeProgress < 1) { ctx.beginPath(); ctx.rect(0, 0, projW * tr.wipeProgress, projH); ctx.clip(); }
           ctx.translate(projW / 2 + kf.x + tr.offsetX + tr.glitchShift, cy);
           if (kf.rotation) ctx.rotate((kf.rotation * Math.PI) / 180);
@@ -1442,14 +1503,37 @@ export function mountVideoEditor(
   }
   const transformOf = (c: TimelineClip) => ({ x: c.xOffset, y: c.yOffset, scale: c.scale, rotation: c.rotationDeg || 0, opacity: c.opacity });
 
-  // Direct Canvas Dragging for Text, V2 Overlays & Censor Boxes with center snap guides!
+  /** Tells the user when a track is locked. */
+  function isLocked(tk: TrackKind): boolean {
+    if (trackState[tk].locked) showToast('🔒 Cette piste est verrouillée.');
+    return trackState[tk].locked;
+  }
+
+  /** Tracks where a clip can go. */
+  const tracksFor = (c: TimelineClip): TrackKind[] => (c.mediaType === 'video' || c.mediaType === 'image' ? ['video1', 'video2'] : [c.track]);
+  function trackAt(y: number): TrackKind | null {
+    for (const row of root.querySelectorAll<HTMLElement>('.ve-track-row')) {
+      const r = row.getBoundingClientRect();
+      if (y >= r.top && y < r.bottom) return row.dataset.track as TrackKind;
+    }
+    return null;
+  }
+
+  // Direct dragging on the monitor of whatever is under the pointer, with center snap guides.
   canvas.addEventListener('mousedown', (ev) => {
-    const c = clips.find((x) => x.id === selectedClipId && (x.mediaType === 'text' || x.mediaType === 'censor' || x.track === 'video2'));
-    if (!c || trackState[c.track].locked) return;
-    const before = snapshot();
-    let changed = false;
+    if (isExporting) return;
     const r = canvas.getBoundingClientRect();
     const sx = projW / Math.max(1, r.width), sy = projH / Math.max(1, r.height);
+    const px = (ev.clientX - r.left) * sx, py = (ev.clientY - r.top) * sy;
+    const under = hitBoxes.filter((b) => clips.includes(b.clip) && px >= b.x && px <= b.x + b.w && py >= b.y && py <= b.y + b.h).map((b) => b.clip);
+    // The selected clip first when the pointer is on it, else what is in front.
+    const c = under.find((x) => x.id === selectedClipId) || under[under.length - 1]
+      || clips.find((x) => x.id === selectedClipId && x.mediaType !== 'audio');
+    if (!c) return;
+    if (c.id !== selectedClipId) { selectedClipId = c.id; syncInspector(); renderTimeline(); renderFrame(); }
+    if (isLocked(c.track)) return;
+    const before = snapshot();
+    let changed = false;
     const startX = ev.clientX, startY = ev.clientY;
     const { x: origX, y: origY } = evaluateKeyframes(c.keyframes, playheadSec - c.startSec, transformOf(c));
     const onMove = (me: MouseEvent) => {
@@ -1493,9 +1577,11 @@ export function mountVideoEditor(
     if (clip.problem) return showToast(`« ${f.name} » n’a pas été ajouté : format illisible ou fichier endommagé.`);
     const d = mediaDuration(clip);
     if (Number.isFinite(d)) clip.durationSec = Math.max(0.05, Math.floor(d * 1000) / 1000);
+    const goes: TrackKind = mediaType === 'image' ? (clips.some((c) => c.track === 'video1') ? 'video2' : 'video1') : mediaType === 'audio' ? 'audio' : 'video1';
+    if (isLocked(goes)) { releaseClipMedia(clip); return; }
     pushUndo();
     // Placed after the wait: other clips may have been added meanwhile.
-    clip.track = mediaType === 'image' ? (clips.some((c) => c.track === 'video1') ? 'video2' : 'video1') : mediaType === 'audio' ? 'audio' : 'video1';
+    clip.track = goes;
     clip.startSec = getContentEnd(clips.filter((c) => c.track === (mediaType === 'audio' ? 'audio' : 'video1')));
     clips.push(clip); selectedClipId = clip.id;
     renderTimeline(); syncInspector(); syncMediaPlayback(); renderFrame(); showToast(`Ajouté : ${f.name}`);
@@ -1534,8 +1620,9 @@ export function mountVideoEditor(
     if (c.problem) { c.sourcePath = old; c.problem = 'absent'; }
   }
 
-  async function loadProject(proj: ToolityyVidProject, path: string | null) {
+  async function loadProject(proj: ToolityyVidProject, path: string | null, raw: string) {
     stopPlayback(false);
+    customLuts = restoreExtras(raw, proj.clips);
     const old = clips;
     clips = [];
     old.forEach(releaseClipMedia);
@@ -1570,11 +1657,11 @@ export function mountVideoEditor(
 
   async function openProjectPath(path: string) {
     if (isExporting) return showToast('Attendez la fin de l’exportation.');
-    let proj: ToolityyVidProject;
-    try { proj = parseVidProject(await rustApi.readTextFile(path)); }
+    let proj: ToolityyVidProject, raw = '';
+    try { raw = await rustApi.readTextFile(path); proj = parseVidProject(raw); }
     catch (e) { return showToast('Projet impossible à ouvrir : ' + (e instanceof SyntaxError ? 'fichier endommagé.' : errText(e))); }
     if (!(await confirmReplace()) || isExporting) return;
-    await loadProject(proj, path);
+    await loadProject(proj, path, raw);
   }
 
   async function saveProject(saveAs = false): Promise<void> {
@@ -1601,6 +1688,7 @@ export function mountVideoEditor(
   $('#veAddVideoBtn').addEventListener('click', pickMediaAndAdd); $('#veEmptyAddBtn').addEventListener('click', pickMediaAndAdd);
   $('#veAddAudioBtn').addEventListener('click', run(async () => { const picked = await rustApi.pickFile([{ name: 'Audio', extensions: ['mp3', 'wav', 'ogg', 'm4a', 'flac'] }], true); for (const p of picked) await addMediaPath(p); }));
   $('#veAddTextBtn').addEventListener('click', () => {
+    if (isLocked('text')) return;
     const txt = prompt('Texte du titre / sous-titre :', 'MON TITRE'); if (!txt || !txt.trim()) return;
     pushUndo(); clipSeq++;
     const clip: TimelineClip = { id: 'vc_' + clipSeq, track: 'text', name: `𝐓 ${txt.slice(0, 14)}`, startSec: playheadSec, durationSec: 4, inOffsetSec: 0, mediaType: 'text', text: txt.trim(), textColor: '#ffffff', hiColor: '#facc15', fontSize: 54, subtitleStyle: 'karaoke', volume: 100, speed: 1, opacity: 100, brightness: 100, contrast: 100, saturate: 100, fadeInSec: 0.2, fadeOutSec: 0.2, scale: 100, xOffset: 0, yOffset: 0 };
@@ -1608,6 +1696,7 @@ export function mountVideoEditor(
   });
 
   $('#veAutoSubBtn').addEventListener('click', async () => {
+    if (isLocked('text')) return;
     const target = clips.find((c) => c.id === selectedClipId && c.sourcePath) || clips.find((c) => c.sourcePath && (c.mediaType === 'video' || c.mediaType === 'audio'));
     if (!target || !target.sourcePath) return showToast('Ajoutez d’abord une vidéo ou un audio.');
     showToast('Détection des phrases parlées en cours…');
@@ -1629,6 +1718,7 @@ export function mountVideoEditor(
   });
 
   $('#veEditSubsBtn').addEventListener('click', () => {
+    if (isLocked('text')) return;
     const subs = clips.filter((c) => c.mediaType === 'text').sort((a, b) => a.startSec - b.startSec);
     if (!subs.length) return showToast('Aucun sous-titre ou titre sur la timeline.');
     const list = $('#veSubList'); list.innerHTML = '';
@@ -1652,6 +1742,7 @@ export function mountVideoEditor(
   $('#veCutSilencesBtn').addEventListener('click', async () => {
     const target = clips.find((c) => c.id === selectedClipId && c.sourcePath) || clips.find((c) => c.sourcePath && c.mediaType === 'video');
     if (!target || !target.sourcePath) return showToast('Sélectionnez un clip vidéo ou audio.');
+    if (isLocked(target.track)) return;
     showToast('Suppression automatique des silences…');
     try {
       const segs = mapSourceSegments(target, await rustApi.videoDetectSpeech(target.sourcePath));
@@ -1682,7 +1773,8 @@ export function mountVideoEditor(
     } catch (e: any) { showToast('Erreur : ' + errText(e)); }
   });
 
-  $('#veBeatsBtn').addEventListener('click', async () => {
+  $('#veBeatsBtn').addEventListener('click', async (ev) => {
+    if ((ev as MouseEvent).shiftKey) { beatMarkers = []; markChanged(); renderTimeline(); return showToast('Temps forts effacés.'); }
     const target = clips.find((c) => c.id === selectedClipId && (c.peaks?.length || c.sourcePath)) || clips.find((c) => c.peaks?.length || c.sourcePath);
     if (!target) return showToast('Sélectionnez un clip audio ou vidéo.');
     const peaks = target.sourcePath ? await rustApi.videoExtractPeaks(target.sourcePath, 400).catch(() => []) : target.peaks || [];
@@ -1696,12 +1788,15 @@ export function mountVideoEditor(
 
   $('#veMarkerBtn').addEventListener('click', () => {
     const t = Math.round(playheadSec * 100) / 100;
-    if (!manualMarkers.includes(t)) { manualMarkers = [...manualMarkers, t]; markChanged(); }
+    const near = manualMarkers.find((m) => Math.abs(m - playheadSec) < 0.06);
+    if (near !== undefined) { manualMarkers = manualMarkers.filter((m) => m !== near); markChanged(); renderTimeline(); return showToast('Repère retiré.'); }
+    manualMarkers = [...manualMarkers, t]; markChanged();
     renderTimeline(); showToast(`🔖 Repère posé à ${fmtTimecode(t)}`);
   });
 
   $('#veRecMicBtn').addEventListener('click', async () => {
     if (micRec && micRec.state === 'recording') { micRec.stop(); $('#veRecMicBtn').textContent = '🔴 Micro'; return; }
+    if (isLocked('audio')) return;
     try {
       micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
       const chunks: BlobPart[] = []; micRec = new MediaRecorder(micStream); const startAt = playheadSec, t0 = Date.now();
@@ -1743,7 +1838,7 @@ export function mountVideoEditor(
   $('#veSplitBtn').addEventListener('click', () => {
     const c = clips.find((x) => x.id === selectedClipId);
     if (!c || playheadSec <= c.startSec + 0.1 || playheadSec >= c.startSec + c.durationSec - 0.1) return showToast('Placez le curseur rouge sur le clip.');
-    if (trackState[c.track].locked) return showToast('🔒 Cette piste est verrouillée.');
+    if (isLocked(c.track)) return;
     pushUndo(); clipSeq++;
     const ramped = Boolean(c.speedRamp && c.speedRamp !== 'flat');
     const { first, second } = splitClip(c, playheadSec - c.startSec);
@@ -1755,7 +1850,7 @@ export function mountVideoEditor(
     if (ramped) showToast('Clip scindé : la courbe de vitesse devient une vitesse constante dans chaque partie.');
   });
   $('#veDupBtn').addEventListener('click', () => {
-    const c = clips.find((x) => x.id === selectedClipId); if (!c) return;
+    const c = clips.find((x) => x.id === selectedClipId); if (!c || isLocked(c.track)) return;
     pushUndo(); clipSeq++;
     const mates = clips.filter((x) => x.track === c.track), at = c.startSec + c.durationSec;
     const free = !mates.some((x) => x !== c && x.startSec < at + c.durationSec - 0.01 && x.startSec + x.durationSec > at + 0.01);
@@ -1765,13 +1860,14 @@ export function mountVideoEditor(
   });
   $('#veDetachAudioBtn').addEventListener('click', () => {
     const c = clips.find((x) => x.id === selectedClipId && x.mediaType === 'video'); if (!c || !c.mediaUrl) return showToast('Sélectionnez un clip vidéo.');
+    if (isLocked(c.track) || isLocked('audio')) return;
     pushUndo(); clipSeq++;
     const url = c.fullUrl || c.mediaUrl;
     const audioClip: TimelineClip = { id: 'vc_' + clipSeq, track: 'audio', name: `🔊 ${c.name}`, sourcePath: c.sourcePath, mediaType: 'audio', mediaUrl: url, audioEl: makeMediaEl('audio', url) as HTMLAudioElement, startSec: c.startSec, durationSec: c.durationSec, inOffsetSec: c.inOffsetSec, peaks: c.peaks, volume: c.volume, speed: c.speed, speedRamp: c.speedRamp, audioEq: c.audioEq, opacity: 100, brightness: 100, contrast: 100, saturate: 100, fadeInSec: c.fadeInSec, fadeOutSec: c.fadeOutSec, scale: 100, xOffset: 0, yOffset: 0 };
     c.volume = 0; clips.push(audioClip); selectedClipId = audioClip.id; renderTimeline(); syncInspector(); syncMediaPlayback();
   });
   $('#veFreezeBtn').addEventListener('click', run(async () => {
-    if (!clips.length) return;
+    if (!clips.length || isLocked('video2')) return;
     renderCleanFrame();
     const at = playheadSec, blob = dataUrlToBlob(canvas.toDataURL('image/jpeg', 0.95));
     renderFrame();
@@ -1805,17 +1901,17 @@ export function mountVideoEditor(
     clip.videoEl = undefined; clip.audioEl = undefined; clip.imgEl = undefined;
   }
 
-  $('#veDelClipBtn').addEventListener('click', () => {
+  const removeSelected = (closeGap: boolean) => {
     const sel = clips.find((c) => c.id === selectedClipId);
-    if (!sel) return;
-    if (trackState[sel.track].locked) return showToast('🔒 Cette piste est verrouillée.');
+    if (!sel || isLocked(sel.track)) return;
     pushUndo();
-    const removed = clips.find((c) => c.id === selectedClipId);
-    clips = clips.filter((c) => c.id !== selectedClipId);
-    if (removed) releaseClipMedia(removed);
+    clips = closeGap ? rippleRemove(clips, sel.id) : clips.filter((c) => c !== sel);
+    releaseClipMedia(sel);
     selectedClipId = null;
-    renderTimeline(); syncInspector(); renderFrame();
-  });
+    renderTimeline(); syncInspector(); syncMediaPlayback(); renderFrame();
+  };
+  $('#veDelClipBtn').addEventListener('click', () => removeSelected(false));
+  $('#veRippleBtn').addEventListener('click', () => removeSelected(true));
 
   $('#veProxyBtn').addEventListener('click', async () => {
     const c = clips.find((x) => x.id === selectedClipId && x.sourcePath); if (!c || !c.sourcePath) return;
@@ -1849,13 +1945,14 @@ export function mountVideoEditor(
   $('#veOpenProjBtn').addEventListener('click', run(async () => { const picked = await rustApi.pickFile([{ name: 'Projet Vidéo Toolityy', extensions: ['toolityy-vid'] }]); if (picked[0]) await openProjectPath(picked[0]); }));
   const recover = async (raw: string) => {
     if (!raw || !(await confirmReplace()) || isExporting) return;
-    await loadProject(parseVidProject(raw), null);
+    await loadProject(parseVidProject(raw), null, raw);
     savedRevision = -1; // recovered but not saved by the user yet
   };
   $('#veRecoverBtn').addEventListener('click', run(async () => recover(recoverRaw || (await rustApi.storeGet<string>(AUTOSAVE_VID_KEY, '')))));
   $('#veRecoverPrevBtn').addEventListener('click', run(async () => recover(recoverPrevRaw)));
 
   $('#veImpSrtBtn').addEventListener('click', run(async () => {
+    if (isLocked('text')) return;
     const picked = await rustApi.pickFile([{ name: 'Sous-titres', extensions: ['srt', 'vtt'] }]); if (!picked[0]) return;
     const cues = parseSrtContent(await rustApi.readTextFile(picked[0])); if (!cues.length) return showToast('Aucun sous-titre valide.');
     pushUndo();
@@ -1891,7 +1988,7 @@ export function mountVideoEditor(
   });
 
   for (const evName of ['input', 'change', 'click']) $('#veInspector').addEventListener(evName, (e) => { editControl = (e.target as HTMLElement).id; }, true);
-  const updSel = (fn: (c: TimelineClip) => void) => { const c = clips.find((x) => x.id === selectedClipId); if (!c) return; pushUndoForEdit(c.id); fn(c); renderTimeline(); syncMediaPlayback(); renderFrame(); };
+  const updSel = (fn: (c: TimelineClip) => void) => { const c = clips.find((x) => x.id === selectedClipId); if (!c) return; if (isLocked(c.track)) return syncInspector(); pushUndoForEdit(c.id); fn(c); renderTimeline(); syncMediaPlayback(); renderFrame(); };
   $('#veClipStart').addEventListener('change', (e) => updSel((c) => { c.startSec = Math.max(0, Number((e.target as HTMLInputElement).value) || 0); }));
   $('#veClipDur').addEventListener('change', (e) => { updSel((c) => { c.durationSec = Math.min(maxClipDuration(c, mediaDuration(c)), Math.max(0.2, Number((e.target as HTMLInputElement).value) || 1)); }); syncInspector(); });
   $('#veCensorMode').addEventListener('change', (e) => updSel((c) => { c.censorMode = (e.target as HTMLSelectElement).value as CensorModeKind; }));
@@ -1902,6 +1999,55 @@ export function mountVideoEditor(
   $('#veSubStyle').addEventListener('change', (e) => updSel((c) => { c.subtitleStyle = (e.target as HTMLSelectElement).value as SubtitleStyleKind; }));
   $('#veClipColor').addEventListener('input', (e) => updSel((c) => { c.textColor = (e.target as HTMLInputElement).value; }));
   $('#veClipHiCol').addEventListener('input', (e) => updSel((c) => { c.hiColor = (e.target as HTMLInputElement).value; }));
+  $('#veClipFont').addEventListener('change', (e) => updSel((c) => { c.fontFamily = (e.target as HTMLInputElement).value.trim() || undefined; }));
+  for (const [id, k] of CROP_IDS) $(id).addEventListener('change', (e) => {
+    updSel((c) => { c.crop = cleanCrop({ ...(c.crop || {}), [k]: Number((e.target as HTMLInputElement).value) || 0 }); });
+    syncInspector();
+  });
+  $('#veCubeBtn').addEventListener('click', run(async () => {
+    const c = clips.find((x) => x.id === selectedClipId && (x.mediaType === 'video' || x.mediaType === 'image'));
+    if (!c) return showToast('Sélectionnez une vidéo ou une image.');
+    if (isLocked(c.track)) return;
+    const [path] = await rustApi.pickFile([{ name: 'Filtre de couleur', extensions: ['cube'] }]);
+    if (!path) return;
+    const lut = parseCube(await rustApi.readTextFile(path), baseName(path).replace(/\.cube$/i, ''));
+    const id = 'cube_' + Date.now().toString(36);
+    customLuts.set(id, lut);
+    if (clips.includes(c)) { pushUndo(); c.cubeId = id; syncInspector(); renderFrame(); showToast(`Filtre appliqué : ${lut.name}`); }
+  }));
+  $('#veCubeDelBtn').addEventListener('click', () => { updSel((c) => { c.cubeId = undefined; }); syncInspector(); });
+
+  /** Puts a processed copy in place of the source of every clip cut from the same file. */
+  const processSource = (kind: 'stabilize' | 'denoise') => run(async () => {
+    const c = clips.find((x) => x.id === selectedClipId && x.sourcePath && !x.problem);
+    if (!c || isLocked(c.track)) return;
+    stopPlayback(false);
+    const old = c.sourcePath!, made = await runVideoTool(kind, old, showToast);
+    if (!made) return;
+    const same = clips.filter((x) => x.sourcePath === old && !trackState[x.track].locked && (kind === 'denoise' || x.mediaType === 'video'));
+    if (!same.length || isExporting) return showToast(`Fichier créé : ${made}`);
+    pushUndo();
+    const before = same.map((x) => ({ ...x }));
+    for (const x of same) { x.sourcePath = made; x.fullUrl = undefined; x.videoEl = undefined; x.audioEl = undefined; x.mediaUrl = undefined; }
+    before.forEach(releaseClipMedia);
+    for (const x of same) await hydrateClipElements(x);
+    renderTimeline(); syncInspector(); syncMediaPlayback(); renderFrame();
+    showToast(`${kind === 'stabilize' ? 'Vidéo stabilisée' : 'Bruit réduit'} : ${baseName(made)}. L’original est intact.`);
+  });
+  $('#veStabBtn').addEventListener('click', processSource('stabilize'));
+  $('#veDenoiseBtn').addEventListener('click', processSource('denoise'));
+  const recordScreen = run(() => openScreenRecorder({ showToast, openInEditor: addMediaPath }));
+  $('#veRecScreenBtn').addEventListener('click', recordScreen); $('#veEmptyRecBtn').addEventListener('click', recordScreen);
+
+  const gpuBox = $<HTMLInputElement>('#veGpu');
+  void gpuAllowed().then((on) => { gpuBox.checked = on; });
+  gpuBox.addEventListener('change', run(async () => {
+    await rustApi.storeSet(GPU_KEY, gpuBox.checked);
+    if (!gpuBox.checked) return showToast('Export par le processeur.');
+    const found = await videoTools.detectGpu();
+    showToast(found ? `Export accéléré : ${found}.` : 'Aucune carte graphique utilisable trouvée : l’export se fera avec le processeur.');
+  }));
+
   $('#veClipFsz').addEventListener('input', (e) => updSel((c) => { c.fontSize = Number((e.target as HTMLInputElement).value); $('#veClipFszVal').textContent = String(c.fontSize); }));
 
   const previewClipTransition = () => {
@@ -1991,7 +2137,7 @@ export function mountVideoEditor(
   }
 
   /** Plays the edit once and records it. Returns null if the user cancelled. */
-  async function captureTimeline(total: number): Promise<Blob | null> {
+  async function captureTimeline(total: number, reencoded: boolean): Promise<Blob | null> {
     stopPlayback(true);
     await resumeAudio();
     syncMediaPlayback();
@@ -2010,7 +2156,9 @@ export function mountVideoEditor(
     } else if (clips.some(hasSound)) throw new Error('le son ne peut pas être enregistré (aucun périphérique audio actif).');
 
     const recMime = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp9', 'video/webm'].find((m) => MediaRecorder.isTypeSupported(m)) || 'video/webm';
-    const rec = new MediaRecorder(stream, { mimeType: recMime, videoBitsPerSecond: projW * projH >= 3840 * 2160 ? 16_000_000 : 8_000_000 });
+    // A copy that will be encoded again must lose almost nothing the first time.
+    const workRate = Math.round(Math.max(12e6, Math.min(60e6, projW * projH * projFps * 0.35)));
+    const rec = new MediaRecorder(stream, { mimeType: recMime, videoBitsPerSecond: reencoded ? workRate : projW * projH >= 3840 * 2160 ? 16_000_000 : 8_000_000 });
     const chunks: BlobPart[] = [];
     // A hidden window is no longer drawn: wait for it rather than record a frozen picture.
     const onVisibility = () => {
@@ -2073,7 +2221,7 @@ export function mountVideoEditor(
       const res = await rustApi.videoExportFfmpeg({
         // FFmpeg reads the parts as a single file.
         inputPath: parts.length > 1 ? 'concat:' + parts.join('|') : parts[0],
-        outputPath: path, format: ext, width: projW, height: projH, fps: projFps, crf: 20, durationSec: total, cleanupInput: parts.length === 1
+        outputPath: path, format: ext === 'mp4' && $<HTMLSelectElement>('#veCodecSel').value === 'hevc' ? 'mp4_hevc' : ext, useGpu: gpuBox.checked, width: projW, height: projH, fps: projFps, crf: 20, durationSec: total, cleanupInput: parts.length === 1
       });
       if (res.cancelled) return false;
       if (!res.ok) throw new Error(res.message || 'erreur FFmpeg.');
@@ -2092,10 +2240,11 @@ export function mountVideoEditor(
     const broken = clips.filter((c) => c.problem);
     if (broken.length && !(await confirm(`${broken.length} clip(s) ⚠️ introuvable(s) ou illisible(s) seront absents de la vidéo. Exporter quand même ?`))) return;
     const picked = await rustApi.saveFilePath(`${safeFileName(projName)}.mp4`, [
-      { name: 'Vidéo MP4 (H.264 universel)', extensions: ['mp4'] },
+      { name: $<HTMLSelectElement>('#veCodecSel').value === 'hevc' ? 'Vidéo MP4 (HEVC / H.265)' : 'Vidéo MP4 (H.264 universel)', extensions: ['mp4'] },
       { name: 'Vidéo WebM', extensions: ['webm'] },
       { name: 'GIF animé', extensions: ['gif'] },
-      { name: 'Audio MP3', extensions: ['mp3'] }
+      { name: 'Audio MP3', extensions: ['mp3'] },
+      { name: 'Audio WAV', extensions: ['wav'] }
     ]);
     if (!picked || isExporting || !clips.length) return;
     const plan = planExport(picked, [...clips.map((c) => c.sourcePath), projPath || undefined]);
@@ -2111,7 +2260,7 @@ export function mountVideoEditor(
     let restoreProxies: (() => void) | null = null, blob: Blob | null = null, failure = '';
     try {
       restoreProxies = await useFullQuality();
-      blob = await captureTimeline(total);
+      blob = await captureTimeline(total, plan.ext !== 'webm');
       let ok = Boolean(blob);
       if (blob && plan.ext === 'webm') {
         const url = await blobToDataUrl(blob);
@@ -2149,7 +2298,7 @@ export function mountVideoEditor(
     if (e.code === 'Space') { e.preventDefault(); $('#vePlayBtn').click(); }
     else if (key === 's') $('#veSplitBtn').click();
     else if (key === 'm') $('#veMarkerBtn').click();
-    else if (e.key === 'Delete') $('#veDelClipBtn').click();
+    else if (e.key === 'Delete') $(e.shiftKey ? '#veRippleBtn' : '#veDelClipBtn').click();
     else if (!slider && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
       // One image at a time, or one second with Shift.
       e.preventDefault();

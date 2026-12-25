@@ -15,10 +15,10 @@ use walkdir::WalkDir;
 
 const VISUAL_EXTS: &[&str] = &[
     "jpg", "jpeg", "png", "webp", "bmp", "gif", "tif", "tiff", "ico", "tga", "avif", "svg",
-    "toolityy-img",
+    "toolityy-img", "heic", "heif",
 ];
 const RAW_EXTS: &[&str] = &["cr2", "cr3", "nef", "arw", "dng", "raf", "orf", "rw2", "pef", "srw"];
-const RUST_DECODE_EXTS: &[&str] = &["jpg", "jpeg", "png", "bmp", "tif", "tiff", "ico", "tga"];
+const RUST_DECODE_EXTS: &[&str] = &["jpg", "jpeg", "png", "bmp", "tif", "tiff", "ico", "tga", "heic", "heif"];
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -246,7 +246,7 @@ fn is_blocked_system_path(p: &Path) -> bool {
     unix_prefixes.iter().any(|u| s.starts_with(u))
 }
 
-fn safe_decode_limits() -> Limits {
+pub(crate) fn safe_decode_limits() -> Limits {
     let mut lim = Limits::default();
     lim.max_image_width = Some(16_384);
     lim.max_image_height = Some(16_384);
@@ -383,7 +383,11 @@ fn inspect_photo_entry(p: &Path) -> Option<PhotoFileEntry> {
     let mut height = 0;
     let mut exif = PhotoExifSummary::default();
 
-    if !is_raw && !is_project {
+    if crate::heic::is_heic_ext(&ext) {
+        if let Some((w, h, details)) = crate::heic::info(p) {
+            (width, height, exif) = (w, h, details);
+        }
+    } else if !is_raw && !is_project {
         let (w, h) = read_image_dimensions_fast(p, &ext);
         width = w;
         height = h;
@@ -778,12 +782,16 @@ pub fn get_thumbnails_batch(paths: Vec<String>, max_size: u32) -> HashMap<String
                 }
             }
 
-            let file = File::open(p).ok()?;
-            let mut reader = image::ImageReader::new(BufReader::new(file))
-                .with_guessed_format()
-                .ok()?;
-            reader.limits(safe_decode_limits());
-            let mut img = reader.decode().ok()?;
+            let mut img = if crate::heic::is_heic_ext(&ext) {
+                crate::heic::decode_sized(p, 240.min(size_px)).ok()?
+            } else {
+                let file = File::open(p).ok()?;
+                let mut reader = image::ImageReader::new(BufReader::new(file))
+                    .with_guessed_format()
+                    .ok()?;
+                reader.limits(safe_decode_limits());
+                reader.decode().ok()?
+            };
 
             if ext == "jpg" || ext == "jpeg" {
                 let ori = read_jpeg_exif_summary(p).orientation;
@@ -869,7 +877,7 @@ fn flatten_on_white(img: DynamicImage) -> image::RgbImage {
     })
 }
 
-fn write_dynamic_image(img: DynamicImage, dest: &Path, fmt: ImageFormat, quality: u8) -> Result<u64, String> {
+pub(crate) fn write_dynamic_image(img: DynamicImage, dest: &Path, fmt: ImageFormat, quality: u8) -> Result<u64, String> {
     if is_blocked_system_path(dest) {
         return Err("Écriture bloquée dans un dossier système protégé.".into());
     }
@@ -926,6 +934,16 @@ pub fn encode_rgba_to_file(
     })
 }
 
+fn decode_photo(src: &Path) -> Result<DynamicImage, String> {
+    if src.extension().and_then(|s| s.to_str()).is_some_and(crate::heic::is_heic_ext) {
+        return crate::heic::decode(src);
+    }
+    let file = File::open(src).map_err(|e| format!("Lecture impossible : {}", e))?;
+    let mut reader = image::ImageReader::new(BufReader::new(file)).with_guessed_format().map_err(|e| format!("Format illisible : {}", e))?;
+    reader.limits(safe_decode_limits());
+    reader.decode().map_err(|e| format!("Décodage impossible : {}", e))
+}
+
 pub fn batch_convert_photos(jobs: Vec<PhotoBatchJob>) -> PhotoBatchReport {
     let results: Vec<PhotoBatchItemResult> = jobs
         .par_iter()
@@ -946,38 +964,7 @@ pub fn batch_convert_photos(jobs: Vec<PhotoBatchJob>) -> PhotoBatchReport {
                 }
             };
 
-            let file = match File::open(src) {
-                Ok(f) => f,
-                Err(e) => {
-                    return PhotoBatchItemResult {
-                        src_path: job.src_path.clone(),
-                        dest_path: job.dest_path.clone(),
-                        ok: false,
-                        size_before,
-                        size_after: 0,
-                        error: Some(format!("Lecture impossible : {}", e)),
-                    };
-                }
-            };
-
-            let reader = match image::ImageReader::new(BufReader::new(file)).with_guessed_format() {
-                Ok(mut r) => {
-                    r.limits(safe_decode_limits());
-                    r
-                }
-                Err(e) => {
-                    return PhotoBatchItemResult {
-                        src_path: job.src_path.clone(),
-                        dest_path: job.dest_path.clone(),
-                        ok: false,
-                        size_before,
-                        size_after: 0,
-                        error: Some(format!("Format illisible : {}", e)),
-                    };
-                }
-            };
-
-            let mut img = match reader.decode() {
+            let mut img = match decode_photo(src) {
                 Ok(im) => im,
                 Err(e) => {
                     return PhotoBatchItemResult {
@@ -986,7 +973,7 @@ pub fn batch_convert_photos(jobs: Vec<PhotoBatchJob>) -> PhotoBatchReport {
                         ok: false,
                         size_before,
                         size_after: 0,
-                        error: Some(format!("Décodage impossible : {}", e)),
+                        error: Some(e),
                     };
                 }
             };

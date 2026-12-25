@@ -7,7 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
  */
 const disk = new Map<string, Uint8Array>();
 const store = new Map<string, unknown>();
-const calls = { trash: [] as string[], batch: [] as any[] };
+const calls = { trash: [] as string[], batch: [] as any[], erased: [] as string[] };
+let noBin = false;
 let failWrite = '';
 let failStoreGet = false;
 let storeDelay = 0;
@@ -63,7 +64,8 @@ vi.mock('../api/tauriBridge', () => {
       return 1;
     },
     saveFilePath: async () => savePath,
-    trashItem: async (p: string) => { calls.trash.push(p); disk.delete(p); return true; },
+    trashItem: async (p: string) => { if (noBin) throw 'SANS_CORBEILLE : ce disque n’a pas de Corbeille'; calls.trash.push(p); disk.delete(p); return true; },
+    erasePermanently: async (p: string) => { calls.erased.push(p); disk.delete(p); return { deleted: 1, errors: [] }; },
   };
   return { isTauriRuntime: () => true, rustApi: new Proxy({}, { get: (_, k: string) => impl[k] ?? (async () => undefined) }) };
 });
@@ -255,7 +257,7 @@ async function openInStudio(p: string) {
 }
 
 beforeEach(async () => {
-  disk.clear(); store.clear(); calls.trash = []; calls.batch = []; failWrite = ''; failStoreGet = false; storeDelay = 0; savePath = null; answer = true;
+  disk.clear(); store.clear(); calls.trash = []; calls.batch = []; calls.erased = []; noBin = false; failWrite = ''; failStoreGet = false; storeDelay = 0; savePath = null; answer = true;
   installCanvas();
   const later = vi.fn(async () => answer);
   vi.stubGlobal('confirm', later); window.confirm = later as any;
@@ -431,6 +433,116 @@ describe('projects and files', () => {
     const ids = [...root.querySelectorAll<HTMLElement>('[data-lvis]')].map((b) => b.dataset.lvis);
     expect(ids.length).toBe(4);
     expect(new Set(ids).size).toBe(4);
+  });
+
+  const drafts = () => (store.get('photo_drafts_v1') as any[] | undefined) || [];
+  const paintRed = () => { setInput('#psColor', '#ff0000'); tool('brush'); drag([5, 5], [6, 5]); };
+
+  it('keeps one automatic copy per document and gives back the chosen one', async () => {
+    // The views of the tests above still have their copies to write.
+    await settle(3800); store.clear();
+    await openInStudio(A); paintRed(); await settle(3800);
+    await openInStudio(B); paintRed(); await settle(3800);
+    expect(drafts().map((d) => d.name).sort()).toEqual(['a.png', 'b.png']);
+    paintRed(); await settle(3800);
+    expect(drafts()).toHaveLength(2);
+    await mount();
+    expect($('#lrTopRecoverBtn').style.display).toBe('inline-flex');
+    click('#lrTopRecoverBtn'); await settle();
+    const row = [...document.querySelectorAll('[data-draft]')].find((r) => r.textContent!.includes('a.png'))!;
+    row.querySelector<HTMLButtonElement>('[data-take]')!.click(); await settle();
+    expect($('#pvTitleLabel').textContent).toBe('a.png');
+    expect(pixel(5, 5)).toEqual([255, 0, 0, 255]);
+    expect(ctrl.hasUnsavedChanges()).toBe(true);
+    // Saving the project removes its copy only.
+    savePath = 'C:\\Q\\a.toolityy-img';
+    click('#pvSaveProjBtn'); await settle();
+    expect(drafts().map((d) => d.name)).toEqual(['b.png']);
+  }, 30000);
+
+  it('keeps the copy left by the previous version', async () => {
+    await openInStudio(A);
+    savePath = 'C:\\Q\\old.toolityy-img'; click('#pvSaveProjBtn'); await settle();
+    store.set('autosave_photo_v1', new TextDecoder().decode(disk.get(savePath)!));
+    await mount();
+    expect(drafts()).toHaveLength(1);
+    expect(store.get('autosave_photo_v1')).toBe('');
+  });
+
+  it('saves with Ctrl+S to the known project without asking again', async () => {
+    const save = () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }));
+    await openInStudio(A); paintRed();
+    savePath = 'C:\\Q\\p.toolityy-img'; save(); await settle();
+    const first = disk.get(savePath)!.length;
+    paintRed(); savePath = null; click('#psAddLayerBtn'); save(); await settle();
+    expect(ctrl.hasUnsavedChanges()).toBe(false);
+    expect(disk.get('C:\\Q\\p.toolityy-img')!.length).toBeGreaterThan(first);
+  });
+
+  it('never replaces the original photo', async () => {
+    await openInStudio(A); paintRed();
+    const before = disk.get(A); savePath = A;
+    click('#pvSaveAsBtn'); await settle();
+    expect(disk.get(A)).toBe(before);
+    expect(toasts.pop()).toMatch(/jamais remplacée/);
+  });
+
+  it('offers the permanent deletion when the disk has no bin, and only after a yes', async () => {
+    await openInStudio(A); noBin = true;
+    (window.confirm as any).mockImplementation(async (m: string) => !m.includes('DÉFINITIVE'));
+    click('#pvTrashBtn'); await settle();
+    expect([calls.erased, disk.has(A)]).toEqual([[], true]);
+    (window.confirm as any).mockImplementation(async () => true);
+    click('#pvTrashBtn'); await settle();
+    expect(calls.erased).toEqual([A]);
+  });
+
+  it('keeps a text editable through a saved project, until it is painted on', async () => {
+    await openInStudio(A);
+    click('#psQuickTextBtn');
+    document.querySelector<HTMLTextAreaElement>('.ph-dialog [data-value]')!.value = 'Bonjour';
+    document.querySelector<HTMLButtonElement>('.ph-dialog [data-ok]')!.click(); await settle();
+    savePath = 'C:\\Q\\t.toolityy-img'; click('#pvSaveProjBtn'); await settle();
+    await ctrl.openFile(await openDto(savePath));
+    click('#psEditTextBtn');
+    const area = document.querySelector<HTMLTextAreaElement>('.ph-dialog [data-value]')!;
+    expect(area.value).toBe('Bonjour');
+    area.value = 'Salut';
+    document.querySelector<HTMLButtonElement>('.ph-dialog [data-ok]')!.click(); await settle();
+    expect($('#psLayersList').textContent).toContain('Salut');
+    click('#pvUndoBtn'); await settle();
+    expect($('#psLayersList').textContent).toContain('Bonjour');
+    tool('brush'); drag([5, 5], [6, 5]);
+    click('#psEditTextBtn');
+    expect(document.querySelector('.ph-dialog')).toBeNull();
+    click('#pvUndoBtn'); await settle(); click('#psEditTextBtn');
+    expect(document.querySelector('.ph-dialog')).not.toBeNull();
+  });
+
+  it('corrects the perspective of every layer, and undoes it', async () => {
+    const big = 'C:\\P\\big.png';
+    disk.set(big, picture(80, 60, (x, y) => [x * 3, y * 4, 0, 255]));
+    await openInStudio(big); click('#psAddMaskBtn'); await settle();
+    const before = screenPixels();
+    click('#pvPerspBtn');
+    const v = document.querySelector<HTMLInputElement>('.ph-dialog [data-v]')!;
+    v.value = '50'; v.dispatchEvent(new Event('input')); await settle();
+    document.querySelector<HTMLButtonElement>('.ph-dialog [data-ok]')!.click(); await settle(200);
+    const cv = $<HTMLCanvasElement>('#pvCanvas');
+    expect(cv.width).toBe(80); expect(cv.height).toBeGreaterThan(60);
+    near(pixel(0, 0), [36, 2, 0, 255], 4); // the top left corner now comes from 15 % further in
+    click('#pvUndoBtn'); await settle();
+    expect(screenPixels()).toEqual(before);
+  });
+
+  it('sends the photo on screen to the tools', async () => {
+    await openInStudio(A);
+    click('#pvSendExifBtn'); await settle();
+    const sent = (window as any).__TOOLITYY_PHOTO__;
+    expect([sent.tab, sent.file.name]).toEqual(['exif', 'a.png']);
+    expect(Array.from(await blobBytes(sent.file))).toEqual(Array.from(disk.get(A)!));
+    click('#pvSendIdBtn'); await settle();
+    expect((window as any).__TOOLITYY_PHOTO__.tab).toBe('idphoto');
   });
 
   it('refuses a damaged project and keeps the open document', async () => {

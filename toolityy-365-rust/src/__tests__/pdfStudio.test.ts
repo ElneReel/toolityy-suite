@@ -90,6 +90,8 @@ beforeAll(() => {
     encoded.push({ type, w: this.width, h: this.height, log: [...this.getContext('2d').log] });
     cb(new Blob([Uint8Array.from(atob(PNG), (c) => c.charCodeAt(0))], { type }));
   };
+  new Function(read('modules/pdf-text-edit.js'))();
+  new Function(read('modules/pdf-sign-ui.js'))();
   new Function(read('modules/pdf-studio.js'))();
 });
 
@@ -667,5 +669,86 @@ describe('other exports', () => {
     await until(() => /2 trouvé/.test($('#psSearchCount').textContent));
     $('#psSearchBtn').click();
     await until(() => $('#psStatusPage').textContent === 'Page 3 / 3');
+  });
+});
+
+describe('edit text inside the PDF', () => {
+  const rect = () => ({ left: 0, top: 0, right: 400, bottom: 600, width: 400, height: 600, x: 0, y: 0, toJSON: () => '' });
+  const pointer = (type: string, x: number, y: number) => Object.assign(new Event(type, { bubbles: true }), { clientX: x, clientY: y, button: 0, pointerId: 1 });
+  async function clickAt(x: number, y: number, to = [x, y]) {
+    const canvas = Array.from(root.querySelectorAll('canvas')).find((c: any) => c.id === 'psOverlayCanvas') as any;
+    canvas.getBoundingClientRect = rect;
+    canvas.setPointerCapture = () => {};
+    canvas.dispatchEvent(pointer('pointerdown', x, y));
+    await tick(60);
+    window.dispatchEvent(pointer('pointermove', to[0], to[1]));
+    window.dispatchEvent(pointer('pointerup', to[0], to[1]));
+    await tick(20);
+  }
+  const mode = () => $('[data-tool="edit-text"], [data-mode="edit-text"]').click();
+
+  it('replaces the text for good, and undo brings it back', async () => {
+    await open(await textPdf(['Cher DUPONT', 'Suite']));
+    mode();
+    await clickAt(80, 95);
+    const input = $('[data-le="text"]');
+    expect(input.value).toBe('Cher DUPONT');
+    input.value = 'Cher Martin';
+    $('[data-le="ok"]').click();
+    await until(() => toasts.some((t) => /remplacé dans le PDF/.test(t)));
+    let out = (await exportAs())!.bytes;
+    expect((await pdfText(out))[0]).toBe('Cher Martin');
+    expect(await dump(out)).not.toContain('DUPONT');
+    $('#psUndoBtn').click();
+    await tick(200);
+    out = (await exportAs())!.bytes;
+    expect((await pdfText(out))[0]).toBe('Cher DUPONT');
+    $('#psRedoBtn').click();
+    await tick(200);
+    expect((await pdfText((await exportAs())!.bytes))[0]).toBe('Cher Martin');
+  });
+
+  it('moves a line by dragging it', async () => {
+    await open(await textPdf(['Bouge']));
+    mode();
+    await clickAt(70, 95, [100, 145]);
+    await until(() => toasts.some((t) => /modifié dans le PDF/.test(t)));
+    const doc = await W.pdfjsLib.getDocument({ data: (await exportAs())!.bytes.slice() }).promise;
+    const it0 = (await (await doc.getPage(1)).getTextContent()).items[0];
+    expect(it0.transform[4]).toBeCloseTo(80, 0);
+    expect(it0.transform[5]).toBeCloseTo(450, 0);
+  });
+
+  it('says so when the old text can only be covered', async () => {
+    await open(await textPdf(['Bonjour']));
+    mode();
+    await clickAt(80, 95);
+    $('[data-le="text"]').value = '日本';
+    $('[data-le="ok"]').click();
+    await until(() => toasts.some((t) => /RESTE dans le PDF/.test(t)));
+    expect(await dump((await exportAs())!.bytes)).toContain('Bonjour');
+  });
+
+  it('signs the original bytes when nothing was changed', async () => {
+    const calls: any[] = [];
+    W.__TAURI_INTERNALS__ = { invoke: async (cmd: string, args: any) => { calls.push([cmd, args]); return cmd === 'pdf_sign' ? { pdf: btoa('%PDF'), signer: 'Zoé', selfSigned: false } : []; } };
+    try {
+      const bytes = await textPdf(['Contrat']);
+      await open(bytes);
+      const sign = async () => {
+        Object.defineProperty($('#psCertFile'), 'files', { value: [new File([new Uint8Array([1])], 'a.p12')], configurable: true });
+        $('#psCertFile').files[0].arrayBuffer = async () => new Uint8Array([1]).buffer;
+        $('#psCertPwd').value = 'secret';
+        const n = saved.length;
+        $('#psCertSign').click();
+        await until(() => saved.length > n);
+        return Uint8Array.from(atob(calls.pop()[1].request.pdf), (c) => c.charCodeAt(0));
+      };
+      expect(await sign()).toEqual(bytes);
+      expect($('#psCertPwd').value).toBe('');
+      expect(saved[0].name).toBe('doc-signe.pdf');
+      $('#psMetaTitle').value = 'Autre titre';
+      expect(await sign()).not.toEqual(bytes);
+    } finally { delete W.__TAURI_INTERNALS__; }
   });
 });

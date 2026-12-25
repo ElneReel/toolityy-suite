@@ -529,6 +529,11 @@
                     <button type="button" class="gdoc-menu-item" data-menu-act="redact-phones"><span>📞 Biffer tous les téléphones</span></button>
                     <div class="gdoc-menu-sep"></div>
                     <button type="button" class="gdoc-menu-item" data-menu-act="tab-doc"><span>💧 Ajouter un filigrane global</span></button>
+                    <div class="gdoc-menu-sep"></div>
+                    <button type="button" class="gdoc-menu-item" data-menu-act="cert-sign"><span>✍ Signer avec un certificat</span></button>
+                    <button type="button" class="gdoc-menu-item" data-menu-act="cert-verify"><span>✓ Vérifier les signatures</span></button>
+                    <button type="button" class="gdoc-menu-item" data-menu-act="cert-lock"><span>🔒 Protéger par mot de passe</span></button>
+                    <div class="gdoc-menu-sep"></div>
                     <button type="button" class="gdoc-menu-item" data-menu-act="sanitize"><span>🧹 Purger toutes les métadonnées (Sanitize)</span></button>
                   </div>
                 </div>
@@ -618,7 +623,7 @@
         <!-- ADOBE PRO TOOLS BAR -->
         <div class="studio-tools-bar" id="psToolsBar">
           <button type="button" class="pdf-tool-btn active" data-mode="select" title="Sélectionner, déplacer, redimensionner">✥ Sélection</button>
-          <button type="button" class="pdf-tool-btn" data-mode="edit-text" title="Cliquez sur un texte existant du PDF pour le remplacer">✏ Modifier texte</button>
+          <button type="button" class="pdf-tool-btn" data-mode="edit-text" title="Cliquez sur une ligne du PDF pour la modifier, glissez-la pour la déplacer">✏ Modifier texte</button>
           <button type="button" class="pdf-tool-btn" data-mode="text" title="Cliquez sur la page pour écrire ou utilisez + Zone de texte">T Texte</button>
           <button type="button" class="pdf-tool-btn" id="psQuickTextBoxBtn" title="Ajouter tout de suite une zone de texte au centre de la page">+ Zone texte</button>
           <button type="button" class="pdf-tool-btn" data-mode="table" title="Insérer un tableau éditable (colonnes × lignes)">▦ Tableau</button>
@@ -914,6 +919,7 @@
                 <p style="font-size:0.76rem;color:var(--text-muted);margin:0;">Purge auteur, logiciel, dates, sujet, métadonnées XMP et auteurs des annotations avant partage externe. Les pièces jointes et le contenu des images sont conservés.</p>
                 <button type="button" class="btn btn-sm btn-danger" id="psSanitizeBtn">🧹 Purger toutes les métadonnées</button>
               </div>
+              <div id="psCertBox" style="display:flex;flex-direction:column;gap:12px;"></div>
             </div>
 
             <!-- TAB 4: PRO TOOLS (OCR, SPLIT, COMPARE, COMMENTS, PREFLIGHT, PREPRESS) -->
@@ -1057,8 +1063,17 @@
       return pages[activePageIdx];
     }
 
+    // Text changed inside the PDF itself, kept with the source page it belongs to.
+    const pageEdits = (p) => (p.blankA4 ? undefined : (sources[p.sourceIdx].edits || {})[p.origIndex]);
+    const snapshot = (p) => Object.assign(cloneItems(p.items), { edits: pageEdits(p) });
+
+    let signedWarned = false;
     function pushUndo(p) {
-      p.undoStack.push(cloneItems(p.items));
+      if (!signedWarned && sources.some((s) => s.signed)) {
+        signedWarned = true;
+        setTimeout(() => showToast('Attention : ce PDF est signé par certificat. Le modifier annule la signature, qui sera retirée à l’export.'), 0);
+      }
+      p.undoStack.push(snapshot(p));
       if (p.undoStack.length > 35) p.undoStack.shift();
       p.redoStack = [];
       dirty = true;
@@ -1233,8 +1248,9 @@
       const { w, h } = await pageDisplaySize(p);
       const W = 780, H = (780 * h) / w;
       p.items = rotateItemsCw(p.items, W, H);
-      p.undoStack = p.undoStack.map((s) => rotateItemsCw(s, W, H));
-      p.redoStack = p.redoStack.map((s) => rotateItemsCw(s, W, H));
+      const turn = (s) => Object.assign(rotateItemsCw(s, W, H), { edits: s.edits });
+      p.undoStack = p.undoStack.map(turn);
+      p.redoStack = p.redoStack.map(turn);
       if (p.ocrWords) p.ocrWords = rotateWordsCw(p.ocrWords);
       p.extraRot = (p.extraRot + 90) % 360;
       dirty = true;
@@ -2194,6 +2210,237 @@
     }
 
     // =======================================================================
+    // EDIT EXISTING TEXT: REPLACED INSIDE THE PDF (pdf-text-edit.js)
+    // =======================================================================
+    const siblings = {};
+    function loadSibling(file, name) {
+      if (window[name]) return Promise.resolve(window[name]);
+      siblings[file] = siblings[file] || new Promise((resolve, reject) => {
+        const s = document.createElement('script');
+        s.src = `./modules/${file}`;
+        s.onload = () => resolve(window[name]);
+        s.onerror = () => { delete siblings[file]; reject(new Error(`${file} introuvable`)); };
+        document.head.appendChild(s);
+      });
+      return siblings[file];
+    }
+
+    let textBusy = false; // the PDF is being written again
+
+    async function textContext(p) {
+      const src = sources[p.sourceIdx];
+      if (p.blankA4 || !src || src.rasterOnly) return null;
+      const T = await loadSibling('pdf-text-edit.js', 'ToolityyPdfText');
+      await T.prepare();
+      if (!src.work) src.work = await window.PDFLib.PDFDocument.load(src.bytes, { updateMetadata: false });
+      const page = src.work.getPage(p.origIndex);
+      const box = pageViewBox(page);
+      const rot = normRot(page.getRotation().angle + p.extraRot);
+      const toDisplay = (q) => {
+        const fx = (q.x - box.x) / box.width, fy = (q.y - box.y) / box.height;
+        const [x, y] = rot === 90 ? [fy, fx] : rot === 180 ? [1 - fx, fy] : rot === 270 ? [1 - fy, 1 - fx] : [fx, 1 - fy];
+        return { x, y };
+      };
+      return { T, src, lines: T.analyzePage(src.work, page).lines, toPage: (q) => displayPointToPage(q.x, q.y, rot, box), toDisplay };
+    }
+
+    // The edited PDF becomes the source: screen, search and every export follow it.
+    async function publishSource(src, doc) {
+      dropUnreachable(doc.context);
+      const bytes = await doc.save({ updateFieldAppearances: false });
+      const old = src.pdfJsDoc;
+      const next = await window.pdfjsLib.getDocument({ data: bytes.slice(), isEvalSupported: false }).promise;
+      // Values typed in the form panel live in the previous pdf.js document.
+      for (const [k, v] of Object.entries((old.annotationStorage && old.annotationStorage.getAll && old.annotationStorage.getAll()) || {})) next.annotationStorage.setValue(k, v);
+      Object.assign(src, { bytes, pdfJsDoc: next, work: doc });
+      searchMatches = [];
+      $('#psSearchCount', root).textContent = '';
+      renderThumbnails();
+      await renderActivePage();
+      try { await old.destroy(); } catch {}
+    }
+
+    async function applyLineEdit(p, edit) {
+      const { T, src } = await textContext(p);
+      const res = T.applyEdit(src.work, p.origIndex, edit); // throws before changing anything
+      if (res.unchanged) return res;
+      const before = src.edits;
+      src.base = src.base || src.bytes;
+      pushUndo(p);
+      src.edits = { ...before, [p.origIndex]: [...((before || {})[p.origIndex] || []), edit] };
+      try {
+        await publishSource(src, src.work);
+      } catch (err) {
+        src.edits = before;
+        src.work = null;
+        p.undoStack.pop();
+        updateUndoRedoUI();
+        throw err;
+      }
+      return res;
+    }
+
+    // Undo / redo: start again from the original file with the edits that remain.
+    async function restoreEdits(p, edits) {
+      if (p.blankA4 || pageEdits(p) === edits) return;
+      const src = sources[p.sourceIdx];
+      textBusy = true;
+      try {
+        const T = await loadSibling('pdf-text-edit.js', 'ToolityyPdfText');
+        src.edits = { ...src.edits, [p.origIndex]: edits };
+        const doc = await window.PDFLib.PDFDocument.load(src.base, { updateMetadata: false });
+        for (const [i, list] of Object.entries(src.edits)) for (const e of list || []) T.applyEdit(doc, Number(i), e);
+        await publishSource(src, doc);
+      } catch (err) {
+        console.error(err);
+        showToast('Cette étape n’a pas pu être annulée ou rétablie.');
+      } finally {
+        textBusy = false;
+      }
+    }
+
+    // Old method, when the text cannot be reached safely: covered, not removed.
+    function coverText(p, box, newVal, why) {
+      pushUndo(p);
+      p.items.push({ id: uid(), type: 'whiteout', x: box.x - 0.003, y: box.y - 0.002, w: box.w + 0.008, h: box.h + 0.004, opacity: 1 });
+      if (newVal) {
+        const item = {
+          id: uid(), type: 'text', x: box.x, y: box.y, text: newVal, sizeNorm: box.fontSizeNorm, color: styleState.color,
+          fontFamily: styleState.fontFamily, bold: styleState.bold, italic: styleState.italic, underline: styleState.underline,
+          align: styleState.align, rotDeg: 0, textBg: false, opacity: 1
+        };
+        p.items.push(item);
+        selectedId = item.id;
+      }
+      redrawOverlay();
+      showToast(`⚠ Remplacement direct impossible (${why}). L’ancien texte est caché mais RESTE dans le PDF : pour une donnée sensible, utilisez Biffer.`);
+    }
+
+    async function startLineEdit(p, pt, e) {
+      if (textBusy) return showToast('Modification précédente en cours…');
+      const from = { x: e.clientX, y: e.clientY };
+      const released = new Promise((resolve) => window.addEventListener('pointerup', resolve, { once: true }));
+      let ctx = null;
+      try { ctx = await textContext(p); } catch (err) { console.warn('text edit', err); }
+      if (curPage() !== p || mode !== 'edit-text') return;
+      const at = ctx && ctx.toPage(pt);
+      const idx = ctx ? ctx.T.hitLine(ctx.lines, at.x, at.y) : -1;
+      const line = idx >= 0 ? ctx.lines[idx] : null;
+      let box = currentPageTextBoxes.find((b) => pt.x >= b.x - 0.006 && pt.x <= b.x + b.w + 0.008 && pt.y >= b.y - 0.006 && pt.y <= b.y + b.h + 0.008);
+      if (!line && !box) return showToast('Cliquez directement sur un texte du PDF pour le modifier.');
+      const quad = (dx = 0, dy = 0) => ctx.T.lineQuad(line).map((q) => ctx.toDisplay({ x: q.x + dx, y: q.y + dy }));
+      if (line) {
+        const q = quad();
+        const xs = q.map((c) => c.x), ys = q.map((c) => c.y);
+        const lineBox = { x: Math.min(...xs), y: Math.min(...ys), w: Math.max(...xs) - Math.min(...xs), h: Math.max(...ys) - Math.min(...ys), fontSizeNorm: line.size / currentPagePt.w, str: line.text };
+        if (line.editable || !box) box = lineBox;
+      }
+      const dispW = overlayCanvas.getBoundingClientRect().width;
+      if (!line || !line.editable) {
+        const why = line ? line.reason : 'texte introuvable dans la page';
+        showToast(`Ce texte ne peut pas être remplacé directement (${why}) : il sera seulement caché.`);
+        return openInlineTextEditor(box.x, box.y, box.str, (v) => coverText(p, box, v, why), box.fontSizeNorm * dispW);
+      }
+
+      // Dragging moves the line, a simple click opens the editor.
+      const shift = (ev) => {
+        const r = overlayCanvas.getBoundingClientRect();
+        const to = ctx.toPage({ x: pt.x + (ev.clientX - from.x) / r.width, y: pt.y + (ev.clientY - from.y) / r.height });
+        return Math.hypot(ev.clientX - from.x, ev.clientY - from.y) > 6 ? { dx: to.x - at.x, dy: to.y - at.y } : null;
+      };
+      const frame = (d = {}) => {
+        redrawOverlay();
+        const q = quad(d.dx, d.dy);
+        overlayCtx.save();
+        overlayCtx.strokeStyle = '#2563eb';
+        overlayCtx.setLineDash([5, 4]);
+        overlayCtx.beginPath();
+        q.forEach((c, i) => overlayCtx[i ? 'lineTo' : 'moveTo'](c.x * overlayCanvas.width, c.y * overlayCanvas.height));
+        overlayCtx.closePath();
+        overlayCtx.stroke();
+        overlayCtx.restore();
+      };
+      const onMove = (ev) => frame(shift(ev) || {});
+      frame();
+      window.addEventListener('pointermove', onMove);
+      const up = await released;
+      window.removeEventListener('pointermove', onMove);
+      if (curPage() !== p) return;
+      const commit = async (change) => {
+        if (textBusy) return;
+        textBusy = true;
+        overlayCanvas.style.cursor = 'progress';
+        try {
+          const res = await applyLineEdit(p, { line: idx, old: line.text, ...change });
+          redrawOverlay();
+          if (res.unchanged) return;
+          showToast((change.text === '' ? 'Texte supprimé du PDF.' : change.text !== undefined && change.text !== line.text ? 'Texte remplacé dans le PDF : l’ancien n’y est plus.' : 'Texte modifié dans le PDF.')
+            + (res.fallback ? ' La police d’origine n’a pas toutes ces lettres : une police proche est utilisée.' : '')
+            + (res.overflow ? ' ⚠ Le nouveau texte dépasse sa place : vérifiez la fin de la ligne.' : ''));
+        } catch (err) {
+          redrawOverlay();
+          if (!(err instanceof ctx.T.CannotEdit)) console.error(err);
+          const why = err instanceof ctx.T.CannotEdit ? err.message : 'PDF inhabituel';
+          if (change.text === undefined || change.text === line.text) showToast(`Modification impossible : ${why}.`);
+          else coverText(p, box, change.text, why);
+        } finally {
+          textBusy = false;
+          overlayCanvas.style.cursor = 'text';
+        }
+      };
+      const moved = shift(up);
+      if (moved) return commit(moved);
+      openLineEditor(box, line, commit);
+    }
+
+    function openLineEditor(box, line, commit) {
+      const existing = $('.inline-text-editor-wrap', canvasWrap);
+      if (existing) existing.remove();
+      const hex = (c) => `#${c.map((v) => Math.round(Math.max(0, Math.min(1, v)) * 255).toString(16).padStart(2, '0')).join('')}`;
+      const size = Math.round(line.size * 10) / 10;
+      const color = line.rgb ? hex(line.rgb) : '#000000';
+      const wrap = document.createElement('div');
+      wrap.className = 'inline-text-editor-wrap';
+      wrap.style.cssText = `position:absolute;z-index:40;left:${Math.min(55, Math.max(2, box.x * 100))}%;top:${Math.min(86, Math.max(2, (box.y + box.h) * 100 + 0.5))}%;display:flex;flex-direction:column;gap:5px;width:min(420px,44%);min-width:250px;background:var(--bg-soft,#fff);border:1px solid var(--border);border-radius:8px;padding:8px;box-shadow:0 6px 20px rgba(0,0,0,.18);`;
+      wrap.innerHTML = `
+        <input class="input" data-le="text" aria-label="Texte de la ligne" style="padding:6px 8px;" />
+        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:0.76rem;">
+          <label style="display:flex;gap:4px;align-items:center;">Taille <input class="input" data-le="size" type="number" min="1" max="400" step="0.5" style="width:68px;padding:3px 5px;" /></label>
+          <label style="display:flex;gap:4px;align-items:center;">Couleur <input data-le="color" type="color" style="width:28px;height:24px;padding:0;" /></label>
+          <button type="button" class="btn btn-sm btn-danger" data-le="del" title="Supprimer cette ligne du PDF">Supprimer</button>
+          <span style="flex:1;"></span>
+          <button type="button" class="btn btn-sm" data-le="no">Annuler</button>
+          <button type="button" class="btn btn-sm btn-primary" data-le="ok">Valider</button>
+        </div>`;
+      const el = (k) => wrap.querySelector(`[data-le="${k}"]`);
+      el('text').value = line.text;
+      el('size').value = size;
+      el('color').value = color;
+      canvasWrap.appendChild(wrap);
+      const close = () => { wrap.remove(); redrawOverlay(); };
+      const save = () => {
+        const change = {};
+        if (el('text').value !== line.text) change.text = el('text').value.trim() ? el('text').value : '';
+        const s = Number(el('size').value);
+        if (s > 0 && s !== size) change.size = s;
+        if (el('color').value !== color) change.color = el('color').value.slice(1).match(/../g).map((h) => parseInt(h, 16) / 255);
+        close();
+        if (Object.keys(change).length) commit(change);
+      };
+      el('ok').addEventListener('click', save);
+      el('no').addEventListener('click', close);
+      el('del').addEventListener('click', () => { close(); commit({ text: '' }); });
+      wrap.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+      wrap.addEventListener('keydown', (ev) => {
+        ev.stopPropagation();
+        if (ev.key === 'Enter' && ev.target.tagName !== 'BUTTON') { ev.preventDefault(); save(); }
+        else if (ev.key === 'Escape') { ev.preventDefault(); close(); }
+      });
+      el('text').focus();
+      el('text').select();
+    }
+
+    // =======================================================================
     // CANVAS POINTER INTERACTIONS (SELECT / RESIZE / EDIT TEXT / DRAW / ETC.)
     // =======================================================================
     let pointerActive = false;
@@ -2302,39 +2549,7 @@
       // 2. EDIT EXISTING PDF TEXT (ADOBE PRO MAGIC!)
       if (mode === 'edit-text') {
         e.preventDefault();
-        const box = currentPageTextBoxes.find(
-          (b) => pt.x >= b.x - 0.006 && pt.x <= b.x + b.w + 0.008 && pt.y >= b.y - 0.006 && pt.y <= b.y + b.h + 0.008
-        );
-        if (!box) {
-          return showToast('Cliquez directement sur un mot du PDF pour le modifier.');
-        }
-        const dispW = overlayCanvas.getBoundingClientRect().width;
-        openInlineTextEditor(box.x, box.y, box.str, (newVal) => {
-          pushUndo(p);
-          // Place whiteout precisely over old text + new text on top
-          p.items.push({ id: uid(), type: 'whiteout', x: box.x - 0.003, y: box.y - 0.002, w: box.w + 0.008, h: box.h + 0.004, opacity: 1 });
-          const newItem = {
-            id: uid(),
-            type: 'text',
-            x: box.x,
-            y: box.y,
-            text: newVal,
-            sizeNorm: box.fontSizeNorm,
-            color: styleState.color,
-            fontFamily: styleState.fontFamily,
-            bold: styleState.bold,
-            italic: styleState.italic,
-            underline: styleState.underline,
-            align: styleState.align,
-            rotDeg: 0,
-            textBg: false,
-            opacity: 1
-          };
-          p.items.push(newItem);
-          selectedId = newItem.id;
-          redrawOverlay();
-          showToast('Texte remplacé à l’affichage. L’ancien texte est masqué mais reste dans le PDF : pour le supprimer vraiment, utilisez Biffer.');
-        }, box.fontSizeNorm * dispW);
+        startLineEdit(p, pt, e);
         return;
       }
 
@@ -2664,7 +2879,7 @@
     // =======================================================================
     const HINTS = {
       select: 'Cliquez un élément pour le déplacer ou tirez son coin vert pour le redimensionner. Double-clic sur un texte pour éditer.',
-      'edit-text': 'Cliquez directement sur n’importe quel mot existant du PDF pour le remplacer. L’ancien texte est masqué, pas supprimé : pour une donnée sensible, utilisez Biffer.',
+      'edit-text': 'Cliquez sur une ligne du PDF pour changer son texte, sa taille ou sa couleur, ou la supprimer ; glissez-la pour la déplacer. L’ancien texte est vraiment retiré du PDF ; si ce n’est pas possible, un message vous le dit.',
       text: 'Cliquez n’importe où sur la page pour écrire un nouveau bloc de texte.',
       sig: 'Validez votre signature ci-dessus, puis cliquez sur la page PDF pour la poser.',
       image: 'Importez une image/logo puis cliquez sur la page pour la placer.',
@@ -2686,6 +2901,7 @@
     function setMode(newMode) {
       if (!newMode) return;
       mode = newMode;
+      if (newMode === 'edit-text') loadSibling('pdf-text-edit.js', 'ToolityyPdfText').catch(() => {});
       $$('#psToolsBar .pdf-tool-btn[data-mode]', root).forEach((b) => b.classList.toggle('active', b.dataset.mode === newMode));
       $('#psToolHint', root).textContent = HINTS[newMode] || '';
       $('#psSigDrawer', root).style.display = newMode === 'sig' ? 'block' : 'none';
@@ -3039,6 +3255,7 @@
     // UNDO / REDO / ZOOM / KEYBOARD SHORTCUTS / SEARCH
     // =======================================================================
     function doUndo() {
+      if (textBusy) return;
       if (lastDeleted) {
         const { page, idx } = lastDeleted;
         changePages(() => pages.splice(Math.min(idx, pages.length), 0, page));
@@ -3049,21 +3266,23 @@
       }
       const p = curPage();
       if (!p || !p.undoStack.length) return;
-      p.redoStack.push(cloneItems(p.items));
+      p.redoStack.push(snapshot(p));
       p.items = p.undoStack.pop();
       selectedId = null;
       updateUndoRedoUI();
       redrawOverlay();
+      restoreEdits(p, p.items.edits);
     }
 
     function doRedo() {
       const p = curPage();
-      if (!p || !p.redoStack.length) return;
-      p.undoStack.push(cloneItems(p.items));
+      if (!p || !p.redoStack.length || textBusy) return;
+      p.undoStack.push(snapshot(p));
       p.items = p.redoStack.pop();
       selectedId = null;
       updateUndoRedoUI();
       redrawOverlay();
+      restoreEdits(p, p.items.edits);
     }
 
     $('#psUndoBtn', root).addEventListener('click', doUndo);
@@ -3638,6 +3857,13 @@
         else if (act === 'redact-emails') { openInspectorTab('sec'); $('#psRedactEmailsBtn', root).click(); }
         else if (act === 'redact-phones') { openInspectorTab('sec'); $('#psRedactPhonesBtn', root).click(); }
         else if (act === 'sanitize') { openInspectorTab('sec'); $('#psSanitizeBtn', root).click(); }
+        else if (act.startsWith('cert-')) {
+          openInspectorTab('sec');
+          const el = $({ 'cert-sign': '#psCertFile', 'cert-verify': '#psCertVerify', 'cert-lock': '#psLockPwd' }[act], root);
+          if (!el) return;
+          if (el.scrollIntoView) el.scrollIntoView({ block: 'center' });
+          if (act === 'cert-verify') el.click(); else el.focus();
+        }
       });
     });
 
@@ -3895,6 +4121,42 @@
       if (failed.length) notices.push(`⚠ Champs non enregistrés : ${failed.join(', ')}.`);
     }
 
+    const openedState = () => JSON.stringify([attachments.map((a) => a.id), ...['#psMetaTitle', '#psMetaAuthor', '#psMetaSubject'].map((s) => $(s, root).value)]);
+    // Nothing changed since the file was opened: its own bytes can be used as they are.
+    function isUntouched() {
+      const s = sources[0];
+      return sources.length === 1 && pages.length === s.pdfJsDoc.numPages
+        && pages.every((p, i) => !p.blankA4 && p.origIndex === i && !p.extraRot && !p.items.length && !(p.ocrWords && p.ocrWords.length))
+        && !formDirty.size && !sanitized && s.opened === openedState() && !Object.values(s.edits || {}).some((l) => l && l.length)
+        && $('#psPageFormat', root).value === 'orig' && $('#psOptimizeMode', root).value === 'vector' && !readDecorCfg().active
+        && ['Top', 'Right', 'Bottom', 'Left'].every((k) => !(Number($(`#psCrop${k}`, root).value) > 0));
+    }
+
+    loadSibling('pdf-sign-ui.js', 'ToolityyPdfSign').then((S) => S.mount($('#psCertBox', root), {
+      showToast,
+      deliver: (blob, name, msg) => deliver(blob, name, msg, { notice: ' ' }),
+      fileBase,
+      pageNumber: () => activePageIdx + 1,
+      savedSignature: () => {
+        if (!savedSigImg) return null;
+        const c = newCanvas(savedSigImg.naturalWidth || 600, savedSigImg.naturalHeight || 200);
+        c.getContext('2d').drawImage(savedSigImg, 0, 0, c.width, c.height);
+        return c.toDataURL('image/png').split(',')[1];
+      },
+      async currentPdf(original = false) {
+        if (!pages.length) { showToast('Ouvrez d’abord un PDF.'); return null; }
+        const src = sources[0];
+        const changed = !src || !isUntouched();
+        if (src && (original || !changed)) return { bytes: src.base || src.bytes, signed: !!src.signed, changed };
+        // Same choices as the ordinary export, including the warnings.
+        const notices = [];
+        const bytes = await buildPdfBytes(pages.map((_, i) => i), { notices });
+        const warn = notices.filter((n) => n.includes('⚠') && !/signature/.test(n));
+        if (warn.length && !(await window.confirm(`${warn.join('\n')}\nContinuer ?`))) return null;
+        return { bytes, signed: sources.some((s) => s.signed), changed };
+      }
+    })).catch((err) => console.warn(err));
+
     let askingReplace = false;
     // Resolves to false when nothing was loaded (password or confirmation refused).
     async function loadPdfBuffer(buf, name, append = false) {
@@ -3950,6 +4212,7 @@
       try {
         const probe = await window.PDFLib.PDFDocument.load(bytes, { updateMetadata: false });
         source.rasterOnly = probe.getPageCount() !== pdfJsDoc.numPages;
+        source.signed = probe.context.enumerateIndirectObjects().some(([, o]) => o instanceof window.PDFLib.PDFDict && o.has(window.PDFLib.PDFName.of('ByteRange')) && o.has(window.PDFLib.PDFName.of('Contents')));
       } catch {
         source.rasterOnly = true;
       }
@@ -3962,6 +4225,7 @@
           if (oldSrc.pdfJsDoc) { try { await oldSrc.pdfJsDoc.destroy(); } catch {} }
         }
         sources = [source];
+        signedWarned = false;
         pages = [];
         activePageIdx = 0;
         selectedId = null;
@@ -3992,6 +4256,7 @@
         embedded.forEach((a) => attachments.push({ id: uid(), name: a.filename || 'piece-jointe', type: 'application/octet-stream', bytes: new Uint8Array(a.content) }));
         if (embedded.length) renderAttachmentsList();
       } catch {}
+      if (!append) source.opened = openedState();
 
       for (let i = 0; i < pdfJsDoc.numPages; i++) {
         pages.push({ id: uid(), sourceIdx: srcIdx, origIndex: i, extraRot: 0, blankA4: false, items: [], undoStack: [], redoStack: [] });
@@ -4002,7 +4267,7 @@
       await renderThumbnails();
       await renderActivePage();
       const msg = append ? `${pdfJsDoc.numPages} page(s) ajoutée(s) au document.` : `Studio PDF prêt (${pdfJsDoc.numPages} page${pdfJsDoc.numPages > 1 ? 's' : ''}).`;
-      showToast(source.rasterOnly ? `${msg} Fichier protégé ou endommagé : ses pages seront exportées en images.` : msg);
+      showToast(source.signed ? `${msg} Il est signé par certificat : le modifier annulera la signature.` : source.rasterOnly ? `${msg} Fichier protégé ou endommagé : ses pages seront exportées en images.` : msg);
       return true;
     }
 

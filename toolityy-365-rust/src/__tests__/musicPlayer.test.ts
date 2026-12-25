@@ -248,6 +248,93 @@ describe('music player: files and errors', () => {
   });
 });
 
+describe('music player: library, lyrics and settings', () => {
+  const names = () => [...root.querySelectorAll('[data-midx]')].map((b) => (b as HTMLElement).title);
+  const answers = (more: (cmd: string, a: any) => unknown) => {
+    const base = invoke.getMockImplementation()!;
+    invoke.mockImplementation(async (cmd: string, a: any) => { const r = more(cmd, a); return r === undefined ? base(cmd, a) : r; });
+  };
+
+  it('brings the emptied list back, with the track and the position', async () => {
+    const p = mount();
+    await p.openAudioPath('C:\\m\\2 - b.mp3'); await flush();
+    at(42);
+    $('#muClearPl').click(); await flush();
+    expect(names()).toEqual([]);
+    $('#muUndoBtn').click(); await flush();
+    expect(names()).toEqual(['1 - a.mp3', '2 - b.mp3', '10 - c.mp3']);
+    playing()[0].dispatchEvent(new Event('loadedmetadata'));
+    expect([nowPath(), playing()[0].currentTime]).toEqual(['C:\\m\\2 - b.mp3', 42]);
+  });
+
+  it('removes and moves tracks without stopping the music', async () => {
+    const p = mount();
+    await p.openAudioPath('C:\\m\\2 - b.mp3'); await flush();
+    $('[data-mdel="0"]').click();
+    expect(names()).toEqual(['2 - b.mp3', '10 - c.mp3']);
+    $('[data-midx="0"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', altKey: true, bubbles: true }));
+    expect(names()).toEqual(['10 - c.mp3', '2 - b.mp3']);
+    expect(nowPath()).toBe('C:\\m\\2 - b.mp3');
+    $('#muPrevBtn').click(); await flush();
+    expect(title()).toBe('10 - c');
+  });
+
+  it('shows the tags of the files, groups them and plays one album only', async () => {
+    const tag: Record<string, any> = { '1 - a.mp3': ['Un', 'X', 'Alpha', 2], '2 - b.mp3': ['Deux', 'Y', 'Beta', 1], '10 - c.mp3': ['Trois', 'X', 'Alpha', 1] };
+    answers((cmd, a) => cmd === 'music_read_tags' ? a.paths.map((path: string) => { const [title, artist, album, track] = tag[path.split('\\').pop()!]; return { path, title, artist, album, track }; }) : undefined);
+    const p = mount();
+    await p.openAudioPath('C:\\m\\2 - b.mp3'); await flush(); await flush();
+    expect([title(), $('#muArtist').textContent]).toEqual(['Deux', 'Y • Beta']);
+    const v = $<HTMLSelectElement>('#muView'); v.value = 'album'; v.dispatchEvent(new Event('change'));
+    expect([...root.querySelectorAll('[data-group] strong')].map((x) => x.textContent)).toEqual(['Alpha', 'Beta']);
+    $('[data-gplay="0"]').click(); await flush();
+    vi.advanceTimersByTime(5000);
+    expect(title()).toBe('Trois');
+    $('#muNextBtn').click(); await flush(); vi.advanceTimersByTime(5000);
+    expect(title()).toBe('Un');
+    $('#muNextBtn').click(); await flush(); vi.advanceTimersByTime(5000);
+    expect(title()).toBe('Trois');
+  });
+
+  it('scrolls the lyrics with the song and jumps to a clicked line', async () => {
+    answers((cmd) => cmd === 'music_lyrics' ? { lrc: '[00:10]Un\n[00:20]<b>Deux</b>', lrcPath: '', text: '', synced: [] } : undefined);
+    const p = mount();
+    await p.openAudioPath('C:\\m\\1 - a.mp3'); await flush();
+    at(21);
+    expect(root.querySelector('[aria-current=true]')!.textContent).toBe('<b>Deux</b>');
+    $('[data-li="0"]').click();
+    expect(playing()[0].currentTime).toBe(10);
+  });
+
+  it('plays a WMA from its converted copy', async () => {
+    answers((cmd) => cmd === 'media_ffmpeg_status' ? 'ffmpeg' : cmd === 'music_playable' ? 'C:\\cache\\z.m4a' : undefined);
+    const p = mount();
+    await p.openAudioPath('C:\\m\\3 - z.wma'); await flush();
+    expect(nowPath()).toBe('C:\\cache\\z.m4a');
+    expect(title()).toBe('3 - z');
+  });
+
+  it('keeps named lists, the volume and the equalizer; tells the panel about the track', async () => {
+    const p = mount();
+    const seen: (string | null)[] = [];
+    p.practice.onTrackChange((x) => { seen.push(x); });
+    await p.openAudioPath('C:\\m\\1 - a.mp3'); await flush();
+    expect(p.practice.audio()).toBe(playing()[0]);
+    vi.stubGlobal('prompt', () => 'Répétition');
+    $('#muPlSave').click(); await flush();
+    $<HTMLInputElement>('#muVol').value = '60'; $('#muVol').dispatchEvent(new Event('input'));
+    const eq = $<HTMLInputElement>('[data-meq="0"]'); eq.value = '4'; eq.dispatchEvent(new Event('input'));
+    $('#muClearPl').click();
+    expect(seen).toEqual(['C:\\m\\1 - a.mp3', null]);
+    vi.advanceTimersByTime(500); await flush();
+    mount(); await flush();
+    expect([$<HTMLInputElement>('#muVol').value, $<HTMLInputElement>('[data-meq="0"]').value]).toEqual(['60', '4']);
+    const s = $<HTMLSelectElement>('#muPlSel');
+    s.value = s.options[1].value; s.dispatchEvent(new Event('change')); await flush();
+    expect(names()).toHaveLength(3);
+  });
+});
+
 describe('music player: memory', () => {
   it('finds the list, the track and the position again after a restart', async () => {
     let p = mount();

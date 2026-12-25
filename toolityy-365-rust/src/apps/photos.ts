@@ -56,6 +56,14 @@ import {
   serializeImgProject,
   type ToolityyImgProject
 } from '../utils/projectFormat';
+import { dropDraft, listDrafts, newDraftId, readDraft, saveDraft } from './photoDrafts';
+import { isPhotoDialogOpen, openPhotoDialog } from './photoDialog';
+import { askPerspective, outputSize as warpedSize, warpCanvas } from './perspective';
+import { applyHdrLook } from './hdrLook';
+import { drawSelectionOutline } from './selectionOutline';
+import { gifFrames, pdfPlacement, printPicture, readExif, writeExif, type PdfPage } from './photoExif';
+import { askText, drawText, readTextProps, type TextProps, type TextStyle } from './photoText';
+import { ratioOptions, ratioValue, rectFrom } from './photoCrop';
 
 export interface PhotoViewerController {
   openFile(payload: FileReadDto, refreshSibs?: boolean): Promise<void>;
@@ -117,6 +125,8 @@ interface Layer {
   visible: boolean;
   opacity: number;
   blend: GlobalCompositeOperation;
+  /** What was typed, while the layer still is editable text. Never changed in place: the history shares it. */
+  text?: TextProps;
 }
 
 /** Pixels kept by the history: a canvas that is never drawn on again, or its PNG once it gets old. */
@@ -140,7 +150,9 @@ interface HistorySnap {
   layers: { layer: Layer; pixels: CanvasRef; mask?: CanvasRef }[];
 }
 
-const AUTOSAVE_PHOTO_KEY = 'autosave_photo_v1';
+/** Formats the web view cannot show: the Rust engine, or the preview inside a RAW file, gives the pixels. */
+const DECODED_EXT = /\.(tiff?|tga|hei[cf]|cr2|cr3|nef|arw|dng|raf|orf|rw2|pef|srw)$/i;
+const OPEN_EXTS = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg', 'ico', 'avif', 'heic', 'heif', 'tif', 'tiff', 'tga', 'cr2', 'cr3', 'nef', 'arw', 'dng', 'raf', 'orf', 'rw2', 'pef', 'srw'];
 
 const esc = (s: string) =>
   String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -282,6 +294,9 @@ export function mountPhotoViewer(
 
   // Unsaved work
   let dirty = false;
+  /** Automatic copy of the open document, and the project file it was last saved to. */
+  let docId = newDraftId();
+  let projectPath: string | null = null;
   let docRev = 0;
   let openSeq = 0;
   let loadFailed = false;
@@ -349,7 +364,7 @@ export function mountPhotoViewer(
       <!-- TOP BAR -->
       <div class="pv-toolbar ps-legacy-bar">
         <button class="t-btn t-btn-primary" id="pvOpenBtn">📂 Ouvrir</button>
-        <button class="t-btn ps-studio-only" id="pvSaveProjBtn" title="Enregistrer le projet (.toolityy-img)">💼 Projet</button>
+        <button class="t-btn ps-studio-only" id="pvSaveProjBtn" title="Enregistrer le projet sous… (Ctrl+S : même fichier)">💼 Projet</button>
         <button class="t-btn ps-studio-only" id="pvNewDocBtn">✨ Nouveau</button>
         <button class="t-btn" id="pvPrevBtn" title="Photo précédente">‹</button>
         <button class="t-btn" id="pvNextBtn" title="Photo suivante">›</button>
@@ -364,6 +379,7 @@ export function mountPhotoViewer(
         <button class="t-btn" id="pvRotR" title="Pivoter +90°">↻</button>
         <button class="t-btn" id="pvFlipH" title="Miroir horizontal">⇄</button>
         <button class="t-btn" id="pvFlipV" title="Miroir vertical">⇅</button>
+        <button class="t-btn" id="pvPerspBtn" title="Redresser une façade, un tableau, un document">▱ Perspective</button>
         <span style="width:1px;height:20px;background:var(--t-border)"></span>
         <button class="t-btn" id="pvUndoBtn" title="Annuler (Ctrl+Z)" disabled>↶</button>
         <button class="t-btn" id="pvRedoBtn" title="Rétablir (Ctrl+Y)" disabled>↷</button>
@@ -405,6 +421,7 @@ export function mountPhotoViewer(
           <button class="t-btn" id="psSelClearBtn" style="padding:2px 6px;font-size:0.71rem">✕</button>
         </span>
         <span id="pvCropBar" style="display:none;margin-left:auto">
+          <select class="t-select" id="pvCropRatio" title="Proportions" style="padding:3px;font-size:0.74rem">${ratioOptions()}</select>
           <button class="t-btn t-btn-primary" id="pvApplyCropBtn" style="padding:3px 9px">✂️ Valider</button>
           <button class="t-btn" id="pvCancelCropBtn" style="padding:3px 9px">Annuler</button>
         </span>
@@ -621,6 +638,7 @@ export function mountPhotoViewer(
 
             <strong style="font-size:0.79rem">🧪 Filtres Studio &amp; Artistiques</strong>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px">
+              <button class="t-btn" data-gflt="hdrlook" title="Effet sur une seule photo : pour une vraie fusion HDR, sélectionnez plusieurs photos dans la Bibliothèque" style="grid-column:span 2">🌄 Effet HDR (simulé)</button>
               <button class="t-btn" data-gflt="gblur">🌫️ Flou Gaussien</button>
               <button class="t-btn" data-gflt="motion">💨 Mouvement</button>
               <button class="t-btn" data-gflt="radial">🌀 Flou Radial</button>
@@ -704,7 +722,8 @@ export function mountPhotoViewer(
             <label style="font-size:0.76rem">Taille texte <span class="t-mono" id="psTextSzVal">72px</span>
               <input type="range" id="psTextSz" min="22" max="180" value="72" style="width:100%" />
             </label>
-            <button class="t-btn t-btn-primary" id="psQuickTextBtn">➕ Ajouter un titre au centre</button>
+            <button class="t-btn t-btn-primary" id="psQuickTextBtn">➕ Ajouter un texte au centre</button>
+            <button class="t-btn" id="psEditTextBtn">✏️ Modifier le texte du calque</button>
             <strong style="font-size:0.82rem">✨ Badges & Autocollants</strong>
             <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:4px">
               <button class="t-btn" data-sticker="🔥">🔥</button><button class="t-btn" data-sticker="⭐">⭐</button>
@@ -751,6 +770,10 @@ export function mountPhotoViewer(
             </div>
             <label style="font-size:0.74rem;display:flex;gap:5px;align-items:center"><input type="checkbox" id="pvOutLock" checked /> Garder les proportions</label>
             <div id="pvOutEstSize" class="t-muted" style="font-size:0.73rem"></div>
+            <label style="font-size:0.74rem">Page du PDF<select class="t-select" id="pvPdfPage" style="width:100%"><option value="a4">A4, image ajustée</option><option value="real">Taille de l’image à 300 DPI</option></select></label>
+            <label style="font-size:0.74rem;display:flex;gap:5px;align-items:center"><input type="checkbox" id="pvKeepExif" /> Garder les infos de la photo (date, appareil…)</label>
+            <label style="font-size:0.74rem;display:flex;gap:5px;align-items:center"><input type="checkbox" id="pvKeepGps" disabled /> Garder aussi la position GPS</label>
+            <button class="t-btn" id="pvPrintBtn">🖨️ Imprimer…</button>
             <button class="t-btn t-btn-primary" id="pvSaveAsBtn">💾 Enregistrer sous…</button>
             <button class="t-btn" id="pvSaveProjBtn2">💼 Sauvegarder projet (.toolityy-img)</button>
           </div>
@@ -771,10 +794,11 @@ export function mountPhotoViewer(
 
   (async () => {
     try {
-      const saved = await rustApi.storeGet<string>(AUTOSAVE_PHOTO_KEY, '');
-      if (saved && saved.includes('"toolityy-img"')) showRecoverButtons(true);
+      await refreshRecoverButtons();
     } catch { /* ignore */ }
   })();
+
+  async function refreshRecoverButtons() { showRecoverButtons((await listDrafts()).some((d) => d.id !== docId || !docW)); }
 
   function showRecoverButtons(on: boolean) {
     $('#pvRecoverAutoBtn').style.display = on ? 'inline-flex' : 'none';
@@ -799,7 +823,9 @@ export function mountPhotoViewer(
     selectionMask = null; cropRect = null; lassoPoints = []; polyPoints = [];
     previewSelRect = null; previewShape = null; previewGrad = null; cloneSrc = null;
     isDown = false; paintBase = null; strokeBuf = null; gestureOpen = false; dirty = false;
+    docId = newDraftId(); projectPath = null;
     updateSelectionUi();
+    void refreshRecoverButtons().catch(() => {});
   }
 
   function syncOutputSize() {
@@ -997,6 +1023,10 @@ export function mountPhotoViewer(
     if (l) {
       l.canvas = cloneCanvas(l.canvas);
       if (l.maskCanvas) l.maskCanvas = cloneCanvas(l.maskCanvas);
+      if (l.text && !(l.editingMask && l.maskCanvas)) {
+        l.text = undefined;
+        showToast('Ce calque de texte devient une image. Annulez (Ctrl+Z) pour pouvoir encore changer le texte.');
+      }
     }
     updateHistoryUi();
     dirty = true; docRev++;
@@ -1177,8 +1207,12 @@ export function mountPhotoViewer(
     clearTimeout(autosaveTimer);
     autosaveTimer = setTimeout(async () => {
       if (!docW || !layers.length || !dirty) return;
+      const id = docId, path = projectPath;
       try {
-        await rustApi.storeSet(AUTOSAVE_PHOTO_KEY, serializeImgProject(await exportProjectObject()));
+        const proj = await exportProjectObject();
+        // Saved for good while the copy was being prepared.
+        if (id === docId && !dirty) return;
+        await saveDraft({ id, name: proj.name, savedAt: proj.savedAt, width: proj.width, height: proj.height, projectPath: path }, serializeImgProject(proj));
       } catch (e: any) {
         if (!isTauriRuntime() || autosaveErrorShown) return;
         autosaveErrorShown = true;
@@ -1195,7 +1229,7 @@ export function mountPhotoViewer(
       layers: layers.map((l) => ({
         id: l.id, name: l.name, x: l.x, y: l.y, visible: l.visible, opacity: l.opacity, blend: l.blend,
         locked: l.locked, lockAlpha: l.lockAlpha,
-        dataUrl: '', maskEnabled: l.maskEnabled, styles: { ...l.styles }
+        dataUrl: '', maskEnabled: l.maskEnabled, styles: { ...l.styles }, ...(l.text ? { text: l.text } : {})
       }))
     };
     // All encodings start now, on the same state; the window stays responsive meanwhile.
@@ -1218,11 +1252,11 @@ export function mountPhotoViewer(
   /** Replaces the document only once the whole project has been read. */
   async function loadProjectJson(rawJson: string, path: string | null) {
     const seq = ++openSeq;
-    const proj = parseImgProject(rawJson);
+    const proj = parseImgProject(rawJson), rawLayers = JSON.parse(rawJson).layers as any[];
     if (!proj.layers.length) throw new Error('Ce projet ne contient aucun calque.');
     const loaded: Layer[] = [];
     const ids = new Set<string>();
-    for (const l of proj.layers) {
+    for (const [i, l] of proj.layers.entries()) {
       const c = await loadImgFromUrl(l.dataUrl, proj.width, proj.height);
       const maskCanvas = l.maskDataUrl ? await loadImgFromUrl(l.maskDataUrl, proj.width, proj.height) : undefined;
       // Older projects can hold two layers with the same id.
@@ -1232,7 +1266,7 @@ export function mountPhotoViewer(
       loaded.push({
         id, name: l.name, canvas: c, maskCanvas, maskEnabled: l.maskEnabled !== false, editingMask: false,
         lockAlpha: Boolean(l.lockAlpha), locked: Boolean(l.locked), styles: l.styles ? { ...defaultLayerStyle(), ...l.styles } : defaultLayerStyle(),
-        x: l.x, y: l.y, visible: l.visible, opacity: l.opacity, blend: l.blend
+        x: l.x, y: l.y, visible: l.visible, opacity: l.opacity, blend: l.blend, text: readTextProps(rawLayers[i]?.text)
       });
     }
     if (seq !== openSeq) return false;
@@ -1240,7 +1274,7 @@ export function mountPhotoViewer(
     resetDocState();
     docW = proj.width; docH = proj.height; currentName = proj.name; activeLayerId = proj.activeLayerId;
     // Forget the previous photo: "Corbeille" and the arrows would act on it.
-    currentPath = path; siblings = []; sibIndex = -1; renderStrip();
+    currentPath = path; projectPath = path; siblings = []; sibIndex = -1; renderStrip();
     layers = loaded;
     // Next id after the highest one in use, so that a new layer never shares an id.
     layerSeq = Math.max(layers.length, ...layers.map((l) => Number(/(\d{1,9})$/.exec(l.id)?.[1] || 0)));
@@ -1454,11 +1488,7 @@ export function mountPhotoViewer(
         tctx.restore();
       }
       if (selectionMask) {
-        const b = boundsOf(selectionMask);
-        if (b) {
-          tctx.save(); tctx.strokeStyle = '#ffffff'; tctx.lineWidth = Math.max(2, docW / 420); tctx.setLineDash([8, 6]); tctx.strokeRect(b.x, b.y, b.w, b.h);
-          tctx.strokeStyle = '#0f172a'; tctx.lineDashOffset = 7; tctx.strokeRect(b.x, b.y, b.w, b.h); tctx.restore();
-        }
+        drawSelectionOutline(tctx, selectionMask, Math.max(1.5, docW / 700));
       }
       if (activeTool === 'clone' && cloneSrc) {
         tctx.save(); tctx.strokeStyle = '#fde047'; tctx.lineWidth = Math.max(2, docW / 450); tctx.beginPath(); tctx.arc(cloneSrc.x, cloneSrc.y, Math.max(8, brushSize / 2), 0, Math.PI * 2); tctx.stroke(); tctx.restore();
@@ -1587,17 +1617,37 @@ export function mountPhotoViewer(
     renderComposite(); updateHistogramUI(); showToast(`Appliqué : ${label}`);
   }
 
-  function addStyledTextLayer(txt: string, cx: number, cy: number) {
-    commitLiveSession(); pushUndo(false); layerSeq++;
-    const tc = makeLayerCanvas(docW, docH), tctx = tc.getContext('2d')!, sz = Math.max(26, Math.round(textSize * (Math.min(docW, docH) / 720)));
-    tctx.font = `900 ${sz}px "Segoe UI", system-ui, sans-serif`; tctx.textAlign = 'center'; tctx.textBaseline = 'middle';
-    if (textStyle === 'neon') { tctx.shadowColor = brushColor; tctx.shadowBlur = Math.round(sz * 0.45); tctx.fillStyle = '#ffffff'; tctx.fillText(txt, cx, cy); tctx.strokeStyle = brushColor; tctx.lineWidth = Math.max(2, sz / 24); tctx.strokeText(txt, cx, cy); }
-    else if (textStyle === 'gradient') { const grd = tctx.createLinearGradient(cx, cy - sz / 2, cx, cy + sz / 2); grd.addColorStop(0, '#ffffff'); grd.addColorStop(0.5, brushColor); grd.addColorStop(1, '#0f172a'); tctx.shadowColor = 'rgba(0,0,0,0.65)'; tctx.shadowBlur = 14; tctx.shadowOffsetY = 5; tctx.fillStyle = grd; tctx.fillText(txt, cx, cy); }
-    else if (textStyle === '3d') { const depth = Math.max(4, Math.round(sz / 10)); tctx.fillStyle = '#0f172a'; for (let d = depth; d >= 1; d--) tctx.fillText(txt, cx + d, cy + d); tctx.fillStyle = brushColor; tctx.fillText(txt, cx, cy); }
-    else if (textStyle === 'outline') { tctx.strokeStyle = '#0f172a'; tctx.lineWidth = Math.max(6, sz / 6); tctx.lineJoin = 'round'; tctx.strokeText(txt, cx, cy); tctx.fillStyle = brushColor; tctx.fillText(txt, cx, cy); }
-    else { tctx.fillStyle = brushColor; tctx.fillText(txt, cx, cy); }
-    const nl: Layer = { id: 'l_' + layerSeq, name: `𝐓 ${txt.slice(0, 14)}`, canvas: tc, maskEnabled: true, editingMask: false, lockAlpha: false, locked: false, styles: defaultLayerStyle(), x: 0, y: 0, visible: true, opacity: 100, blend: 'source-over' };
+  const textLayerName = (t: TextProps) => `𝐓 ${t.value.replace(/\s+/g, ' ').trim().slice(0, 14)}`;
+  function drawnText(t: TextProps, w: number, h: number): HTMLCanvasElement {
+    const c = makeLayerCanvas(w, h); drawText(c.getContext('2d')!, t); return c;
+  }
+
+  let lastText: Partial<TextProps> = {};
+  /** Asks for the text, then adds it as a layer that stays editable. */
+  async function addTextLayer(cx: number, cy: number) {
+    commitLiveSession();
+    const seq = openSeq, size = Math.max(26, Math.round(textSize * (Math.min(docW, docH) / 720)));
+    const t = await askText({ value: '', font: 'Segoe UI', bold: true, italic: false, ...lastText, size, color: brushColor, style: textStyle as TextStyle, x: cx, y: cy }, 'Ajouter un texte');
+    if (!t || seq !== openSeq || !docW) return;
+    lastText = { font: t.font, bold: t.bold, italic: t.italic };
+    pushUndo(false); layerSeq++;
+    const nl: Layer = { id: 'l_' + layerSeq, name: textLayerName(t), canvas: drawnText(t, docW, docH), maskEnabled: true, editingMask: false, lockAlpha: false, locked: false, styles: defaultLayerStyle(), x: 0, y: 0, visible: true, opacity: 100, blend: 'source-over', text: t };
     layers.push(nl); activeLayerId = nl.id; renderLayersPanel(); renderComposite(); setTool('move');
+  }
+
+  async function editTextLayer() {
+    commitLiveSession();
+    const l = getActiveLayer(), before = l?.canvas, start = l?.text;
+    if (!l || !before || !start) return showToast('Choisissez d’abord un calque de texte. Un texte peint ou transformé est devenu une image.');
+    const seq = openSeq;
+    const t = await askText(start, 'Modifier le texte', (now) => { l.canvas = drawnText(now, before.width, before.height); requestRender(); });
+    l.canvas = before;
+    if (seq !== openSeq || !layers.includes(l)) return;
+    if (t && JSON.stringify(t) !== JSON.stringify(start)) {
+      pushUndo(false);
+      l.canvas = drawnText(t, before.width, before.height); l.text = t; l.name = textLayerName(t);
+    }
+    renderLayersPanel(); renderComposite();
   }
 
   function addStickerLayer(label: string) {
@@ -1693,7 +1743,7 @@ export function mountPhotoViewer(
       showToast(`Projet « ${payload.name} » chargé !`); return true;
     }
     let source: HTMLCanvasElement | HTMLImageElement;
-    if (!virtual && lrCtrl && /\.(tiff?|tga|cr2|cr3|nef|arw|dng|raf|orf|rw2|pef|srw)$/i.test(payload.name)) {
+    if (!virtual && lrCtrl && DECODED_EXT.test(payload.name)) {
       source = await lrCtrl.decodeFile(payload.path, payload.name);
     } else {
       if (!payload.base64) throw new Error(payload.size ? 'fichier trop volumineux (plus de 80 Mo).' : 'fichier vide.');
@@ -1716,6 +1766,15 @@ export function mountPhotoViewer(
     $('#pvEmpty').style.display = 'none'; canvas.style.display = 'block'; $('#pvTitleLabel').textContent = payload.name;
     setDefaultOutputFormat(); syncOutputSize();
     $('#pvMetaBox').innerHTML = `<strong>${esc(payload.name)}</strong><br>${docW} × ${docH} px · ${fmtBytes(payload.size)}`;
+    const frames = /\.gif$/i.test(payload.name) && payload.base64 ? gifFrames(base64ToBytes(payload.base64)) : 0;
+    if (frames > 1) {
+      $('#pvMetaBox').insertAdjacentHTML('beforeend', `<br>GIF animé (${frames} images) : seule la première est affichée et modifiable. <button class="t-btn t-btn-sm" data-anim>▶ Voir l’animation</button>`);
+      $('#pvMetaBox [data-anim]').addEventListener('click', () => {
+        const dlg = openPhotoDialog(`<img src="data:image/gif;base64,${payload.base64}" alt="" style="display:block;margin:0 auto;max-width:100%;max-height:75vh" /><div style="text-align:right;margin-top:10px"><button class="t-btn" data-close>Fermer</button></div>`, { width: 900 });
+        dlg.$('[data-close]').addEventListener('click', () => dlg.close());
+      });
+      showToast('GIF animé : seule la première image est affichée. L’animation est visible depuis la visionneuse.');
+    }
     fitMode = true; resetGlobalAdj(); renderLayersPanel(); updateHistogramUI();
     if (refreshSibs && payload.path && lrCtrl) {
       await lrCtrl.openExternalPath(payload.path, payload.name, payload.base64 ? `data:${extToMime(payload.name)};base64,${payload.base64}` : undefined);
@@ -1750,7 +1809,15 @@ export function mountPhotoViewer(
       return true;
     } catch (e: any) {
       loadFailed = true;
-      showToast('Erreur photo : ' + (e?.message || e));
+      const msg = String(e?.message || e);
+      if (msg.includes('décodeur HEIC') && await confirm(`${msg}\n\nTélécharger et installer ce moteur maintenant, puis ouvrir la photo ?`)) {
+        try {
+          showToast('Installation du moteur vidéo en cours…');
+          await rustApi.mediaInstallFfmpeg();
+          return await loadPath(path, refreshSibs);
+        } catch (err: any) { showToast('Installation impossible : ' + (err?.message || err)); return false; }
+      }
+      showToast('Erreur photo : ' + msg);
       return false;
     }
   }
@@ -1777,6 +1844,7 @@ export function mountPhotoViewer(
       mctx.drawImage(layer.maskCanvas, layer.x - x0, layer.y - y0);
       layer.maskCanvas = mask;
     }
+    if (layer.text) layer.text = { ...layer.text, x: layer.text.x + layer.x - x0, y: layer.text.y + layer.y - y0 };
     layer.x = x0; layer.y = y0;
   }
 
@@ -1968,7 +2036,7 @@ export function mountPhotoViewer(
     if (activeTool === 'polyLasso' && polyPoints.length >= 3) {
       const mask = createLassoSelection(docW, docH, polyPoints);
       polyPoints = []; setSelection(mask, 'Sélection polygonale créée !'); renderComposite();
-    }
+    } else if (viewMode === 'studio' && activeTool === 'move' && getActiveLayer()?.text) void editTextLayer();
   });
 
   canvas.addEventListener('mousedown', (e) => {
@@ -2011,7 +2079,7 @@ export function mountPhotoViewer(
       editRegion(layer, 0, 0, tc.width, tc.height, (d, w, h) => applyFloodFill(d, w, h, sx, sy, [r, g, b], brushOpacity / 100, wandTolerance + 8));
       renderComposite(); updateHistogramUI(); return;
     }
-    if (activeTool === 'text') { const txt = prompt('Texte à ajouter :', 'MON TITRE'); if (txt && txt.trim()) addStyledTextLayer(txt.trim(), pt.x, pt.y); return; }
+    if (activeTool === 'text') { void addTextLayer(pt.x, pt.y); return; }
     if (activeTool === 'spotHeal') { pushUndo(); applySpotHeal(layer, pt.x, pt.y); renderComposite(); updateHistogramUI(); return; }
 
     isDown = true; startPt = pt; lastPt = pt;
@@ -2051,7 +2119,7 @@ export function mountPhotoViewer(
     else if (activeTool === 'blur') applyLocalBlurAt(layer, pt.x, pt.y);
     else if (activeTool === 'clone') applyCloneMove(layer, lastPt.x, lastPt.y, pt.x, pt.y);
     else if (activeTool === 'gradient') previewGrad = { x1: startPt.x, y1: startPt.y, x2: pt.x, y2: pt.y };
-    else if (activeTool === 'crop') cropRect = { x: Math.min(startPt.x, pt.x), y: Math.min(startPt.y, pt.y), w: Math.abs(pt.x - startPt.x), h: Math.abs(pt.y - startPt.y) };
+    else if (activeTool === 'crop') cropRect = rectFrom(startPt.x, startPt.y, pt.x, pt.y, ratioValue($<HTMLSelectElement>('#pvCropRatio').value, docW, docH), docW, docH);
     else if (activeTool === 'rect' || activeTool === 'circle' || activeTool === 'arrow') previewShape = { x1: startPt.x, y1: startPt.y, x2: pt.x, y2: pt.y };
     lastPt = pt;
     requestRender();
@@ -2108,7 +2176,7 @@ export function mountPhotoViewer(
     commitLiveSession(); pushUndo(false);
     for (const l of layers) {
       const { x, y } = l, right = docW - x - l.canvas.width, bottom = docH - y - l.canvas.height;
-      l.canvas = transformCanvas(l.canvas, kind);
+      l.canvas = transformCanvas(l.canvas, kind); l.text = undefined;
       if (l.maskCanvas) l.maskCanvas = transformCanvas(l.maskCanvas, kind);
       if (kind === 'rotL') { l.x = y; l.y = right; } else if (kind === 'rotR') { l.x = bottom; l.y = x; }
       else if (kind === 'flipH') l.x = right; else l.y = bottom;
@@ -2134,13 +2202,62 @@ export function mountPhotoViewer(
     for (const l of layers) {
       l.canvas = cut(l.canvas, l.x, l.y);
       if (l.maskCanvas) l.maskCanvas = cut(l.maskCanvas, l.x, l.y, '#ffffff');
+      if (l.text) l.text = { ...l.text, x: l.text.x + l.x - ox, y: l.text.y + l.y - oy };
       l.x = 0; l.y = 0;
     }
     if (baseOriginalCanvas) baseOriginalCanvas = cut(baseOriginalCanvas, 0, 0);
     docW = nw; docH = nh; selectionMask = null; cloneSrc = null; updateSelectionUi();
     syncOutputSize();
     setTool('move'); updateHistogramUI(); showToast(`Image recadrée à ${docW} × ${docH} px`);
-  });  $('#pvCancelCropBtn').addEventListener('click', () => { cropRect = null; setTool('move'); });
+  });
+
+  let warping = false;
+  async function correctPerspective() {
+    if (!docW || !layers.length || warping) return;
+    commitLiveSession();
+    const seq = openSeq, rev = docRev, whole = makeLayerCanvas(docW, docH);
+    renderComposite(whole, false);
+    const quad = await askPerspective(whole);
+    if (!quad || seq !== openSeq || rev !== docRev) return;
+    warping = true;
+    let stop = false;
+    const dlg = openPhotoDialog('<strong>Correction de la perspective…</strong><progress max="1" value="0" style="width:100%;margin-top:10px"></progress><div style="text-align:right;margin-top:10px"><button class="t-btn" data-stop>Annuler</button></div>', { width: 360, onClose: () => { stop = true; } });
+    dlg.$('[data-stop]').addEventListener('click', () => dlg.close());
+    try {
+      const jobs = layers.length + layers.filter((l) => l.maskCanvas).length + (baseOriginalCanvas ? 1 : 0);
+      let done = 0;
+      const warp = async (c: HTMLCanvasElement, x: number, y: number, fill = '') => {
+        const page = makeLayerCanvas(docW, docH), pctx = page.getContext('2d')!;
+        if (fill) { pctx.fillStyle = fill; pctx.fillRect(0, 0, docW, docH); }
+        pctx.drawImage(c, x, y);
+        const out = await warpCanvas(page, quad, (p) => { const bar = dlg.el.querySelector('progress'); if (bar) bar.value = (done + p) / jobs; }, () => stop);
+        done++;
+        return out;
+      };
+      const results: { canvas: HTMLCanvasElement; mask?: HTMLCanvasElement }[] = [];
+      for (const l of layers) {
+        const c = await warp(l.canvas, l.x, l.y), m = c && l.maskCanvas ? await warp(l.maskCanvas, l.x, l.y, '#ffffff') : undefined;
+        if (!c || m === null) return;
+        results.push({ canvas: c, mask: m });
+      }
+      const original = baseOriginalCanvas ? await warp(baseOriginalCanvas, 0, 0) : null;
+      if (stop || seq !== openSeq || rev !== docRev) return;
+      pushUndo(false);
+      layers.forEach((l, i) => { l.canvas = results[i].canvas; if (results[i].mask) l.maskCanvas = results[i].mask; l.x = 0; l.y = 0; l.text = undefined; });
+      baseOriginalCanvas = original;
+      const size = warpedSize(quad, docW * docH * 1.5);
+      docW = size.w; docH = size.h;
+      selectionMask = null; cropRect = null; cloneSrc = null; updateSelectionUi();
+      syncOutputSize(); renderLayersPanel(); renderComposite(); updateHistogramUI();
+      showToast(`Perspective corrigée : ${docW} × ${docH} px`);
+    } catch (e: any) {
+      showToast('Correction impossible : ' + (e?.message || e));
+    } finally {
+      warping = false; dlg.close();
+    }
+  }
+  $('#pvPerspBtn').addEventListener('click', () => void correctPerspective());
+  $('#pvCancelCropBtn').addEventListener('click', () => { cropRect = null; setTool('move'); });
 
   root.querySelectorAll<HTMLButtonElement>('.ps-tbtn').forEach((b) => b.addEventListener('click', () => setTool((b.dataset.tool || 'brush') as ToolId)));
   $('#psColor').addEventListener('input', (e) => { brushColor = (e.target as HTMLInputElement).value; });
@@ -2259,13 +2376,14 @@ export function mountPhotoViewer(
       return nc;
     };
     l.canvas = fit(l.canvas); if (l.maskCanvas) l.maskCanvas = fit(l.maskCanvas, '#ffffff');
-    l.x = 0; l.y = 0; renderComposite();
+    l.x = 0; l.y = 0; l.text = undefined; renderComposite();
   });
 
   root.querySelectorAll<HTMLButtonElement>('[data-gflt]').forEach((b) => {
     b.addEventListener('click', () => {
       const f = b.dataset.gflt!;
-      if (f === 'gblur') applyGimpFilterToActiveLayer((d, w, h, sel) => applyGaussianBlur(d, w, h, 3, sel), 'Flou Gaussien');
+      if (f === 'hdrlook') applyGimpFilterToActiveLayer((d, w, h, sel) => applyHdrLook(d, w, h, sel), 'Effet HDR (simulé)');
+      else if (f === 'gblur') applyGimpFilterToActiveLayer((d, w, h, sel) => applyGaussianBlur(d, w, h, 3, sel), 'Flou Gaussien');
       else if (f === 'motion') applyGimpFilterToActiveLayer((d, w, h, sel) => applyMotionBlur(d, w, h, 14, 0, sel), 'Flou directionnel');
       else if (f === 'radial') applyGimpFilterToActiveLayer((d, w, h, sel) => applyRadialBlur(d, w, h, 12, sel), 'Flou Radial');
       else if (f === 'sharpen') applyGimpFilterToActiveLayer((d, w, h, sel) => applyUnsharpMask(d, w, h, 1.3, 2, sel), 'Netteté');
@@ -2286,7 +2404,7 @@ export function mountPhotoViewer(
   });
 
   $('#psAddMaskBtn').addEventListener('click', () => {
-    commitLiveSession(); const l = getActiveLayer(); if (!l) return; pushUndo();
+    commitLiveSession(); const l = getActiveLayer(); if (!l) return; pushUndo(false);
     const mc = makeLayerCanvas(l.canvas.width, l.canvas.height), mctx = mc.getContext('2d')!;
     mctx.fillStyle = '#ffffff'; mctx.fillRect(0, 0, mc.width, mc.height);
     const sel = layerSelection(l);
@@ -2303,7 +2421,7 @@ export function mountPhotoViewer(
     commitLiveSession();
     const l = getActiveLayer(); if (!l || !l.maskCanvas) return; pushUndo(false);
     // Only the mask: shadow, outline and glow stay editable layer effects.
-    l.canvas = bakeMask(l); l.maskCanvas = undefined; l.editingMask = false;
+    l.canvas = bakeMask(l); l.maskCanvas = undefined; l.editingMask = false; l.text = undefined;
     renderLayersPanel(); renderComposite();
   });
   $('#psLockAlpha').addEventListener('change', (e) => { const l = getActiveLayer(); if (l) l.lockAlpha = (e.target as HTMLInputElement).checked; });
@@ -2318,7 +2436,8 @@ export function mountPhotoViewer(
   $('#fxGlowCol').addEventListener('input', (e) => updFx((s) => { s.glowColor = (e.target as HTMLInputElement).value; }));
   ['#fxShadow', '#fxStroke', '#fxGlow', '#fxShadowCol', '#fxStrokeCol', '#fxGlowCol'].forEach((id) => $(id).addEventListener('change', endGesture));
 
-  $('#psQuickTextBtn').addEventListener('click', () => { if (!docW) createBlankDoc(1280, 720, '#0f172a'); const txt = prompt('Texte du titre :', 'MON TITRE'); if (txt && txt.trim()) addStyledTextLayer(txt.trim(), docW / 2, docH / 2); });
+  $('#psQuickTextBtn').addEventListener('click', () => { if (!docW) createBlankDoc(1280, 720, '#0f172a'); void addTextLayer(docW / 2, docH / 2); });
+  $('#psEditTextBtn').addEventListener('click', () => void editTextLayer());
   root.querySelectorAll<HTMLButtonElement>('[data-tpl]').forEach((b) => b.addEventListener('click', () => { const [tw, th] = (b.dataset.tpl || '1400x1400').split('x').map(Number); void newDocByUser(tw, th); }));
   root.querySelectorAll<HTMLButtonElement>('[data-bggrad]').forEach((b) => {
     b.addEventListener('click', () => {
@@ -2347,19 +2466,24 @@ export function mountPhotoViewer(
   $('#psAddLayerBtn').addEventListener('click', () => { commitLiveSession(); if (!docW) createBlankDoc(1280, 720, '#ffffff'); pushUndo(false); layerSeq++; const nl: Layer = { id: 'l_' + layerSeq, name: `Calque ${layerSeq}`, canvas: makeLayerCanvas(docW, docH), maskEnabled: true, editingMask: false, lockAlpha: false, locked: false, styles: defaultLayerStyle(), x: 0, y: 0, visible: true, opacity: 100, blend: 'source-over' }; layers.push(nl); activeLayerId = nl.id; renderLayersPanel(); });
   $('#psImportImgLayerBtn').addEventListener('click', async () => {
     const im = new Image();
+    let pic: CanvasImageSource = im, iw = 0, ih = 0;
     let f: FileReadDto;
     try {
-      const picked = await rustApi.pickFile([{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg'] }]); if (!picked.length) return;
+      const picked = await rustApi.pickFile([{ name: 'Images', extensions: OPEN_EXTS }]); if (!picked.length) return;
       f = await rustApi.readFileDirect(picked[0]);
+      if (lrCtrl && DECODED_EXT.test(f.name)) { const c = await lrCtrl.decodeFile(f.path, f.name); pic = c; iw = c.width; ih = c.height; }
+      else {
       if (!f.base64) throw new Error('fichier vide ou trop volumineux (plus de 80 Mo).');
       await new Promise<void>((res, rej) => { im.onload = () => res(); im.onerror = () => rej(new Error('image illisible.')); im.src = `data:${extToMime(f.name)};base64,${f.base64}`; });
+        iw = im.naturalWidth; ih = im.naturalHeight;
+      }
     } catch (e: any) { return showToast('Import impossible : ' + (e?.message || e)); }
     commitLiveSession(); if (!docW) createBlankDoc(1280, 720, '#ffffff');
     pushUndo(false); layerSeq++;
-    const lc = makeLayerCanvas(docW, docH), scale = Math.min(1, (docW * 0.65) / im.naturalWidth, (docH * 0.65) / im.naturalHeight);
-    const dw = Math.round(im.naturalWidth * scale), dh = Math.round(im.naturalHeight * scale);
+    const lc = makeLayerCanvas(docW, docH), scale = Math.min(1, (docW * 0.65) / iw, (docH * 0.65) / ih);
+    const dw = Math.round(iw * scale), dh = Math.round(ih * scale);
     lc.getContext('2d')!.imageSmoothingQuality = 'high';
-    lc.getContext('2d')!.drawImage(im, Math.round((docW - dw) / 2), Math.round((docH - dh) / 2), dw, dh);
+    lc.getContext('2d')!.drawImage(pic, Math.round((docW - dw) / 2), Math.round((docH - dh) / 2), dw, dh);
     const nl: Layer = { id: 'l_' + layerSeq, name: `🖼️ ${f.name.slice(0, 16)}`, canvas: lc, maskEnabled: true, editingMask: false, lockAlpha: false, locked: false, styles: defaultLayerStyle(), x: 0, y: 0, visible: true, opacity: 100, blend: 'source-over' };
     layers.push(nl); activeLayerId = nl.id; renderLayersPanel(); renderComposite(); setTool('move');
   });
@@ -2373,7 +2497,7 @@ export function mountPhotoViewer(
     const merged = makeLayerCanvas(docW, docH), mctx = merged.getContext('2d')!;
     drawLayer(mctx, bot, 'source-over'); drawLayer(mctx, top);
     bot.canvas = merged; bot.maskCanvas = undefined; bot.editingMask = false; bot.styles = defaultLayerStyle();
-    bot.x = 0; bot.y = 0; bot.opacity = 100;
+    bot.x = 0; bot.y = 0; bot.opacity = 100; bot.text = undefined;
     layers.splice(idx, 1); activeLayerId = bot.id; renderLayersPanel(); renderComposite();
   });
   $('#psFlattenBtn').addEventListener('click', () => {
@@ -2386,32 +2510,33 @@ export function mountPhotoViewer(
   $('#psLayerOp').addEventListener('input', (e) => { commitLiveSession(); const l = getActiveLayer(); if (l) { beginGesture(); l.opacity = Number((e.target as HTMLInputElement).value); $('#psLayerOpVal').textContent = `${l.opacity}%`; requestRender(); } });
   $('#psLayerOp').addEventListener('change', endGesture);
 
-  async function savePhotoProject() {
+  /** `here`: into the file the project already has, without asking. */
+  async function savePhotoProject(here = false) {
     if (!docW) return showToast('Aucun document ouvert.');
     commitLiveSession();
     try {
-      const rev = docRev, fileName = `${(currentName || 'montage').replace(/\.[^.]+$/, '')}.toolityy-img`;
+      const rev = docRev, id = docId, fileName = `${(currentName || 'montage').replace(/\.[^.]+$/, '')}.toolityy-img`;
       const json = serializeImgProject(await exportProjectObject());
       if (isTauriRuntime()) {
-        let outPath = await rustApi.saveFilePath(fileName, [{ name: 'Projet photo Toolityy', extensions: ['toolityy-img'] }]);
+        let outPath = here && projectPath ? projectPath : await rustApi.saveFilePath(projectPath || fileName, [{ name: 'Projet photo Toolityy', extensions: ['toolityy-img'] }]);
         if (!outPath) return;
         if (!/\.toolityy-img$/i.test(outPath)) outPath += '.toolityy-img';
         await rustApi.writeBase64File(outPath, bytesToBase64(new TextEncoder().encode(json)));
         showToast(`Projet enregistré : ${outPath.split(/[\\/]/).pop()}`);
+        if (id === docId) projectPath = outPath;
       } else {
         if (await downloadBlob(new Blob([json], { type: 'application/json' }), fileName) === false) return;
       }
-      if (rev !== docRev) return;
+      if (rev !== docRev || id !== docId) return;
       dirty = false;
       clearTimeout(autosaveTimer);
-      showRecoverButtons(false);
-      await rustApi.storeSet(AUTOSAVE_PHOTO_KEY, '').catch(() => {});
+      await dropDraft(id).then(refreshRecoverButtons).catch(() => {});
     } catch (e: any) {
       showToast('Le projet n’a pas pu être enregistré : ' + (e?.message || e));
     }
   }
   async function pickPhoto() {
-    const picked = await rustApi.pickFile([{ name: 'Photos & Projets Toolityy', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg', 'ico', 'avif', 'tif', 'tiff', 'tga', 'toolityy-img'] }]);
+    const picked = await rustApi.pickFile([{ name: 'Photos & Projets Toolityy', extensions: [...OPEN_EXTS, 'toolityy-img'] }]);
     if (picked.length) await loadPath(picked[0], true);
   }
   async function step(delta: number) {
@@ -2422,14 +2547,39 @@ export function mountPhotoViewer(
   }
 
   $('#pvOpenBtn').addEventListener('click', pickPhoto); $('#pvEmptyOpenBtn').addEventListener('click', pickPhoto);
-  $('#pvSaveProjBtn').addEventListener('click', savePhotoProject); $('#pvSaveProjBtn2').addEventListener('click', savePhotoProject);
+  $('#pvSaveProjBtn').addEventListener('click', () => void savePhotoProject()); $('#pvSaveProjBtn2').addEventListener('click', () => void savePhotoProject());
   const recoverAutosave = async () => {
-    if (!(await confirmDiscard())) return;
-    try {
-      const raw = await rustApi.storeGet<string>(AUTOSAVE_PHOTO_KEY, '');
-      if (!raw) return showToast('Aucun montage à récupérer.');
-      if (await loadProjectJson(raw, null)) { dirty = true; showToast('Session récupérée !'); }
-    } catch (e: any) { showToast('Récupération impossible : ' + (e?.message || e)); }
+    let drafts;
+    try { drafts = await listDrafts(); } catch (e: any) { return showToast('Récupération impossible : ' + (e?.message || e)); }
+    drafts = drafts.filter((d) => d.id !== docId || !docW);
+    if (!drafts.length) return showToast('Aucun montage à récupérer.');
+    const dlg = openPhotoDialog(`
+      <h3 style="margin:0 0 6px;font-size:1rem">Montages à récupérer</h3>
+      <div class="t-muted" style="font-size:0.78rem;margin-bottom:8px">Une copie automatique est gardée pour chaque image modifiée et non enregistrée comme projet (les 20 plus récentes).</div>
+      ${drafts.map((d) => `<div data-draft="${esc(d.id)}" style="display:flex;gap:8px;align-items:center;padding:7px 0;border-top:1px solid var(--t-border)">
+        <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis"><strong>${esc(d.name)}</strong><br><span class="t-muted" style="font-size:0.75rem">${esc(new Date(d.savedAt).toLocaleString('fr-FR'))} · ${d.width} × ${d.height} px</span></span>
+        <button class="t-btn t-btn-primary t-btn-sm" data-take>Rouvrir</button><button class="t-btn t-btn-sm" data-drop title="Supprimer cette copie">🗑️</button></div>`).join('')}
+      <div style="text-align:right;margin-top:10px"><button class="t-btn" data-close>Fermer</button></div>`);
+    dlg.$('[data-close]').addEventListener('click', () => dlg.close());
+    dlg.el.querySelectorAll<HTMLElement>('[data-draft]').forEach((row) => {
+      const d = drafts.find((x) => x.id === row.dataset.draft)!;
+      row.querySelector('[data-take]')!.addEventListener('click', async () => {
+        if (!(await confirmDiscard())) return;
+        try {
+          const raw = await readDraft(d.id);
+          if (!raw) throw new Error('cette copie est vide.');
+          if (!(await loadProjectJson(raw, null))) return;
+          // The next automatic copies go on in the same place.
+          docId = d.id; projectPath = d.projectPath; dirty = true;
+          dlg.close(); showToast('Montage récupéré. Enregistrez-le comme projet pour le garder.');
+          void refreshRecoverButtons().catch(() => {});
+        } catch (e: any) { showToast('Récupération impossible : ' + (e?.message || e)); }
+      });
+      row.querySelector('[data-drop]')!.addEventListener('click', async () => {
+        if (!(await confirm(`Supprimer définitivement la copie automatique de « ${d.name} » ?`))) return;
+        try { await dropDraft(d.id); row.remove(); await refreshRecoverButtons(); } catch (e: any) { showToast('Suppression impossible : ' + (e?.message || e)); }
+      });
+    });
   };
   $('#pvRecoverAutoBtn').addEventListener('click', recoverAutosave); $('#lrTopRecoverBtn').addEventListener('click', recoverAutosave);
   $('#pvNewDocBtn').addEventListener('click', () => newDocByUser()); $('#pvEmptyStudioBtn').addEventListener('click', () => newDocByUser());
@@ -2495,6 +2645,7 @@ export function mountPhotoViewer(
     if (!docW || !docH) return;
     const fmt = $<HTMLSelectElement>('#pvOutFmt').value;
     if (fmt === 'application/pdf') { $('#pvOutEstSize').textContent = 'PDF d’une page contenant l’image'; return; }
+
     const { tw, th } = outputSize();
     const est = fmt === 'image/png' ? tw * th * 1.4 : tw * th * 0.25 * exportQuality;
     $('#pvOutEstSize').textContent = `Poids estimé : ~${fmtBytes(Math.round(est))}`;
@@ -2557,12 +2708,18 @@ export function mountPhotoViewer(
     if (!blob) throw new Error('image trop grande pour être encodée.');
     // An unknown format silently falls back to PNG.
     if (blob.type && blob.type !== imgMime) throw new Error(`ce système ne sait pas créer de fichier ${imgMime.replace('image/', '').toUpperCase()}.`);
-    if (!pdf) return blob;
+    if (!pdf) {
+      const path = currentPath;
+      if (!$<HTMLInputElement>('#pvKeepExif').checked || !path || !/\.(jpe?g|png|webp)$/i.test(path)) return blob;
+      const exif = readExif(base64ToBytes((await rustApi.readFileDirect(path)).base64 || ''), $<HTMLInputElement>('#pvKeepGps').checked);
+      return exif ? new Blob([writeExif(new Uint8Array(await blob.arrayBuffer()), exif, tw, th) as BlobPart], { type: mime }) : blob;
+    }
     const PDFLib = (window as any).PDFLib;
     if (!PDFLib) throw new Error('le module PDF n’est pas chargé.');
     const doc = await PDFLib.PDFDocument.create();
     const emb = await doc.embedJpg(await blob.arrayBuffer());
-    doc.addPage([tw, th]).drawImage(emb, { x: 0, y: 0, width: tw, height: th });
+    const place = pdfPlacement(tw, th, $<HTMLSelectElement>('#pvPdfPage').value as PdfPage);
+    doc.addPage(place.page).drawImage(emb, { x: place.x, y: place.y, width: place.width, height: place.height });
     return new Blob([await doc.save()], { type: 'application/pdf' });
   }
 
@@ -2592,6 +2749,8 @@ export function mountPhotoViewer(
         if (!/\.(jpe?g|png|webp|pdf)$/i.test(outPath)) {
           outPath = `${outPath}.${defaultExt}`;
         }
+        const same = (p: string) => p.replace(/\//g, '\\').toLowerCase();
+        if (currentPath && same(outPath) === same(currentPath)) return showToast('Choisissez un autre nom : la photo d’origine n’est jamais remplacée.');
         // Always encode in the REAL format matching the chosen file extension!
         const low = outPath.toLowerCase();
         fmt = low.endsWith('.jpg') || low.endsWith('.jpeg')
@@ -2616,6 +2775,21 @@ export function mountPhotoViewer(
       exporting = false;
     }
   }
+  $('#pvKeepExif').addEventListener('change', (e) => {
+    const on = (e.target as HTMLInputElement).checked, gps = $<HTMLInputElement>('#pvKeepGps');
+    gps.disabled = !on; if (!on) gps.checked = false;
+    if (on && currentPath && !/\.(jpe?g|png|webp)$/i.test(currentPath)) showToast('Les infos ne peuvent être reprises que d’une photo JPG, PNG ou WebP : elles ne le seront pas pour celle-ci.');
+  });
+  $('#pvPrintBtn').addEventListener('click', async () => {
+    if (!docW) return showToast('Aucune image à imprimer.');
+    commitLiveSession();
+    try {
+      const full = makeLayerCanvas(docW, docH); renderComposite(full, false);
+      const blob = await new Promise<Blob | null>((res) => full.toBlob(res, 'image/png'));
+      if (!blob) throw new Error('image trop grande.');
+      await printPicture(blob, docW > docH);
+    } catch (e: any) { showToast('Impression impossible : ' + (e?.message || e)); }
+  });
   $('#pvSaveAsBtn').addEventListener('click', exportDocument); $('#pvQuickSaveBtn').addEventListener('click', exportDocument);
   $('#pvExplorerBtn').addEventListener('click', () => { if (currentPath) rustApi.showItemInFolder(currentPath); });
   $('#pvTrashBtn').addEventListener('click', async () => {
@@ -2623,8 +2797,19 @@ export function mountPhotoViewer(
     if (!path || !(await confirm(`Mettre « ${currentName} » à la corbeille ?`))) return;
     // Another photo was opened while the question was on screen.
     if (path !== currentPath) return;
-    try { await rustApi.trashItem(path); } catch (e: any) { return showToast('Suppression impossible : ' + (e?.message || e)); }
-    showToast('Photo envoyée à la corbeille.');
+    let done = 'Photo envoyée à la corbeille.';
+    try {
+      await rustApi.trashItem(path);
+    } catch (e: any) {
+      if (!String(e?.message || e).includes('SANS_CORBEILLE')) return showToast('Suppression impossible : ' + (e?.message || e));
+      if (!(await confirm(`SUPPRESSION DÉFINITIVE\n\nCe disque n’a pas de Corbeille (clé USB, réseau) ou le fichier est trop gros pour elle. Vous ne pourrez pas récupérer cette photo :\n${path}\n\nLa supprimer quand même ?`))) return;
+      try {
+        const r = await rustApi.erasePermanently(path);
+        if (r.errors.length) throw r.errors[0];
+      } catch (err: any) { return showToast('Suppression impossible : ' + (err?.message || err)); }
+      done = 'Photo supprimée définitivement.';
+    }
+    showToast(done);
     siblings = siblings.filter((s) => s.path !== path);
     if (path !== currentPath) return renderStrip();
     dirty = false; clearTimeout(autosaveTimer);
@@ -2632,11 +2817,38 @@ export function mountPhotoViewer(
     if (siblings.length && (await loadPath(siblings[Math.max(0, Math.min(sibIndex, siblings.length - 1))].path, false))) return;
     else { resetDocState(); currentPath = null; layers = []; docW = 0; docH = 0; canvas.style.display = 'none'; $('#pvEmpty').style.display = 'block'; renderStrip(); renderLayersPanel(); }
   });
-  $('#pvSendExifBtn').addEventListener('click', () => openInToolbox('exif'));
-  $('#pvSendIdBtn').addEventListener('click', () => openInToolbox('idphoto'));
+  /** Opens a tool with the photo on screen: its file for the information, its pixels as edited for an ID photo. */
+  async function sendPhoto(tab: 'exif' | 'idphoto') {
+    try {
+      let file: File | null = null;
+      if (docW && tab === 'exif' && currentPath) {
+        const dto = await rustApi.readFileDirect(currentPath);
+        if (!dto.base64) throw new Error('fichier trop volumineux (plus de 80 Mo).');
+        file = new File([base64ToBytes(dto.base64) as BlobPart], currentName);
+      } else if (docW) {
+        commitLiveSession();
+        const full = makeLayerCanvas(docW, docH); renderComposite(full, false);
+        const blob = await new Promise<Blob | null>((res) => full.toBlob(res, 'image/png'));
+        if (!blob) throw new Error('image trop grande.');
+        file = new File([blob], `${currentName.replace(/\.[^.]+$/, '')}.png`, { type: 'image/png' });
+      }
+      // Read by the tool when it opens, or at once when it already is.
+      (window as any).__TOOLITYY_PHOTO__ = file && { tab, file };
+      if (file) window.dispatchEvent(new CustomEvent('toolityy:photo'));
+    } catch (e: any) { showToast('La photo n’a pas pu être transmise : ' + (e?.message || e)); }
+    openInToolbox(tab);
+  }
+  $('#pvSendExifBtn').addEventListener('click', () => void sendPhoto('exif'));
+  $('#pvSendIdBtn').addEventListener('click', () => void sendPhoto('idphoto'));
 
   window.addEventListener('keydown', (e) => {
-    if (!root.classList.contains('active')) return;
+    if (!root.classList.contains('active') || isPhotoDialogOpen()) return;
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 's' && docW && (viewMode === 'studio' || viewMode === 'viewer')) {
+      e.preventDefault();
+      // A plain photo in the viewer has no project: it is saved as a new picture.
+      if (viewMode === 'studio' || projectPath) void savePhotoProject(true); else void exportDocument();
+      return;
+    }
     if ((e.target as HTMLElement)?.tagName === 'INPUT' || (e.target as HTMLElement)?.tagName === 'TEXTAREA' || (e.target as HTMLElement)?.tagName === 'SELECT') return;
     // The studio document is hidden in these tabs: its shortcuts must not change it.
     if (viewMode === 'library' || viewMode === 'develop' || viewMode === 'batch') {

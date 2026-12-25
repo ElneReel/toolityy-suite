@@ -1,4 +1,5 @@
 use crate::store;
+use crate::video_tools::{attempts, encode_with_fallback, Attempt, Gpu, Job};
 use rand::RngCore;
 use serde::Serialize;
 use std::fs::{self, File};
@@ -176,7 +177,8 @@ fn handle_stream_client(mut stream: TcpStream) {
             .max(0.0);
         let mode = extract_query_param(target, "mode");
         let use_mode = if mode == "full" { "full" } else { "audio" };
-        handle_live_ffmpeg_stream(stream, &path_param, start_sec, use_mode, cors_origin);
+        let track = extract_query_param(target, "a").parse::<usize>().unwrap_or(0).min(63);
+        handle_live_ffmpeg_stream(stream, &path_param, start_sec, use_mode, track, cors_origin);
         return;
     }
 
@@ -237,7 +239,7 @@ fn handle_stream_client(mut stream: TcpStream) {
     }
 }
 
-fn handle_live_ffmpeg_stream(mut stream: TcpStream, file_path: &str, start_sec: f64, mode: &str, cors_origin: &str) {
+fn handle_live_ffmpeg_stream(mut stream: TcpStream, file_path: &str, start_sec: f64, mode: &str, track: usize, cors_origin: &str) {
     let Some(ffmpeg) = find_ffmpeg() else {
         let resp = format!("HTTP/1.1 503 Service Unavailable\r\nAccess-Control-Allow-Origin: {}\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 0\r\n\r\n", cors_origin);
         let _ = stream.write_all(resp.as_bytes());
@@ -258,13 +260,18 @@ fn handle_live_ffmpeg_stream(mut stream: TcpStream, file_path: &str, start_sec: 
 
     cmd.arg("-hide_banner").arg("-loglevel").arg("error");
     if start_sec > 0.1 {
-        cmd.args(["-noaccurate_seek", "-ss", &format!("{:.3}", start_sec)]);
+        // Copied pictures restart on a key image: the sound must start there too.
+        if mode != "full" {
+            cmd.arg("-noaccurate_seek");
+        }
+        cmd.args(["-ss", &format!("{:.3}", start_sec)]);
     }
+    let sound = format!("0:a:{}?", track);
     cmd.args(["-fflags", "+genpts+discardcorrupt", "-i", file_path]);
 
     if mode == "full" {
         cmd.args([
-            "-map", "0:v:0?", "-map", "0:a:0?",
+            "-map", "0:v:0?", "-map", &sound,
             "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "23", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "192k", "-ac", "2",
             "-avoid_negative_ts", "make_zero",
@@ -274,7 +281,7 @@ fn handle_live_ffmpeg_stream(mut stream: TcpStream, file_path: &str, start_sec: 
     } else {
         // Ultra-fast live transmux: copy video intact (0% CPU!) + live transcode audio (AC3/DTS/TrueHD -> AAC)
         cmd.args([
-            "-map", "0:v:0?", "-map", "0:a:0?",
+            "-map", "0:v:0?", "-map", &sound,
             "-c:v", "copy",
             "-c:a", "aac", "-b:a", "192k", "-ac", "2",
             "-avoid_negative_ts", "make_zero",
@@ -445,6 +452,7 @@ pub fn ensure_stream_server() -> u16 {
     *STREAM_PORT.get_or_init(|| {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind media stream server");
         let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+        thread::spawn(crate::video_tools::prune_media_cache);
         thread::spawn(move || {
             for conn in listener.incoming().flatten() {
                 thread::spawn(move || handle_stream_client(conn));
@@ -499,6 +507,13 @@ pub fn find_ffmpeg() -> Option<String> {
     let local = local_ffmpeg_path();
     if local.exists() {
         return Some(local.to_string_lossy().to_string());
+    }
+    // An app started from the Dock does not get the PATH of the terminal.
+    #[cfg(target_os = "macos")]
+    for p in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
+        if Path::new(p).exists() {
+            return Some(p.to_string());
+        }
     }
     // 3. System PATH fallback
     let mut cmd = Command::new(bin_name);
@@ -570,7 +585,7 @@ pub fn install_ffmpeg_local() -> Result<String, String> {
 
 /// Sibling name for a file being written: it takes its final name only once
 /// complete, so a failed run is never mistaken for a good file.
-fn partial_path(out: &Path) -> PathBuf {
+pub(crate) fn partial_path(out: &Path) -> PathBuf {
     let ext = out.extension().and_then(|e| e.to_str()).unwrap_or("tmp");
     let stem = out.file_stem().unwrap_or_default().to_string_lossy();
     out.with_file_name(format!("{}.{:08x}.part.{}", stem, rand::random::<u32>(), ext))
@@ -591,6 +606,7 @@ pub fn transcode_for_playback(input_path: &str, force_full_video: bool) -> Resul
     }
     let out_path = cache_dir.join(format!("{:016x}.mp4", hash));
     if out_path.exists() && fs::metadata(&out_path).map(|m| m.len() > 10_000).unwrap_or(false) {
+        crate::video_tools::touch(&out_path);
         return Ok(out_path.to_string_lossy().to_string());
     }
 
@@ -635,6 +651,7 @@ pub fn transcode_for_playback(input_path: &str, force_full_video: bool) -> Resul
         return Err(format!("Conversion impossible : {}", String::from_utf8_lossy(&res.stderr).lines().last().unwrap_or("erreur")));
     }
     fs::rename(&part, &out_path).map_err(|e| e.to_string())?;
+    crate::video_tools::prune_media_cache();
     Ok(out_path.to_string_lossy().to_string())
 }
 
@@ -648,6 +665,8 @@ pub struct VideoExportStatus {
     pub ok: bool,
     pub output_path: String,
     pub message: String,
+    /// What encoded the picture, in plain words.
+    pub encoder: String,
 }
 
 #[derive(Serialize, Clone)]
@@ -657,14 +676,14 @@ pub struct SpeechSegment {
 }
 
 static EXPORT_STATE: OnceLock<Mutex<VideoExportStatus>> = OnceLock::new();
-static EXPORT_PID: OnceLock<Mutex<Option<u32>>> = OnceLock::new();
 
 fn export_state() -> &'static Mutex<VideoExportStatus> {
     EXPORT_STATE.get_or_init(|| Mutex::new(VideoExportStatus::default()))
 }
 
-fn export_pid() -> &'static Mutex<Option<u32>> {
-    EXPORT_PID.get_or_init(|| Mutex::new(None))
+fn export_job() -> &'static Job {
+    static JOB: OnceLock<Job> = OnceLock::new();
+    JOB.get_or_init(Job::default)
 }
 
 pub fn get_video_export_status() -> VideoExportStatus {
@@ -676,24 +695,7 @@ pub fn cancel_video_export() -> bool {
         st.cancelled = true;
         st.message = "Annulation en cours…".into();
     }
-    if let Ok(mut pid_guard) = export_pid().lock() {
-        if let Some(pid) = pid_guard.take() {
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                let _ = Command::new("taskkill")
-                    .args(["/PID", &pid.to_string(), "/F", "/T"])
-                    .creation_flags(0x08000000)
-                    .output();
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
-            }
-            return true;
-        }
-    }
-    false
+    export_job().cancel()
 }
 
 pub fn save_temp_video_blob(bytes: Vec<u8>, ext: &str) -> Result<String, String> {
@@ -720,6 +722,7 @@ pub fn delete_temp_video_blobs(paths: &[String]) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_video_export_ffmpeg(
     input_path: String,
     output_path: String,
@@ -730,157 +733,97 @@ pub fn run_video_export_ffmpeg(
     crf: u32,
     duration_sec: f64,
     cleanup_input: bool,
+    use_gpu: bool,
 ) -> Result<VideoExportStatus, String> {
     let ffmpeg = find_ffmpeg().ok_or_else(|| "FFMPEG_MISSING".to_string())?;
     let started = Instant::now();
-    if let Ok(mut st) = export_state().lock() {
-        *st = VideoExportStatus {
-            running: true,
-            cancelled: false,
-            progress_pct: 0.0,
-            elapsed_sec: 0.0,
-            finished: false,
-            ok: false,
-            output_path: output_path.clone(),
-            message: "Encodage FFmpeg démarré…".into(),
-        };
-    }
-
-    let mut cmd = Command::new(&ffmpeg);
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-
-    let scale_vf = format!("scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2", width, height, width, height);
-    let crf_str = crf.clamp(12, 36).to_string();
-    let fps_str = fps.clamp(15, 60).to_string();
-
-    let part = partial_path(Path::new(&output_path));
-    let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-y", "-i", &input_path].map(String::from).to_vec();
-    match format.as_str() {
-        "mp4_hevc" => {
-            args.extend(["-vf".into(), scale_vf, "-r".into(), fps_str, "-c:v".into(), "libx265".into(), "-preset".into(), "fast".into(), "-crf".into(), crf_str, "-pix_fmt".into(), "yuv420p".into(), "-c:a".into(), "aac".into(), "-b:a".into(), "192k".into(), "-movflags".into(), "+faststart".into()]);
-        }
-        "gif" => {
-            args.extend(["-vf".into(), format!("{},fps={},split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse", scale_vf, fps.clamp(8, 24))]);
-        }
-        "mp3" => {
-            args.extend(["-vn".into(), "-c:a".into(), "libmp3lame".into(), "-b:a".into(), "256k".into()]);
-        }
-        "wav" => {
-            args.extend(["-vn".into(), "-c:a".into(), "pcm_s16le".into()]);
-        }
-        "webm" => {
-            args.extend(["-vf".into(), scale_vf, "-r".into(), fps_str, "-c:v".into(), "libvpx-vp9".into(), "-crf".into(), crf_str, "-b:v".into(), "0".into(), "-c:a".into(), "libopus".into()]);
-        }
-        _ => {
-            args.extend(["-vf".into(), scale_vf, "-r".into(), fps_str, "-c:v".into(), "libx264".into(), "-preset".into(), "veryfast".into(), "-crf".into(), crf_str, "-pix_fmt".into(), "yuv420p".into(), "-c:a".into(), "aac".into(), "-b:a".into(), "192k".into(), "-movflags".into(), "+faststart".into()]);
-        }
-    }
-    args.extend(["-progress".into(), "pipe:1".into(), "-nostats".into(), part.to_string_lossy().to_string()]);
-
-    cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            if let Ok(mut st) = export_state().lock() { *st = VideoExportStatus::default(); }
-            return Err(format!("Démarrage FFmpeg impossible : {}", e));
+    let set = |f: &dyn Fn(&mut VideoExportStatus)| {
+        if let Ok(mut st) = export_state().lock() {
+            f(&mut st);
         }
     };
-    // Read apart: a full error pipe would block ffmpeg for ever.
-    let errors = child.stderr.take().map(|e| {
-        std::thread::spawn(move || {
-            let mut last = String::new();
-            for line in BufReader::new(e).split(b'\n').map_while(Result::ok) {
-                let line = String::from_utf8_lossy(&line).trim().to_string();
-                if !line.is_empty() { last = line; }
-            }
-            last
-        })
-    });
-    if let Ok(mut pid_guard) = export_pid().lock() {
-        *pid_guard = Some(child.id());
-    }
+    export_job().reset();
+    set(&|st| *st = VideoExportStatus { running: true, output_path: output_path.clone(), message: "Encodage FFmpeg démarré…".into(), ..Default::default() });
 
-    if let Some(stdout) = child.stdout.take() {
-        let reader = BufReader::new(stdout);
-        let dur_us = (duration_sec.max(0.5) * 1_000_000.0) as f64;
-        for line in reader.lines().map_while(Result::ok) {
-            if let Some(us_str) = line.strip_prefix("out_time_us=") {
-                if let Ok(us) = us_str.trim().parse::<f64>() {
-                    let pct = ((us / dur_us) * 100.0).clamp(0.0, 99.0);
-                    if let Ok(mut st) = export_state().lock() {
-                        st.progress_pct = pct;
-                        st.elapsed_sec = started.elapsed().as_secs_f64();
-                        st.message = format!("Encodage {} %…", pct.round());
-                    }
-                }
+    let scale_vf = format!("scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2", width, height, width, height);
+    let crf = crf.clamp(12, 36);
+    let fps_str = fps.clamp(15, 60).to_string();
+    let part = partial_path(Path::new(&output_path));
+    let part_str = part.to_string_lossy().to_string();
+    let hevc = format == "mp4_hevc";
+    let words = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+    // Everything but MP4 has a single way to be written.
+    let fixed = match format.as_str() {
+        "gif" => Some(words(&["-vf", &format!("{},fps={},split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse", scale_vf, fps.clamp(8, 24))])),
+        "mp3" => Some(words(&["-vn", "-c:a", "libmp3lame", "-b:a", "256k"])),
+        "wav" => Some(words(&["-vn", "-c:a", "pcm_s16le"])),
+        "webm" => Some(words(&["-vf", &scale_vf, "-r", &fps_str, "-c:v", "libvpx-vp9", "-crf", &crf.to_string(), "-b:v", "0", "-c:a", "libopus"])),
+        _ => None,
+    };
+    let list = match &fixed {
+        Some(_) => vec![Attempt { gpu: None, args: Vec::new() }],
+        None => attempts(&ffmpeg, use_gpu, hevc, crf, (width, height), fps),
+    };
+    let build = |video: &[String]| {
+        let mut args = words(&["-i", &input_path]);
+        match &fixed {
+            Some(f) => args.extend(f.iter().cloned()),
+            None => {
+                args.extend(words(&["-vf", &scale_vf, "-r", &fps_str]));
+                args.extend_from_slice(video);
+                args.extend(words(&["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]));
             }
         }
-    }
-
-    let status = child.wait().map_err(|e| e.to_string())?;
-    let last_error = errors.and_then(|t| t.join().ok()).unwrap_or_default();
-    if let Ok(mut pid_guard) = export_pid().lock() {
-        *pid_guard = None;
-    }
+        args.push(part_str.clone());
+        args
+    };
+    let say = |gpu: Option<Gpu>, again: bool| {
+        set(&|st| {
+            st.encoder = gpu.map(Gpu::label).unwrap_or("processeur").into();
+            st.progress_pct = 0.0;
+            if again {
+                st.message = "La carte graphique a échoué : reprise avec le processeur…".into();
+            }
+        })
+    };
+    let progress = |sec: f64| {
+        let pct = (sec / duration_sec.max(0.5) * 100.0).clamp(0.0, 99.0);
+        set(&|st| {
+            st.progress_pct = pct;
+            st.elapsed_sec = started.elapsed().as_secs_f64();
+            st.message = if fixed.is_some() { format!("Encodage {} %…", pct.round()) } else { format!("Encodage {} % ({})…", pct.round(), st.encoder) };
+        })
+    };
+    // The input is kept until the end: a second attempt needs it.
+    let res = encode_with_fallback(export_job(), &ffmpeg, hevc, &list, build, None, say, progress);
     if cleanup_input {
         let _ = fs::remove_file(&input_path);
     }
-
-    let was_cancelled = export_state().lock().map(|g| g.cancelled).unwrap_or(false);
-    if was_cancelled {
-        let _ = fs::remove_file(&part);
-        let res = VideoExportStatus {
-            running: false,
-            cancelled: true,
-            progress_pct: 0.0,
-            elapsed_sec: started.elapsed().as_secs_f64(),
-            finished: true,
-            ok: false,
-            output_path,
-            message: "Exportation annulée par l’utilisateur.".into(),
-        };
-        if let Ok(mut st) = export_state().lock() { *st = res.clone(); }
-        return Ok(res);
-    }
-
-    let written = if status.success() && fs::metadata(&part).map(|m| m.len() > 1000).unwrap_or(false) {
-        fs::rename(&part, &output_path).map_err(|e| e.to_string())
-    } else {
-        Err(last_error)
+    let cancelled = export_job().is_cancelled();
+    let written = match res {
+        _ if cancelled => Err("Exportation annulée par l’utilisateur.".to_string()),
+        Err(e) => Err(format!("Échec lors de l’encodage FFmpeg. {}", e)),
+        Ok(_) if fs::metadata(&part).map(|m| m.len() > 1000).unwrap_or(false) => fs::rename(&part, &output_path).map_err(|e| e.to_string()),
+        Ok(_) => Err("Échec lors de l’encodage FFmpeg : fichier vide.".into()),
     };
-    let valid_file = written.is_ok();
-    if !valid_file {
+    if written.is_err() {
         let _ = fs::remove_file(&part);
     }
-    let final_state = if valid_file {
-        VideoExportStatus {
-            running: false,
-            cancelled: false,
-            progress_pct: 100.0,
-            elapsed_sec: started.elapsed().as_secs_f64(),
-            finished: true,
-            ok: true,
-            output_path,
-            message: "Exportation terminée et vérifiée !".into(),
-        }
-    } else {
-        VideoExportStatus {
-            running: false,
-            cancelled: false,
-            progress_pct: 0.0,
-            elapsed_sec: started.elapsed().as_secs_f64(),
-            finished: true,
-            ok: false,
-            output_path,
-            message: format!("Échec lors de l’encodage FFmpeg. {}", written.unwrap_err()).trim().to_string(),
-        }
+    let ok = written.is_ok();
+    let encoder = get_video_export_status().encoder;
+    let done = VideoExportStatus {
+        running: false,
+        cancelled,
+        progress_pct: if ok { 100.0 } else { 0.0 },
+        elapsed_sec: started.elapsed().as_secs_f64(),
+        finished: true,
+        ok,
+        output_path,
+        message: written.err().unwrap_or_else(|| "Exportation terminée et vérifiée !".into()),
+        encoder,
     };
-    if let Ok(mut st) = export_state().lock() { *st = final_state.clone(); }
-    Ok(final_state)
+    set(&|st| *st = done.clone());
+    Ok(done)
 }
 
 pub fn generate_video_proxy(input_path: &str) -> Result<String, String> {
@@ -893,6 +836,7 @@ pub fn generate_video_proxy(input_path: &str) -> Result<String, String> {
     for b in key.as_bytes() { hash ^= *b as u64; hash = hash.wrapping_mul(1099511628211); }
     let out_path = dir.join(format!("{:016x}_720p.mp4", hash));
     if out_path.exists() && fs::metadata(&out_path).map(|m| m.len() > 10_000).unwrap_or(false) {
+        crate::video_tools::touch(&out_path);
         return Ok(out_path.to_string_lossy().to_string());
     }
     let part = partial_path(&out_path);
@@ -916,6 +860,7 @@ pub fn generate_video_proxy(input_path: &str) -> Result<String, String> {
         return Err("Création du proxy impossible.".into());
     }
     fs::rename(&part, &out_path).map_err(|e| e.to_string())?;
+    crate::video_tools::prune_media_cache();
     Ok(out_path.to_string_lossy().to_string())
 }
 
@@ -1010,7 +955,7 @@ mod tests {
             .arg(&src).output().unwrap();
         assert!(made.status.success());
         let st = |p: &Path| p.to_string_lossy().to_string();
-        let run = |input: &Path| run_video_export_ffmpeg(st(input), st(&out), "mp4".into(), 640, 360, 30, 23, 1.0, false).unwrap();
+        let run = |input: &Path| run_video_export_ffmpeg(st(input), st(&out), "mp4".into(), 640, 360, 30, 23, 1.0, false, true).unwrap();
         assert!(run(&src).ok);
         let good = fs::read(&out).unwrap();
         fs::write(d.join("bad.webm"), b"not a video").unwrap();

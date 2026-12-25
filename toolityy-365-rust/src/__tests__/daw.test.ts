@@ -78,7 +78,7 @@ class FakeWorkletNode {
 
 /** Just enough IndexedDB for the page: one database, two stores, survives a "reopening". */
 function fakeIdb() {
-  const stores: Record<string, Map<any, any>> = { takes: new Map(), live: new Map() };
+  const stores: Record<string, Map<any, any>> = { takes: new Map(), live: new Map(), projects: new Map() };
   let auto = 0;
   const api = (m: Map<any, any>) => ({
     put: (v: any) => { m.set(v.id, v); return {}; },
@@ -322,6 +322,74 @@ describe('studio: nothing is lost', () => {
     await openFile('{"hello":1}');
     expect(status()).toContain('invalide');
     expect(song().bpm).toBe(90);
+  });
+});
+
+describe('studio: projects, mixer, notes', () => {
+  it('keeps the current project in the list when another one is opened, with its audio', async () => {
+    await openSong({ name: 'Premier', tracks: [track('audio', [])] });
+    await record();
+    const first = song();
+    $('btnMenu').click(); menuItem('Nouveau projet'); await wait(30);
+    expect(song().tracks).toHaveLength(0);
+    await openFile(JSON.stringify({ version: 3, song: { ...first, name: 'Deux', tracks: [track('drum', [clip([note(0)])])] }, media: [] })); await wait(30);
+    await openStudio(); // reopened: the audio of the shelved project must survive
+    expect(song().name).toBe('Deux');
+    expect(song().tracks).toHaveLength(1);
+    expect(idb.stores.takes.size).toBe(1);
+    $('btnMenu').click(); menuItem('Mes projets…');
+    (document.querySelector('#shelfList [data-open]') as HTMLElement).click(); await wait(40);
+    expect(song()).toEqual(first);
+    $('btnMenu').click(); menuItem('Mes projets…');
+    expect($('shelfList').textContent).toContain('Deux');
+  });
+
+  it('aligns notes with a strength and a swing, in one undo step', async () => {
+    const at = () => song().tracks[0].clips[0].notes.map((n: any) => Math.round(n.t * 1000) / 1000);
+    const pickIn = (title: RegExp, v: string) => { const s = [...document.querySelectorAll<HTMLSelectElement>('#pbody select')].find((e) => title.test(e.title))!; s.value = v; s.dispatchEvent(new Event('change')); };
+    await openSong({ tracks: [track('inst', [clip([note(0.1, 60), note(0.35, 62), note(3.95, 64)])])] });
+    pickIn(/Force du calage/, '0.5'); $('btnQuant').click();
+    expect(at()).toEqual([0.05, 0.3, 3.975]);
+    key('z', { ctrlKey: true });
+    pickIn(/Force du calage/, '1'); pickIn(/Swing du calage/, '1'); key('q');
+    expect(at()).toEqual([0, 0.333, 3.833]);
+    key('z', { ctrlKey: true });
+    expect(at()).toEqual([0.1, 0.35, 3.95]);
+  });
+
+  it('shows one strip per track, moves the same volume as the track head and keeps old values', async () => {
+    await openSong({ tracks: [track('inst', [clip([note(0, 60)])], { id: 'a', vol: 0.37, fx: [{ type: 'comp', on: true, p: {} }] }), track('drum', [], { id: 'b' })] });
+    document.querySelector<HTMLElement>('[data-tab=mix]')!.click();
+    expect(document.querySelectorAll('.strip')).toHaveLength(3);
+    expect(song().tracks[0].vol).toBe(0.37);
+    const db = document.querySelector<HTMLInputElement>('[data-db=a]')!;
+    expect(db.value).toBe('-8.6');
+    db.value = '0'; db.dispatchEvent(new Event('change'));
+    expect(song().tracks[0].vol).toBe(1);
+    const fader = document.querySelector<HTMLInputElement>('[data-mixvol=a]')!;
+    fader.value = '0.5'; fader.dispatchEvent(new Event('input')); fader.dispatchEvent(new Event('change'));
+    expect(song().tracks[0].vol).toBeCloseTo(0.1875, 6);
+    expect(Number(document.querySelector<HTMLInputElement>('[data-vol=a]')!.value)).toBeCloseTo(0.19, 2);
+    [...document.querySelectorAll<HTMLElement>('.strip[data-strip=a] .mini')][1].click();
+    expect(song().tracks[0].solo).toBe(true);
+    expect(document.querySelector('.strip[data-strip=b]')!.classList.contains('off')).toBe(true);
+    (document.querySelector('.strip[data-strip=a] .ins button') as HTMLElement).click();
+    expect(song().tracks[0].fx[0].on).toBe(false);
+  });
+
+  it('writes a MIDI file that reads back the same, and warns about tempo changes', async () => {
+    await openSong({ bpm: 90, tracks: [track('inst', [clip([note(0.5, 60, 1, 0.5)], { len: 8 })]), track('drum', [clip([note(1, 38)])])] });
+    $('btnMenu').click(); menuItem('Exporter en MIDI…'); await wait(30);
+    const bytes = new Uint8Array(await saved[0].blob.arrayBuffer());
+    const send = async (b: Uint8Array) => { const f = new File([b as BlobPart], 'x.mid'); Object.defineProperty($('audioFile'), 'files', { value: [f], configurable: true }); $('audioFile').dispatchEvent(new Event('change')); await wait(40); };
+    await send(bytes);
+    const back = song().tracks.slice(2);
+    expect(back.map((x: any) => x.type)).toEqual(['inst', 'drum']);
+    expect(back[0].clips[0].notes.map((n: any) => [n.t, n.d, n.p])).toEqual([[0.5, 1, 60], [4.5, 1, 60]]);
+    expect(back[1].clips[0].notes[0].p).toBe(38);
+    const ev = [0, 0xff, 0x51, 3, 7, 0xa1, 0x20, 0, 0x90, 60, 100, 96, 0xff, 0x51, 3, 6, 0, 0, 0, 0x80, 60, 0, 0, 0xff, 0x2f, 0];
+    await send(new Uint8Array([0x4d, 0x54, 0x68, 0x64, 0, 0, 0, 6, 0, 0, 0, 1, 0, 96, 0x4d, 0x54, 0x72, 0x6b, 0, 0, 0, ev.length, ...ev]));
+    expect(status()).toContain('change de tempo');
   });
 });
 

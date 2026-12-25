@@ -13,6 +13,12 @@ use std::time::{Duration, Instant};
 
 pub fn get_appdata_root() -> PathBuf {
     let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    // Tests never touch the data of the person running them.
+    #[cfg(test)]
+    let base = {
+        let _ = base;
+        std::env::temp_dir().join(format!("toolityy_test_data_{}", std::process::id()))
+    };
     let root = base.join("Toolityy Suite");
     // Preserve existing user data if upgrading from earlier Toolityy 365 install
     let legacy = base.join("Toolityy 365");
@@ -47,6 +53,7 @@ pub fn is_protected_key(key: &str) -> bool {
 /// Writes through a temporary file then renames it, so that a crash or power
 /// cut leaves either the old content or the new one, never a truncated file.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    crate::versions::keep_before_write(path, bytes);
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let tmp = path.with_extension(format!(
         "tmp{}-{}",
@@ -114,15 +121,21 @@ fn damaged_message(p: &Path) -> String {
 }
 
 /// Saves a list of credentials, keeping the previous valid file as `.bak`.
-pub fn write_list_strict<T: Serialize>(key: &str, list: &[T]) -> Result<(), String> {
+pub fn write_list_strict<T: Serialize + serde::de::DeserializeOwned>(key: &str, list: &[T]) -> Result<(), String> {
     write_list_strict_at(&key_path(key), list)
 }
 
-fn write_list_strict_at<T: Serialize>(p: &Path, list: &[T]) -> Result<(), String> {
-    if let JsonFile::Valid(prev) = load_json_file(p) {
-        if prev.is_array() {
+fn write_list_strict_at<T: Serialize + serde::de::DeserializeOwned>(p: &Path, list: &[T]) -> Result<(), String> {
+    match load_json_file(p) {
+        JsonFile::Missing => {}
+        JsonFile::Valid(prev) if serde_json::from_value::<Vec<T>>(prev.clone()).is_ok() => {
             let txt = serde_json::to_string_pretty(&prev).map_err(|e| e.to_string())?;
             write_atomic(&p.with_extension("bak"), txt.as_bytes())?;
+        }
+        // A damaged file may still be repaired: it is set aside, never written over.
+        _ => {
+            let aside = p.with_extension(format!("damaged-{}.json", chrono::Utc::now().timestamp_millis()));
+            fs::copy(p, aside).map_err(|e| format!("Fichier abîmé impossible à mettre de côté, rien n’a été enregistré : {}", e))?;
         }
     }
     let txt = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
@@ -388,7 +401,8 @@ pub fn add_recent_file(path: &str, name: &str, size: u64) -> Vec<RecentFile> {
     list
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Entry written by versions up to 1.0.37: names and addresses are readable.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct VaultEntryStored {
     pub id: String,
     pub title: String,
@@ -398,9 +412,92 @@ pub struct VaultEntryStored {
     pub password_enc: String,
     pub notes_enc: String,
     pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Entry whose whole content is encrypted.
+#[derive(Clone, Serialize, Deserialize)]
+struct VaultSealed {
+    id: String,
+    updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deleted_at: Option<String>,
+    sealed: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum VaultStored {
+    Sealed(VaultSealed),
+    Clear(VaultEntryStored),
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+struct VaultPlain {
+    title: String,
+    category: String,
+    username: String,
+    url: String,
+    password: String,
+    notes: String,
+    /// `otpauth://` link of the two-factor codes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    totp: Option<String>,
+}
+
+/// None when the text cannot be decrypted, unlike decrypt_secret.
+fn open_secret(enc: &str) -> Option<String> {
+    if enc.is_empty() {
+        return Some(String::new());
+    }
+    let enc = enc.to_string();
+    guarded(move || decrypt_secret(&enc)).filter(|p| !p.is_empty())
+}
+
+fn seal_text(txt: String) -> Result<String, String> {
+    guarded(move || encrypt_checked(&txt)).ok_or("Clé locale indisponible : rien n’a été enregistré.")?
+}
+
+impl VaultStored {
+    fn seal(id: String, updated_at: String, deleted_at: Option<String>, plain: &VaultPlain) -> Result<VaultStored, String> {
+        let sealed = seal_text(serde_json::to_string(plain).map_err(|e| e.to_string())?)?;
+        Ok(VaultStored::Sealed(VaultSealed { id, updated_at, deleted_at, sealed }))
+    }
+
+    fn open(&self) -> Option<VaultPlain> {
+        match self {
+            VaultStored::Sealed(s) => serde_json::from_str(&open_secret(&s.sealed)?).ok(),
+            VaultStored::Clear(c) => Some(VaultPlain {
+                password: open_secret(&c.password_enc)?,
+                notes: open_secret(&c.notes_enc)?,
+                title: c.title.clone(),
+                category: c.category.clone(),
+                username: c.username.clone(),
+                url: c.url.clone(),
+                totp: None,
+            }),
+        }
+    }
+
+    fn id(&self) -> &str {
+        match self { VaultStored::Sealed(s) => &s.id, VaultStored::Clear(c) => &c.id }
+    }
+
+    fn updated_at(&self) -> &str {
+        match self { VaultStored::Sealed(s) => &s.updated_at, VaultStored::Clear(c) => &c.updated_at }
+    }
+
+    fn deleted_at(&self) -> &Option<String> {
+        match self { VaultStored::Sealed(s) => &s.deleted_at, VaultStored::Clear(c) => &c.deleted_at }
+    }
+
+    fn set_deleted_at(&mut self, v: Option<String>) {
+        match self { VaultStored::Sealed(s) => s.deleted_at = v, VaultStored::Clear(c) => c.deleted_at = v }
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct VaultEntryDto {
     #[serde(default)]
     pub id: String,
@@ -412,8 +509,60 @@ pub struct VaultEntryDto {
     pub notes: String,
     #[serde(default)]
     pub updated_at: String,
+    /// Link of the two-factor codes. Only filled in encrypted backups; when
+    /// saving, absent means "unchanged" and empty means "remove".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_totp: bool,
+    /// The content cannot be decrypted: it is shown, and never written over.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreadable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<String>,
 }
 
+/// Encrypts the names of an old vault. The old file is first kept, encrypted
+/// and checked; the new one is read again before anything else is replaced.
+fn migrate_vault(p: &Path) -> Result<usize, String> {
+    let Ok(raw) = fs::read_to_string(p) else { return Ok(0) };
+    let read = |t: &str| serde_json::from_str::<Vec<VaultStored>>(t).ok();
+    let Some(old) = read(&raw) else { return Ok(0) };
+    let (mut new, mut n) = (Vec::with_capacity(old.len()), 0);
+    for e in &old {
+        // What cannot be decrypted stays exactly as it is.
+        match (e, e.open()) {
+            (VaultStored::Clear(c), Some(plain)) => {
+                new.push(VaultStored::seal(c.id.clone(), c.updated_at.clone(), c.deleted_at.clone(), &plain)?);
+                n += 1;
+            }
+            _ => new.push(e.clone()),
+        }
+    }
+    if n == 0 {
+        return Ok(0);
+    }
+    let mut copy = p.with_extension("old-format.sealed");
+    if copy.exists() {
+        copy = p.with_extension(format!("old-format-{}.sealed", chrono::Utc::now().timestamp_millis()));
+    }
+    write_atomic(&copy, seal_text(raw.clone())?.as_bytes())?;
+    if fs::read_to_string(&copy).ok().and_then(|t| open_secret(&t)).as_deref() != Some(raw.as_str()) {
+        let _ = fs::remove_file(&copy);
+        return Err("Copie de l’ancien coffre non conforme : rien n’a été changé.".into());
+    }
+    let txt = serde_json::to_string_pretty(&new).map_err(|e| e.to_string())?;
+    write_atomic(p, txt.as_bytes())?;
+    let same = |a: &VaultStored, b: &VaultStored| a.id() == b.id() && a.updated_at() == b.updated_at() && a.deleted_at() == b.deleted_at() && a.open() == b.open();
+    let ok = fs::read_to_string(p).ok().and_then(|t| read(&t)).is_some_and(|now| now.len() == old.len() && now.iter().zip(&old).all(|(a, b)| same(a, b)));
+    if !ok {
+        write_atomic(p, raw.as_bytes())?;
+        return Err("Nouveau coffre non conforme : l’ancien a été remis en place.".into());
+    }
+    // The previous file still shows the names.
+    write_atomic(&p.with_extension("bak"), txt.as_bytes())?;
+    Ok(n)
+}
 // =========================================================================
 // VAULT SESSION: the lock is enforced here, not in the interface
 // =========================================================================
@@ -454,24 +603,130 @@ fn require_vault_unlocked() -> Result<(), String> {
     }
 }
 
-fn to_dto(s: VaultEntryStored) -> VaultEntryDto {
-    VaultEntryDto {
-        password: decrypt_secret(&s.password_enc),
-        notes: decrypt_secret(&s.notes_enc),
-        id: s.id,
-        title: s.title,
-        category: s.category,
-        username: s.username,
-        url: s.url,
-        updated_at: s.updated_at,
+/// Shows that someone is using the vault.
+pub fn vault_touch_session() -> Result<(), String> {
+    require_vault_unlocked()
+}
+
+fn to_dto(s: &VaultStored, with_totp: bool) -> VaultEntryDto {
+    let base = VaultEntryDto {
+        id: s.id().into(),
+        updated_at: s.updated_at().into(),
+        deleted_at: s.deleted_at().clone(),
+        ..Default::default()
+    };
+    match (s.open(), s) {
+        (Some(p), _) => VaultEntryDto {
+            title: p.title,
+            category: p.category,
+            username: p.username,
+            url: p.url,
+            password: p.password,
+            notes: p.notes,
+            has_totp: p.totp.is_some(),
+            totp: p.totp.filter(|_| with_totp),
+            ..base
+        },
+        (None, VaultStored::Clear(c)) => VaultEntryDto {
+            title: c.title.clone(),
+            category: c.category.clone(),
+            username: c.username.clone(),
+            url: c.url.clone(),
+            unreadable: true,
+            ..base
+        },
+        (None, _) => VaultEntryDto { title: "Fiche illisible".into(), unreadable: true, ..base },
     }
+}
+
+fn read_vault() -> Result<Vec<VaultStored>, String> {
+    read_list_strict("vault")
 }
 
 pub fn list_vault_entries() -> Result<Vec<VaultEntryDto>, String> {
     require_vault_unlocked()?;
-    Ok(read_list_strict::<VaultEntryStored>("vault")?.into_iter().map(to_dto).collect())
+    let _guard = vault_file_lock();
+    if let Err(e) = migrate_vault(&key_path("vault")) {
+        eprintln!("Coffre laissé à l’ancien format : {e}");
+    }
+    Ok(read_vault()?.iter().filter(|s| s.deleted_at().is_none()).map(|s| to_dto(s, false)).collect())
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultTotpCode {
+    id: String,
+    code: String,
+    period: u64,
+    /// Milliseconds left before the code changes.
+    left_ms: u64,
+}
+
+/// Codes of the moment. Does not count as activity: a screen left open must
+/// still lock by itself.
+fn totp_codes(now_ms: u64) -> Result<Vec<VaultTotpCode>, String> {
+    if !vault_session().is_some_and(|until| Instant::now() < until) {
+        return Err(VAULT_LOCKED.into());
+    }
+    let _guard = vault_file_lock();
+    Ok(read_vault()?
+        .iter()
+        .filter(|s| s.deleted_at().is_none())
+        .filter_map(|s| {
+            let t = crate::totp::Totp::parse(&s.open()?.totp?).ok()?;
+            let period_ms = t.period * 1000;
+            Some(VaultTotpCode { id: s.id().into(), code: t.code_at(now_ms / 1000), period: t.period, left_ms: period_ms - now_ms % period_ms })
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub async fn vault_totp_codes() -> Result<Vec<VaultTotpCode>, String> {
+    tauri::async_runtime::spawn_blocking(|| totp_codes(chrono::Utc::now().timestamp_millis().max(0) as u64)).await.map_err(|e| e.to_string())?
+}
+
+/// Called while the user types in the vault.
+#[tauri::command]
+pub fn vault_touch() -> Result<(), String> {
+    vault_touch_session()
+}
+
+#[tauri::command]
+pub async fn vault_bin() -> Result<Vec<VaultEntryDto>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        require_vault_unlocked()?;
+        let _guard = vault_file_lock();
+        Ok(read_vault()?.iter().filter(|s| s.deleted_at().is_some()).map(|s| VaultEntryDto { password: String::new(), notes: String::new(), ..to_dto(s, false) }).collect())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn change_vault(f: impl FnOnce(&mut Vec<VaultStored>)) -> Result<(), String> {
+    require_vault_unlocked()?;
+    let _guard = vault_file_lock();
+    let mut stored = read_vault()?;
+    f(&mut stored);
+    write_list_strict("vault", &stored)
+}
+
+#[tauri::command]
+pub async fn vault_restore(id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || change_vault(|l| l.iter_mut().filter(|s| s.id() == id).for_each(|s| s.set_deleted_at(None))))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Erases for good one entry of the bin, or the whole bin. An entry that is not
+/// in the bin is never touched.
+#[tauri::command]
+pub async fn vault_purge(id: Option<String>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || purge_vault(id.as_deref())).await.map_err(|e| e.to_string())?
+}
+
+fn purge_vault(id: Option<&str>) -> Result<(), String> {
+    change_vault(|l| l.retain(|s| s.deleted_at().is_none() || id.is_some_and(|i| i != s.id())))
+}
 fn encrypt_checked(plain: &str) -> Result<String, String> {
     let enc = encrypt_secret(plain);
     if enc.is_empty() && !plain.is_empty() {
@@ -484,24 +739,33 @@ pub fn save_vault_entry(mut entry: VaultEntryDto) -> Result<Vec<VaultEntryDto>, 
     require_vault_unlocked()?;
     {
         let _guard = vault_file_lock();
-        let mut stored = read_list_strict::<VaultEntryStored>("vault")?;
+        let mut stored = read_vault()?;
         if entry.id.is_empty() {
             entry.id = format!("vlt_{}", chrono::Utc::now().timestamp_millis());
         }
-        let clean = VaultEntryStored {
-            id: entry.id.clone(),
+        let pos = stored.iter().position(|x| x.id() == entry.id);
+        let before = match pos {
+            Some(i) => Some(stored[i].open().ok_or("Cette fiche ne peut pas être déchiffrée : elle n’a pas été modifiée. Créez-en une nouvelle.")?),
+            None => None,
+        };
+        let totp = match entry.totp.as_deref().map(str::trim) {
+            None => before.and_then(|b| b.totp),
+            Some("") => None,
+            Some(t) => Some(crate::totp::Totp::parse(t)?.to_uri()),
+        };
+        let plain = VaultPlain {
             title: entry.title,
             category: entry.category,
             username: entry.username,
             url: entry.url,
-            password_enc: encrypt_checked(&entry.password)?,
-            notes_enc: encrypt_checked(&entry.notes)?,
-            updated_at: chrono::Utc::now().to_rfc3339(),
+            password: entry.password,
+            notes: entry.notes,
+            totp,
         };
-        if let Some(pos) = stored.iter().position(|x| x.id == clean.id) {
-            stored[pos] = clean;
-        } else {
-            stored.insert(0, clean);
+        let clean = VaultStored::seal(entry.id, chrono::Utc::now().to_rfc3339(), None, &plain)?;
+        match pos {
+            Some(i) => stored[i] = clean,
+            None => stored.insert(0, clean),
         }
         write_list_strict("vault", &stored)?;
     }
@@ -513,47 +777,71 @@ pub struct VaultImportReport {
     pub added: usize,
     pub already_there: usize,
     pub ignored: usize,
+    /// Entries already there that only received their two-factor code.
+    pub completed: usize,
 }
 
 fn add_vault_entries(entries: Vec<VaultEntryDto>, ignored: usize) -> Result<VaultImportReport, String> {
     require_vault_unlocked()?;
     let _guard = vault_file_lock();
-    let mut stored = read_list_strict::<VaultEntryStored>("vault")?;
-    let mut known: std::collections::HashSet<[String; 4]> = stored
-        .iter()
-        .map(|s| [s.title.clone(), s.username.clone(), s.url.clone(), decrypt_secret(&s.password_enc)])
-        .collect();
-    let mut report = VaultImportReport { added: 0, already_there: 0, ignored };
+    let mut stored = read_vault()?;
+    let mut known: Vec<Option<VaultPlain>> = stored.iter().map(|s| s.open().filter(|_| s.deleted_at().is_none())).collect();
+    let mut index: std::collections::HashMap<[String; 4], Vec<usize>> = Default::default();
+    let key = |p: &VaultPlain| [p.title.clone(), p.username.clone(), p.url.clone(), p.password.clone()];
+    for (i, p) in known.iter().enumerate() {
+        if let Some(p) = p {
+            index.entry(key(p)).or_default().push(i);
+        }
+    }
+    let mut report = VaultImportReport { added: 0, already_there: 0, ignored, completed: 0 };
     let stamp = chrono::Utc::now();
-    let mut fresh = Vec::new();
-    for e in entries {
-        if !known.insert([e.title.clone(), e.username.clone(), e.url.clone(), e.password.clone()]) {
+    let old_len = stored.len();
+    for mut e in entries {
+        let totp = match e.totp.as_deref().filter(|t| !t.trim().is_empty()) {
+            None => None,
+            Some(t) => match crate::totp::Totp::parse(t) {
+                Ok(ok) => Some(ok.to_uri()),
+                // Kept where the user can find it rather than dropped.
+                Err(_) => {
+                    let sep = if e.notes.is_empty() { "" } else { "\n" };
+                    e.notes = format!("{}{sep}Code à deux facteurs non reconnu : {t}", e.notes);
+                    None
+                }
+            },
+        };
+        let plain = VaultPlain { title: e.title, category: e.category, username: e.username, url: e.url, password: e.password, notes: e.notes, totp };
+        let same = index.entry(key(&plain)).or_default();
+        if same.iter().any(|&i| plain.totp.is_none() || known[i].as_ref().is_some_and(|k| k.totp == plain.totp)) {
             report.already_there += 1;
             continue;
         }
-        fresh.push(VaultEntryStored {
-            id: format!("vlt_{}_{}", stamp.timestamp_millis(), report.added),
-            password_enc: encrypt_checked(&e.password)?,
-            notes_enc: encrypt_checked(&e.notes)?,
-            title: e.title,
-            category: e.category,
-            username: e.username,
-            url: e.url,
-            updated_at: stamp.to_rfc3339(),
-        });
+        if let Some(&i) = same.iter().find(|&&i| known[i].as_ref().is_some_and(|k| k.totp.is_none())) {
+            let full = VaultPlain { totp: plain.totp, ..known[i].clone().unwrap_or_default() };
+            stored[i] = VaultStored::seal(stored[i].id().into(), stamp.to_rfc3339(), None, &full)?;
+            known[i] = Some(full);
+            report.completed += 1;
+            continue;
+        }
+        same.push(stored.len());
+        stored.push(VaultStored::seal(format!("vlt_{}_{}", stamp.timestamp_millis(), report.added), stamp.to_rfc3339(), None, &plain)?);
+        known.push(Some(plain));
         report.added += 1;
     }
-    if !fresh.is_empty() {
-        fresh.append(&mut stored);
-        write_list_strict("vault", &fresh)?;
+    if report.added + report.completed > 0 {
+        // New entries come first.
+        stored.rotate_left(old_len);
+        write_list_strict("vault", &stored)?;
     }
     Ok(report)
 }
-
 /// Encrypted copy of the vault, in the same format as protected files.
 pub fn vault_export(path: &str, password: &str) -> Result<usize, String> {
-    let entries = list_vault_entries()?;
-    if entries.iter().any(|e| e.password.is_empty()) {
+    require_vault_unlocked()?;
+    let entries: Vec<VaultEntryDto> = {
+        let _guard = vault_file_lock();
+        read_vault()?.iter().filter(|s| s.deleted_at().is_none()).map(|s| to_dto(s, true)).collect()
+    };
+    if entries.iter().any(|e| e.unreadable || e.password.is_empty()) {
         return Err("Un mot de passe du coffre est illisible : sauvegarde annulée.".into());
     }
     let json = serde_json::to_vec(&entries).map_err(|e| e.to_string())?;
@@ -616,6 +904,7 @@ fn parse_password_csv(txt: &str) -> Result<(Vec<VaultEntryDto>, usize), String> 
     };
     let (c_title, c_user) = (col(&["name", "title"]), col(&["username", "login_username"]));
     let (c_url, c_notes) = (col(&["url", "login_uri"]), col(&["note", "notes"]));
+    let c_totp = col(&["login_totp", "totp", "otpauth"]);
     let (mut out, mut ignored) = (Vec::new(), 0);
     for r in rows {
         if r.iter().all(|x| x.trim().is_empty()) {
@@ -637,7 +926,8 @@ fn parse_password_csv(txt: &str) -> Result<(Vec<VaultEntryDto>, usize), String> 
             url,
             password,
             notes: get(c_notes),
-            updated_at: String::new(),
+            totp: Some(get(c_totp)).filter(|t| !t.trim().is_empty()),
+            ..Default::default()
         });
     }
     Ok((out, ignored))
@@ -736,31 +1026,84 @@ pub fn vault_has_pin() -> bool {
     v.get("hash").and_then(|x| x.as_str()).map(|s| !s.is_empty()).unwrap_or(false)
 }
 
-pub fn vault_set_pin(pin: &str) -> Result<bool, String> {
+fn check_new_pin(pin: &str) -> Result<&str, String> {
     let clean = pin.trim();
     if clean.chars().count() < 4 {
         return Err("Le code PIN / mot de passe maître doit contenir au moins 4 caractères.".into());
     }
-    // Choosing a PIN opens the vault, so it must not be a way around the lock
-    // when something is already stored in it.
-    if require_vault_unlocked().is_err() {
-        if vault_has_pin() {
-            return Err("Déverrouillez d’abord le coffre pour changer le code PIN.".into());
-        }
-        if !read_list_strict::<VaultEntryStored>("vault")?.is_empty() {
-            match vault_authenticate_os("Créer un code PIN pour votre coffre Toolityy Suite") {
-                Ok(true) => {}
-                Ok(false) => return Err("Authentification Windows refusée.".into()),
-                Err(e) if e == "HELLO_NOT_CONFIGURED" => {}
-                Err(e) => return Err(e),
+    Ok(clean)
+}
+
+enum Proof {
+    Given,
+    Refused,
+    /// Neither Windows Hello nor a password on the Windows account.
+    Impossible,
+}
+
+/// Windows Hello when it is set up, otherwise the password of the Windows account.
+fn prove_identity(reason: &str) -> Proof {
+    match vault_authenticate_os(reason) {
+        Ok(true) => Proof::Given,
+        Ok(false) => Proof::Refused,
+        Err(_) => match crate::win_identity::check_account(reason) {
+            crate::win_identity::Check::Confirmed => Proof::Given,
+            crate::win_identity::Check::Refused => Proof::Refused,
+            crate::win_identity::Check::NoPassword => Proof::Impossible,
+        },
+    }
+}
+
+const NOT_PROVED: &str = "Windows n’a pas pu confirmer votre identité : rien n’a été changé. Vous pouvez réessayer, ou créer un code PIN Windows dans Paramètres > Comptes > Options de connexion, puis ouvrir le coffre avec Windows Hello.";
+
+/// Creates the first code, or a new one when it was forgotten. Choosing a code
+/// opens the vault, so it must not be a way around the lock.
+pub fn vault_set_pin(pin: &str, forgotten: bool, accept_risk: bool) -> Result<bool, String> {
+    let clean = check_new_pin(pin)?;
+    let has_pin = vault_has_pin();
+    if has_pin && !forgotten {
+        return Err("Un code existe déjà : ouvrez le coffre, puis « Changer le code ».".into());
+    }
+    let filled = has_pin || !read_vault()?.is_empty();
+    if filled && (has_pin || require_vault_unlocked().is_err()) {
+        match prove_identity("Confirmez que ce coffre est le vôtre pour choisir son code") {
+            Proof::Given => {}
+            Proof::Refused => return Err(NOT_PROVED.into()),
+            Proof::Impossible if has_pin => {
+                return Err("Ce compte Windows n’a ni mot de passe ni Windows Hello : rien ne prouve que ce coffre est le vôtre. Ajoutez un mot de passe ou un code PIN dans Paramètres > Comptes > Options de connexion, puis recommencez.".into())
             }
+            Proof::Impossible if !accept_risk => return Err("VAULT_NO_PROOF".into()),
+            Proof::Impossible => {}
         }
     }
     store_pin(clean)?;
+    let _ = write_json_value("vault_lock", &serde_json::json!({}));
     vault_open_session();
     Ok(true)
 }
 
+/// `current` empty: Windows Hello replaces the code in use.
+#[tauri::command]
+pub async fn vault_change_pin(current: String, pin: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || change_pin(&current, &pin)).await.map_err(|e| e.to_string())?
+}
+
+fn change_pin(current: &str, pin: &str) -> Result<(), String> {
+    require_vault_unlocked()?;
+    let clean = check_new_pin(pin)?;
+    if vault_has_pin() {
+        if current.trim().is_empty() {
+            match vault_authenticate_os("Changer le code du coffre Toolityy Suite") {
+                Ok(true) => {}
+                Ok(false) => return Err("Authentification Windows refusée : le code n’a pas changé.".into()),
+                Err(_) => return Err("Windows Hello n’est pas configuré : entrez votre code actuel.".into()),
+            }
+        } else if !vault_verify_pin(current)? {
+            return Err("Code actuel incorrect : le code n’a pas changé.".into());
+        }
+    }
+    store_pin(clean)
+}
 pub fn vault_verify_pin(pin: &str) -> Result<bool, String> {
     static VERIFY: Mutex<()> = Mutex::new(());
     let _one_at_a_time = VERIFY.lock().unwrap_or_else(|e| e.into_inner());
@@ -806,17 +1149,11 @@ pub fn vault_verify_pin(pin: &str) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Puts an entry in the bin of the vault.
 pub fn delete_vault_entry(id: &str) -> Result<Vec<VaultEntryDto>, String> {
-    require_vault_unlocked()?;
-    {
-        let _guard = vault_file_lock();
-        let mut stored = read_list_strict::<VaultEntryStored>("vault")?;
-        stored.retain(|x| x.id != id);
-        write_list_strict("vault", &stored)?;
-    }
+    change_vault(|l| l.iter_mut().filter(|s| s.id() == id).for_each(|s| s.set_deleted_at(Some(chrono::Utc::now().to_rfc3339()))))?;
     list_vault_entries()
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -826,6 +1163,90 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// The vault session is shared by the whole program.
+    fn one_vault_test() -> MutexGuard<'static, ()> {
+        static ALONE: Mutex<()> = Mutex::new(());
+        ALONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn entry(title: &str, password: &str, totp: Option<&str>) -> VaultEntryDto {
+        VaultEntryDto { title: title.into(), category: "Autre".into(), username: "moi".into(), url: "https://ex.fr".into(), password: password.into(), notes: "note".into(), totp: totp.map(Into::into), ..Default::default() }
+    }
+
+    #[test]
+    fn old_vault_is_migrated_without_loss_and_codes_travel() {
+        let _alone = one_vault_test();
+        let p = key_path("vault");
+        assert!(p.starts_with(std::env::temp_dir()));
+        let old = |id: &str, title: &str, password_enc: String| serde_json::json!({
+            "id": id, "title": title, "category": "Banque", "username": "moi", "url": "https://b.fr",
+            "password_enc": password_enc, "notes_enc": "", "updated_at": "2026-01-02T03:04:05+00:00" });
+        let raw = serde_json::to_string_pretty(&serde_json::json!([old("a", "MaBanque", encrypt_secret("secret-a")), old("b", "Abîmée", "aes256:AAAA".into())])).unwrap();
+        fs::write(&p, &raw).unwrap();
+        fs::write(p.with_extension("bak"), &raw).unwrap();
+        vault_open_session();
+
+        let list = list_vault_entries().unwrap();
+        assert_eq!((list[0].title.as_str(), list[0].password.as_str(), list[0].updated_at.as_str()), ("MaBanque", "secret-a", "2026-01-02T03:04:05+00:00"));
+        assert!(list[1].unreadable);
+        for f in [p.clone(), p.with_extension("bak")] {
+            let t = fs::read_to_string(f).unwrap();
+            assert!(!t.contains("MaBanque") && t.contains("aes256:AAAA"), "names hidden, unreadable entry untouched");
+        }
+        assert_eq!(open_secret(&fs::read_to_string(p.with_extension("old-format.sealed")).unwrap()).unwrap(), raw);
+        // An unreadable entry is never written over.
+        assert!(save_vault_entry(VaultEntryDto { id: "b".into(), ..entry("x", "y", None) }).is_err());
+
+        // Two-factor codes: hidden from the list, kept when the form does not mention them.
+        let key = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        let before_a = read_vault().unwrap()[0].clone();
+        let list = save_vault_entry(entry("Site", "p1", Some(key))).unwrap();
+        assert!(list[0].has_totp && list[0].totp.is_none());
+        assert!(save_vault_entry(entry("Faux", "p", Some("clé!"))).is_err());
+        let id = list[0].id.clone();
+        save_vault_entry(VaultEntryDto { id: id.clone(), ..entry("Site", "p2", None) }).unwrap();
+        let codes = totp_codes(59_000).unwrap();
+        assert_eq!((codes.len(), codes[0].code.as_str(), codes[0].left_ms), (1, "287082", 1000));
+        let stored = read_vault().unwrap();
+        assert_eq!(serde_json::to_string(&stored[1]).unwrap(), serde_json::to_string(&before_a).unwrap(), "other entries are not rewritten");
+        assert!(!fs::read_to_string(&p).unwrap().contains(key));
+
+        // Bin, then encrypted export and import.
+        delete_vault_entry("b").unwrap();
+        purge_vault(Some("a")).unwrap();
+        assert_eq!(list_vault_entries().unwrap().len(), 2, "purging only touches the bin");
+        purge_vault(None).unwrap();
+        assert_eq!(read_vault().unwrap().len(), 2);
+        let bk = tmp("export").join("c.t365enc");
+        assert_eq!(vault_export(bk.to_str().unwrap(), "motdepasse").unwrap(), 2);
+        assert!(!String::from_utf8_lossy(&fs::read(&bk).unwrap()).contains(key));
+        save_vault_entry(VaultEntryDto { id: id.clone(), ..entry("Site", "p2", Some("")) }).unwrap();
+        assert!(totp_codes(59_000).unwrap().is_empty());
+        let r = vault_import_backup(bk.to_str().unwrap(), "motdepasse").unwrap();
+        assert_eq!((r.added, r.already_there, r.completed), (0, 1, 1));
+        assert_eq!(totp_codes(59_000).unwrap()[0].code, "287082");
+        fs::write(&p, "[]").unwrap();
+        assert_eq!(vault_import_backup(bk.to_str().unwrap(), "motdepasse").unwrap().added, 2);
+        assert_eq!(totp_codes(59_000).unwrap()[0].code, "287082");
+
+        // Changing the code needs the current one.
+        store_pin("1234").unwrap();
+        assert!(vault_set_pin("9999", false, true).is_err());
+        assert!(change_pin("0000", "5678").is_err());
+        change_pin("1234", "5678").unwrap();
+        assert!(vault_verify_pin("5678").unwrap() && !vault_verify_pin("1234").unwrap());
+
+        // A damaged vault is an error, and is kept.
+        let _ = fs::remove_file(p.with_extension("bak"));
+        fs::write(&p, "[{\"id\"").unwrap();
+        assert!(list_vault_entries().is_err() && save_vault_entry(entry("n", "p", None)).is_err() && delete_vault_entry("a").is_err());
+        assert_eq!(fs::read_to_string(&p).unwrap(), "[{\"id\"");
+        vault_lock_now();
+        assert!(totp_codes(0).is_err() && change_pin("5678", "0000").is_err());
+        let _ = fs::remove_file(&p);
+        let _ = fs::remove_file(key_path("vault_pin"));
     }
 
     #[test]
@@ -852,15 +1273,17 @@ mod tests {
         write_list_strict_at(&p, &["c".to_string()]).unwrap();
         fs::write(&p, b"{").unwrap();
         assert_eq!(read_list_strict_at::<String>(&p).unwrap(), vec!["a".to_string()]);
-        assert_eq!(fs::read_dir(&d).unwrap().count(), 2, "no temporary file left");
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 3, "file, backup and damaged copy, no temporary file left");
         let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
     fn vault_commands_are_refused_while_locked() {
+        let _alone = one_vault_test();
         vault_lock_now();
-        assert_eq!(list_vault_entries().unwrap_err(), VAULT_LOCKED);
-        assert_eq!(delete_vault_entry("x").unwrap_err(), VAULT_LOCKED);
+        // No Debug on entries: they hold secrets.
+        assert_eq!(list_vault_entries().err().as_deref(), Some(VAULT_LOCKED));
+        assert_eq!(delete_vault_entry("x").err().as_deref(), Some(VAULT_LOCKED));
         vault_open_session();
         assert!(require_vault_unlocked().is_ok());
         vault_lock_now();

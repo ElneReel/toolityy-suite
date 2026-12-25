@@ -49,6 +49,35 @@ it('writes the 300 DPI resolution in the PNG and the JPEG', async () => {
   expect([...out[1].slice(13, 18)]).toEqual([1, 1, 44, 1, 44]);
 });
 
+it('opens a HEIC through the desktop engine, and says so elsewhere', async () => {
+  const heic = [{ name: 'IMG_1.HEIC', type: '', arrayBuffer: async () => Uint8Array.of(1, 2).buffer }];
+  open(heic); await settle();
+  expect(toasts.pop()).toMatch(/application de bureau/);
+  let sent = '';
+  W.__TAURI_INTERNALS__ = { invoke: async (cmd: string, a: any) => { sent = `${cmd}:${a.base64Data}`; return JPG; } };
+  try { open(heic); await settle(); } finally { delete W.__TAURI_INTERNALS__; }
+  expect(sent).toBe('photo_decode_heic:AQI=');
+  expect(toasts.pop()).toMatch(/Photo chargée/);
+});
+
+it('keeps the JPG under the asked size or explains why it cannot', async () => {
+  $('#idpDlSmallJpg').click(); await settle();
+  expect(out).toHaveLength(1);
+  const encode = HTMLCanvasElement.prototype.toBlob;
+  HTMLCanvasElement.prototype.toBlob = function (cb: any, type: string) { cb(new Blob([new Uint8Array(400 * 1024)], { type })); };
+  try { $('#idpDlSmallJpg').click(); await settle(); } finally { HTMLCanvasElement.prototype.toBlob = encode; }
+  expect(out).toHaveLength(1);
+  expect(toasts.pop()).toMatch(/Impossible de descendre/);
+});
+
+it('leaves no white corner when straightening, and warns when the zoom shows the edge', () => {
+  const set = (id: string, v: string) => { $(id).value = v; $(id).dispatchEvent(new Event('input')); };
+  set('#idpRot', '12');
+  expect($('#idpSheetInfo').textContent).not.toMatch(/bord blanc/);
+  set('#idpZoom', '70');
+  expect($('#idpSheetInfo').textContent).toMatch(/bord blanc/);
+});
+
 it('announces success only after a real save', async () => {
   answer = false;
   $('#idpDlSinglePng').click();

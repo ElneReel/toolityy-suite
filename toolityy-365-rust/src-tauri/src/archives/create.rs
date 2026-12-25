@@ -18,16 +18,16 @@ pub struct CreateReq {
     pub hide_names: bool,
 }
 
-struct Item {
-    path: PathBuf,
-    name: String,
-    dir: bool,
-    size: u64,
-    mtime: Option<i64>,
+pub struct Item {
+    pub path: PathBuf,
+    pub name: String,
+    pub dir: bool,
+    pub size: u64,
+    pub mtime: Option<i64>,
 }
 
 /// Every file and folder to add. Links are not followed: they could lead to the whole disk, or loop.
-fn collect(files: &[String], out: &Path, report: &mut Report, ctx: &Ctx) -> Res<Vec<Item>> {
+pub fn collect(files: &[String], out: &Path, report: &mut Report, ctx: &Ctx) -> Res<Vec<Item>> {
     let mut items = Vec::new();
     let mut tops: std::collections::HashSet<String> = Default::default();
     for f in files {
@@ -146,14 +146,23 @@ pub fn create(req: &CreateReq, ctx: &Arc<Ctx>) -> Res<Report> {
     Ok(report)
 }
 
-fn write_zip<W: Write + Seek>(out: W, items: &[Item], password: Option<&str>, level: u32, ctx: &Ctx) -> Res<W> {
-    use chrono::{Datelike, TimeZone, Timelike};
-    use zip_full::{write::FullFileOptions, AesMode, CompressionMethod, DateTime, ZipWriter};
-    let bad = |e: zip_full::result::ZipError| Fail::Msg(match e {
+pub fn zip_error(e: zip_full::result::ZipError) -> Fail {
+    Fail::Msg(match e {
         zip_full::result::ZipError::Io(e) => io_text(&e),
         e => e.to_string(),
-    });
-    let mut z = ZipWriter::new(out);
+    })
+}
+
+fn write_zip<W: Write + Seek>(out: W, items: &[Item], password: Option<&str>, level: u32, ctx: &Ctx) -> Res<W> {
+    let mut z = zip_full::ZipWriter::new(out);
+    zip_add(&mut z, items, password, level, ctx)?;
+    z.finish().map_err(zip_error)
+}
+
+pub fn zip_add<W: Write + Seek>(z: &mut zip_full::ZipWriter<W>, items: &[Item], password: Option<&str>, level: u32, ctx: &Ctx) -> Res<()> {
+    use chrono::{Datelike, TimeZone, Timelike};
+    use zip_full::{write::FullFileOptions, AesMode, CompressionMethod, DateTime};
+    let bad = zip_error;
     for i in items {
         ctx.check()?;
         let mut o = FullFileOptions::default().compression_method(CompressionMethod::Deflated).compression_level(Some(level.clamp(1, 9) as i64)).large_file(i.size >= 0xF000_0000);
@@ -189,23 +198,38 @@ fn write_zip<W: Write + Seek>(out: W, items: &[Item], password: Option<&str>, le
             z.write_all(&buf[..n]).map_err(|e| Fail::Msg(io_text(&e)))?;
         }
     }
-    z.finish().map_err(bad)
+    Ok(())
 }
 
-fn write_7z<W: Write + Seek>(out: W, items: &[Item], password: Option<&str>, req: &CreateReq, ctx: &Ctx) -> Res<W> {
-    use sevenz_rust2::encoder_options::{AesEncoderOptions, Lzma2Options};
-    use sevenz_rust2::{ArchiveEntry, ArchiveWriter, Error, NtTime, Password, SourceReader};
-    let bad = |e: Error| Fail::Msg(match e {
-        Error::Io(e, _) => io_text(&e),
+pub fn seven_error(e: sevenz_rust2::Error) -> Fail {
+    Fail::Msg(match e {
+        sevenz_rust2::Error::Io(e, _) => io_text(&e),
         e => e.to_string(),
-    });
-    let mut z = ArchiveWriter::new(out).map_err(bad)?;
-    let lzma = Lzma2Options::from_level(match req.level { 0..=2 => 1, 3..=6 => 5, _ => 9 });
+    })
+}
+
+pub fn seven_writer<W: Write + Seek>(out: W, password: Option<&str>, level: u32, hide_names: bool) -> Res<sevenz_rust2::ArchiveWriter<W>> {
+    use sevenz_rust2::encoder_options::{AesEncoderOptions, Lzma2Options};
+    use sevenz_rust2::{ArchiveWriter, Password};
+    let mut z = ArchiveWriter::new(out).map_err(seven_error)?;
+    let lzma = Lzma2Options::from_level(match level { 0..=2 => 1, 3..=6 => 5, _ => 9 });
     z.set_content_methods(match password {
         Some(p) => vec![AesEncoderOptions::new(Password::new(p)).into(), lzma.into()],
         None => vec![lzma.into()],
     });
-    z.set_encrypt_header(password.is_some() && req.hide_names);
+    z.set_encrypt_header(password.is_some() && hide_names);
+    Ok(z)
+}
+
+fn write_7z<W: Write + Seek>(out: W, items: &[Item], password: Option<&str>, req: &CreateReq, ctx: &Ctx) -> Res<W> {
+    let mut z = seven_writer(out, password, req.level, req.hide_names)?;
+    seven_add(&mut z, items, ctx)?;
+    z.finish().map_err(|e| Fail::Msg(io_text(&e)))
+}
+
+pub fn seven_add<W: Write + Seek>(z: &mut sevenz_rust2::ArchiveWriter<W>, items: &[Item], ctx: &Ctx) -> Res<()> {
+    use sevenz_rust2::{ArchiveEntry, NtTime, SourceReader};
+    let bad = seven_error;
     let entry = |i: &Item| {
         let mut e = if i.dir { ArchiveEntry::new_directory(&i.name) } else { ArchiveEntry::new_file(&i.name) };
         if let Some(t) = i.mtime.and_then(system_time).and_then(|t| NtTime::try_from(t).ok()) {
@@ -235,7 +259,7 @@ fn write_7z<W: Write + Seek>(out: W, items: &[Item], password: Option<&str>, req
         let readers = group.iter().map(|i| SourceReader::new(Lazy { path: i.path.clone(), name: i.name.clone(), file: None, done: false, ctx })).collect();
         z.push_archive_entries(group.iter().map(|i| entry(i)).collect(), readers).map_err(bad)?;
     }
-    z.finish().map_err(|e| Fail::Msg(io_text(&e)))
+    Ok(())
 }
 
 #[cfg(test)]

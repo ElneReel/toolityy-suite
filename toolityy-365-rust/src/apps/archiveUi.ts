@@ -27,12 +27,13 @@ export function dirName(p: string) {
   return d === '' || /^[a-z]:$/i.test(d) ? d + s[i] : d;
 }
 /** "photos.tar.gz" gives "photos". */
-export const stem = (name: string) => name.replace(/(\.tar\.[^.]+|\.part\d+\.rar|\.[^.]+)$/i, '') || name;
+export const stem = (name: string) => name.replace(/(\.tar\.[^.]+|\.(?:zip|7z|rar)\.\d{3}|\.part\d+\.rar|\.[^.]+)$/i, '') || name;
 export const extOf = (name: string) => (/\.([^.\\/]+)$/.exec(name)?.[1] || '').toLowerCase();
 
 const ARCHIVES = new Set('zip 7z rar tar gz tgz bz2 tbz2 xz txz zst tzst lz tlz lzma cab iso'.split(' '));
 /** Opened like a folder with a double click. */
-export const isArchive = (name: string) => ARCHIVES.has(extOf(name));
+/** Also the parts of an archive cut in several files. */
+export const isArchive = (name: string) => ARCHIVES.has(extOf(name)) || /\.(0\d\d|[zr]\d\d)$/i.test(name);
 
 // ---------------------------------------------------------------------------
 // Boxes
@@ -179,7 +180,7 @@ function ask(q: any, answer: (v: unknown) => void) {
   }
   if (q.kind === 'conflict') {
     const line = (label: string, size: number | null, time: number | null) => `<li>${label} : ${[!q.dir && size != null ? fmtSize(size) : '', time != null ? `modifié le ${fmtDate(time)}` : ''].filter(Boolean).map(esc).join(', ') || 'détails inconnus'}</li>`;
-    const b: ReturnType<typeof box> = box(`« ${q.name} » existe déjà`, `<p class="t-muted">${esc(dirName(q.path))}</p><ul>${line('Sur le disque', q.oldSize, q.oldTime)}${q.newSize != null || q.newTime != null ? line('Nouveau', q.newSize, q.newTime) : ''}</ul>
+    const b: ReturnType<typeof box> = box(`« ${q.name} » existe déjà`, `<p class="t-muted">${esc(dirName(q.path))}</p><ul>${line(q.inside ? 'Dans l’archive' : 'Sur le disque', q.oldSize, q.oldTime)}${q.newSize != null || q.newTime != null ? line('Nouveau', q.newSize, q.newTime) : ''}</ul>
       <label class="arc-check"><input type="checkbox" name="all"> Faire pareil pour les suivants</label>`,
       [['', 'Annuler tout'], ['skip', 'Ignorer'], ...(q.canReplace ? [['replace', q.dir ? 'Fusionner' : 'Remplacer', q.dir ? '' : 't-btn-danger'] as [string, string, string]] : []), ['both', 'Garder les deux', 't-btn-primary']],
       (v) => answer(v ? { choice: v, all: b.values().all } : null));

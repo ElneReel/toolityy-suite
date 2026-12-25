@@ -280,7 +280,7 @@ fn stop_if_for_menu(app: &tauri::AppHandle, label: &str) {
 pub fn wt_keep_running(app: tauri::AppHandle) -> bool {
     use tauri::Manager;
     let cfg = config();
-    let useful = cfg.background && cfg.tools.values().any(|t| t.enabled);
+    let useful = cfg.background && (cfg.tools.values().any(|t| t.enabled) || crate::folder_backup::has_active_plan());
     // An update that is ready is installed now; the program comes back afterwards.
     if !useful || crate::updater::is_staged() {
         return false;

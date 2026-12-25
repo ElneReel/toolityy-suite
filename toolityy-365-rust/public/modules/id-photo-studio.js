@@ -60,7 +60,7 @@
     root.innerHTML = `
       <div id="idpUploadWrap">
         <div class="dropzone" id="idpDrop" style="padding:44px 20px;">
-          <input type="file" id="idpInput" accept="image/*" />
+          <input type="file" id="idpInput" accept="image/*,.heic,.heif" />
           <div class="dropzone-title" style="font-size:1.15rem;">Importez un selfie ou une photo portrait</div>
           <div class="dropzone-sub">Gabarits biométriques indicatifs (8 pays) + planche 10×15 cm — conformité à vérifier selon l’administration concernée (100 % local)</div>
         </div>
@@ -105,6 +105,7 @@
             </div>
 
             <div class="field" id="idpBgTolWrap" style="display:none;">
+              <div style="font-size:0.76rem;color:var(--text-muted);line-height:1.45;margin-bottom:6px;">⚠ Aide simple, qui repère le mur à sa couleur : elle ne marche que devant un mur uni et clair. Cheveux clairs, vêtements proches de la couleur du mur et ombres peuvent être abîmés, et le contour du visage n’est pas traité. Beaucoup d’administrations refusent une photo au fond retouché : mieux vaut reprendre la photo devant un mur clair.</div>
               <label>Sensibilité fond <span class="val" id="idpBgTolVal">38</span></label>
               <input type="range" id="idpBgTol" min="15" max="85" value="38" />
             </div>
@@ -124,8 +125,13 @@
             </div>
             <div class="actions-row" style="flex-wrap:wrap; gap:8px; margin-top:6px;">
               <button type="button" class="btn btn-primary" id="idpDlSheetJpg">🖨 Planche 10×15 (JPG 300 DPI)</button>
-              <button type="button" class="btn btn-primary" id="idpDlSheetPdf">📄 Planche PDF A4 &amp; 10×15</button>
+              <button type="button" class="btn btn-primary" id="idpDlSheetPdf">📄 Planche PDF A4 pleine &amp; 10×15</button>
+              <button type="button" class="btn btn-primary" id="idpPrintA4">🖨 Imprimer une planche A4</button>
               <button type="button" class="btn btn-secondary" id="idpDlSinglePng">👤 Photo seule (PNG HD)</button>
+              <span style="display:inline-flex;gap:6px;align-items:center;font-size:0.82rem;">
+                <button type="button" class="btn btn-secondary" id="idpDlSmallJpg">👤 Photo seule (JPG)</button>
+                <label>max <input class="input" type="number" id="idpMaxKb" min="10" max="20000" value="240" style="width:80px;display:inline-block" /> Ko</label>
+              </span>
               <button type="button" class="btn btn-sm" id="idpResetBtn">↺ Centrer</button>
               <button type="button" class="btn btn-sm" id="idpChangeBtn">📂 Autre photo</button>
             </div>
@@ -163,6 +169,21 @@
     const sheetPrevCanvas = $('#idpSheetPreview', root);
     const sheetPrevCtx = sheetPrevCanvas.getContext('2d');
 
+    // A tilted photo is enlarged just enough to leave no white corner.
+    function tiltScale(w, h) {
+      const a = Math.abs((rotDeg * Math.PI) / 180), iw = srcImg.naturalWidth, ih = srcImg.naturalHeight;
+      const needed = Math.max((w * Math.cos(a) + h * Math.sin(a)) / iw, (w * Math.sin(a) + h * Math.cos(a)) / ih);
+      return needed / Math.max(w / iw, h / ih);
+    }
+    // True when a corner of the frame falls outside the photo (small zoom, or photo moved too far).
+    function showsWhite(w, h) {
+      const a = (-rotDeg * Math.PI) / 180, s = Math.max(w / srcImg.naturalWidth, h / srcImg.naturalHeight) * tiltScale(w, h) * (zoomPct / 100);
+      return [[-1, -1], [1, -1], [1, 1], [-1, 1]].some(([cx, cy]) => {
+        const x = (cx * w) / 2 - offsetX * w, y = (cy * h) / 2 - offsetY * h;
+        return Math.abs(x * Math.cos(a) - y * Math.sin(a)) > (srcImg.naturalWidth * s) / 2 + 0.5 || Math.abs(x * Math.sin(a) + y * Math.cos(a)) > (srcImg.naturalHeight * s) / 2 + 0.5;
+      });
+    }
+
     function renderSinglePhotoToCanvas(canvasEl, withGuides) {
       const w = canvasEl.width;
       const h = canvasEl.height;
@@ -173,7 +194,7 @@
 
       if (srcImg) {
         const coverScale = Math.max(w / srcImg.naturalWidth, h / srcImg.naturalHeight);
-        const scale = coverScale * (zoomPct / 100);
+        const scale = coverScale * tiltScale(w, h) * (zoomPct / 100);
         const dw = srcImg.naturalWidth * scale;
         const dh = srcImg.naturalHeight * scale;
 
@@ -290,18 +311,17 @@
       }
     }
 
-    function computeGridFor10x15() {
-      // Standard 150 x 100 mm (landscape 10x15 cm print)
-      const sheetW = 150;
-      const sheetH = 100;
+    // Standard 150 x 100 mm (landscape 10x15 cm print), or a full A4 page.
+    const SHEET_10X15 = [150, 100, 6], SHEET_A4 = [210, 297, 16];
+    function computeGrid([sheetW, sheetH, margins]) {
       const gap = 3; // 3mm cutting gap
-      const cols = Math.max(1, Math.floor((sheetW - 6 + gap) / (std.wMm + gap)));
-      const rows = Math.max(1, Math.floor((sheetH - 6 + gap) / (std.hMm + gap)));
+      const cols = Math.max(1, Math.floor((sheetW - margins + gap) / (std.wMm + gap)));
+      const rows = Math.max(1, Math.floor((sheetH - margins + gap) / (std.hMm + gap)));
       return { sheetW, sheetH, cols, rows, gap, total: cols * rows };
     }
 
-    function buildSheetCanvas(dpiScale) {
-      const { sheetW, sheetH, cols, rows, gap } = computeGridFor10x15();
+    function buildSheetCanvas(dpiScale, format = SHEET_10X15) {
+      const { sheetW, sheetH, cols, rows, gap } = computeGrid(format);
       const pxPerMm = dpiScale;
       const cw = Math.round(sheetW * pxPerMm);
       const ch = Math.round(sheetH * pxPerMm);
@@ -355,7 +375,8 @@
       sheetPrevCtx.drawImage(sheet, 0, 0);
       let info = `10×15 cm (300 DPI) • ${total} × (${std.wMm}×${std.hMm} mm)`;
       if (srcImg) {
-        const cover = Math.max((std.wMm * MM_TO_PX) / srcImg.naturalWidth, (std.hMm * MM_TO_PX) / srcImg.naturalHeight);
+        if (showsWhite(prevCanvas.width, prevCanvas.height)) info += ' • ⚠ bord blanc visible : augmentez le zoom ou recentrez';
+        const cover = Math.max((std.wMm * MM_TO_PX) / srcImg.naturalWidth, (std.hMm * MM_TO_PX) / srcImg.naturalHeight) * tiltScale(std.wMm, std.hMm);
         const realDpi = Math.round(DPI / (cover * (zoomPct / 100)));
         if (realDpi < 200) info += ` • ⚠ photo trop petite à ce zoom (≈ ${realDpi} DPI réels) : impression floue`;
       }
@@ -441,10 +462,28 @@
     });
 
     // File upload
-    bindDropzone($('#idpDrop', root), $('#idpInput', root), (files) => {
-      const f = files[0];
+    // The web view cannot show HEIC: the desktop engine turns it into a JPEG.
+    async function readable(f) {
+      if (!/\.hei[cf]$/i.test(f.name || '') && !/^image\/hei[cf]/.test(f.type || '')) return f;
+      const invoke = window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke;
+      if (!invoke) throw new Error('les photos HEIC ne s’ouvrent que dans l’application de bureau.');
+      showToast('Lecture de la photo HEIC…');
+      const u8 = new Uint8Array(await f.arrayBuffer());
+      let s = '';
+      for (let i = 0; i < u8.length; i += 30000) s += btoa(String.fromCharCode(...u8.subarray(i, i + 30000)));
+      const jpeg = atob(await invoke('photo_decode_heic', { base64Data: s }));
+      return new Blob([Uint8Array.from(jpeg, (c) => c.charCodeAt(0))], { type: 'image/jpeg' });
+    }
+
+    const openPhoto = async (files) => {
+      let f = files[0];
       $('#idpInput', root).value = ''; // so that the same photo can be chosen again
       if (!f || (f.type && !f.type.startsWith('image/'))) return showToast('Sélectionnez une photo portrait.');
+      try {
+        f = await readable(f);
+      } catch (err) {
+        return showToast(`Photo HEIC illisible : ${(err && err.message) || err}`);
+      }
       const url = URL.createObjectURL(f);
       const img = new Image();
       img.onload = () => {
@@ -460,10 +499,11 @@
       };
       img.onerror = () => {
         URL.revokeObjectURL(url);
-        showToast('Impossible de lire cette image (format non pris en charge, comme HEIC, ou fichier abîmé).');
+        showToast('Impossible de lire cette image (format non pris en charge ou fichier abîmé).');
       };
       img.src = url;
-    });
+    };
+    bindDropzone($('#idpDrop', root), $('#idpInput', root), openPhoto);
 
     async function exportCanvas(c, mime, quality, name, doneMsg) {
       try {
@@ -486,6 +526,61 @@
       c.height = Math.round(std.hMm * MM_TO_PX);
       renderSinglePhotoToCanvas(c, false);
       exportCanvas(c, 'image/png', undefined, `photo-identite-${std.wMm}x${std.hMm}mm-300dpi.png`, 'Photo d’identité 300 DPI téléchargée !');
+    });
+
+    // Export 1b: single JPG under the size asked by online forms
+    $('#idpDlSmallJpg', root).addEventListener('click', async () => {
+      if (!srcImg) return;
+      const maxKb = Number($('#idpMaxKb', root).value);
+      if (!(maxKb >= 10)) return showToast('Indiquez un poids maximal d’au moins 10 Ko.');
+      const c = document.createElement('canvas');
+      c.width = Math.round(std.wMm * MM_TO_PX);
+      c.height = Math.round(std.hMm * MM_TO_PX);
+      renderSinglePhotoToCanvas(c, false);
+      const encode = (q) => new Promise((res) => c.toBlob(res, 'image/jpeg', q));
+      try {
+        // Best quality that fits.
+        let best = null, low = 0.3, high = 0.97;
+        const top = await encode(high);
+        if (!top) throw new Error('encode failed');
+        if (top.size <= maxKb * 1024) best = top;
+        else for (let i = 0; i < 7; i++) {
+          const q = (low + high) / 2, b = await encode(q);
+          if (b && b.size <= maxKb * 1024) { best = b; low = q; } else high = q;
+        }
+        if (!best) return showToast(`Impossible de descendre à ${maxKb} Ko sans rendre la photo inutilisable : augmentez la limite.`);
+        const out = await with300Dpi(best);
+        if (await downloadBlob(out, `photo-identite-${std.wMm}x${std.hMm}mm.jpg`) === false) return;
+        incrementProcessed(1);
+        showToast(`Photo d’identité téléchargée : ${Math.ceil(out.size / 1024)} Ko, ${c.width} × ${c.height} px.`);
+      } catch (err) {
+        console.error(err);
+        showToast('Erreur lors de la création de l’image.');
+      }
+    });
+
+    // Full A4 sheet sent to the printer, at real size
+    $('#idpPrintA4', root).addEventListener('click', async () => {
+      if (!srcImg) return;
+      const { sheet } = buildSheetCanvas(MM_TO_PX, SHEET_A4);
+      const blob = await new Promise((res) => sheet.toBlob(res, 'image/jpeg', 0.96));
+      if (!blob) return showToast('Erreur lors de la création de l’image.');
+      const url = URL.createObjectURL(blob), frame = document.createElement('iframe');
+      frame.style.cssText = 'position:fixed;right:0;bottom:0;width:0;height:0;border:0';
+      frame.onload = () => {
+        const doc = frame.contentDocument, img = doc.createElement('img');
+        doc.head.innerHTML = '<style>@page{size:A4 portrait;margin:0}html,body{margin:0}img{display:block;width:210mm;height:296.9mm}</style>';
+        img.onload = () => {
+          frame.contentWindow.focus();
+          frame.contentWindow.print();
+          setTimeout(() => { frame.remove(); URL.revokeObjectURL(url); }, 60000);
+        };
+        img.src = url;
+        doc.body.appendChild(img);
+      };
+      frame.srcdoc = '<!doctype html><html><head></head><body></body></html>';
+      document.body.appendChild(frame);
+      showToast('Dans la fenêtre d’impression, gardez l’échelle à 100 % (« taille réelle »).');
     });
 
     // Export 2: 10x15 cm Print Sheet JPG @ 300 DPI
@@ -515,19 +610,17 @@
         const p1 = doc.addPage([w10, h10]);
         p1.drawImage(emb, { x: 0, y: 0, width: w10, height: h10 });
 
-        // Page 2: A4 portrait with 10x15 sheet centered at exact 1:1 millimeter scale
+        // Page 2: a full A4 sheet of photos, at exact 1:1 millimeter scale
+        const full = buildSheetCanvas(MM_TO_PX, SHEET_A4);
+        const fullJpg = await new Promise((res) => full.sheet.toBlob(res, 'image/jpeg', 0.96));
+        if (!fullJpg) throw new Error('JPEG encode failed');
         const p2 = doc.addPage([595.28, 841.89]);
-        p2.drawImage(emb, {
-          x: (595.28 - w10) / 2,
-          y: (841.89 - h10) / 2,
-          width: w10,
-          height: h10
-        });
+        p2.drawImage(await doc.embedJpg(new Uint8Array(await fullJpg.arrayBuffer())), { x: 0, y: 0, width: 595.28, height: 841.89 });
 
         doc.setTitle(`ID Photo Sheet 10x15 (${std.wMm}x${std.hMm} mm)`);
         doc.setProducer('toolityy.com');
         const bytes = await doc.save();
-        if (await downloadBlob(new Blob([bytes], { type: 'application/pdf' }), `planche-identite-${total}-photos.pdf`) === false) return;
+        if (await downloadBlob(new Blob([bytes], { type: 'application/pdf' }), `planche-identite-${total}-et-${full.total}-photos.pdf`) === false) return;
         incrementProcessed(1);
         showToast('Planche PDF 1:1 (A4 + 10×15) prête à imprimer !');
       } catch (err) {
@@ -537,5 +630,15 @@
         btn.disabled = false;
       }
     });
+
+    // Photo sent by the photo app: waiting when this page opens, or announced later.
+    function takeSentPhoto() {
+      const sent = window.__TOOLITYY_PHOTO__;
+      if (!sent || sent.tab !== 'idphoto') return;
+      window.__TOOLITYY_PHOTO__ = null;
+      openPhoto([sent.file]);
+    }
+    window.addEventListener('toolityy:photo', takeSentPhoto);
+    takeSentPhoto();
   };
 })();

@@ -7,11 +7,13 @@ export interface ExplorerController { open: (path: string) => void }
 export interface ExplorerHelpers { showToast: (msg: string) => void; openFile: (path: string) => Promise<void> }
 
 interface Entry { path: string; dir: boolean; size: number; unknown?: boolean; mtime: number | null; encrypted?: boolean; refused?: boolean; link?: { soft?: string; hard?: string } }
-export interface Item { name: string; path: string; dir: boolean; size: number; mtime: number | null; hidden?: boolean; link?: unknown; unknown?: boolean; encrypted?: boolean; refused?: boolean }
+export interface Item { name: string; path: string; dir: boolean; size: number; mtime: number | null; hidden?: boolean; link?: unknown; unknown?: boolean; encrypted?: boolean; refused?: boolean; online?: boolean }
 interface Arc { file: string; name: string; entries: Entry[]; password: string | null; format: string; warning: string | null }
 /** A folder, or a place in the last archive of the chain. */
 type Loc = { dir: string } | { chain: Arc[]; inner: string };
-type Clip = { files: string[]; cut: boolean } | { arc: Arc; select: string[]; base: string };
+type Clip = { files: string[]; cut: boolean } | { arc: Arc; select: string[]; base: string; seq?: number };
+/** Files copied in any program; `seq` changes at each copy. */
+interface WinClip { files: string[]; cut: boolean; seq: number }
 
 /** Opened by the program itself; everything else goes to the default program. */
 const KNOWN = new Set(('docx xlsx csv tsv pptx pdf png jpg jpeg webp gif bmp svg ico avif tif tiff tga cr2 cr3 nef arw dng raf orf rw2 pef srw ' +
@@ -20,6 +22,20 @@ const KNOWN = new Set(('docx xlsx csv tsv pptx pdf png jpg jpeg webp gif bmp svg
 const ZIP_BASED = new Set('docx xlsx pptx odt ods odp epub jar apk war xpi vsix cbz cbr nupkg whl'.split(' '));
 /** Bigger files would fill the memory of the page. */
 const MAX_OPEN = 300 * 1024 * 1024;
+
+const KINDS: Record<string, string> = {
+  image: 'jpg jpeg png gif webp bmp tif tiff heic avif svg ico psd cr2 cr3 nef arw dng raf orf rw2',
+  video: 'mp4 mkv webm avi mov m4v wmv flv ts m2ts mpg mpeg ogv',
+  audio: 'mp3 wav flac ogg m4a aac opus wma',
+  doc: 'pdf doc docx odt rtf txt md xls xlsx ods csv ppt pptx odp epub',
+  archive: 'zip 7z rar tar gz tgz bz2 xz zst cab iso',
+  program: 'exe msi bat cmd ps1'
+};
+const THUMBS = new Set('jpg jpeg png webp gif bmp tif tiff'.split(' '));
+export interface Filter { exts?: string[]; min?: number; max?: number; after?: number }
+/** Same rules as the search on the disk, for the archives. */
+export const accepts = (f: Filter, e: { path: string; dir: boolean; size: number; mtime: number | null }) =>
+  !Object.keys(f).length || (!e.dir && (!f.exts || f.exts.includes(extOf(e.path))) && e.size >= (f.min ?? 0) && e.size <= (f.max ?? Infinity) && (f.after == null || (e.mtime ?? 0) >= f.after));
 
 const plain = (s: string) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 
@@ -65,6 +81,9 @@ const CSS = `
 .exp-row.cutting,.exp-row.hid{opacity:.55}
 .exp-prev{width:300px;flex:none;overflow:auto;padding:12px}
 .exp-prev img{max-width:100%}
+.exp-th{display:inline-flex;align-items:center;justify-content:center;width:44px;height:44px;vertical-align:middle;margin-right:4px}
+.exp-th img{max-width:44px;max-height:44px;border-radius:4px}
+.exp-places small.head{display:block;padding:4px 8px}
 .exp-prev pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:.76rem;margin:8px 0 0}
 .exp-menu{position:fixed;z-index:60;background:var(--card);border:1px solid var(--t-border);border-radius:8px;box-shadow:0 10px 30px rgba(0,0,0,.25);padding:4px;min-width:210px}
 .exp-menu button{display:block;width:100%;text-align:left;border:0;background:none;color:inherit;font:inherit;font-size:.83rem;padding:7px 10px;border-radius:5px;cursor:pointer}
@@ -79,6 +98,8 @@ export async function mountExplorer(root: HTMLElement, h: ExplorerHelpers): Prom
   let loc: Loc | null = null, back: Loc[] = [], forward: Loc[] = [];
   let all: Item[] = [], rows: Item[] = [], found: { query: string; items: Item[]; more: boolean } | null = null;
   let sort: SortKey = 'name', up = true, hidden = false, preview = false, clip: Clip | null = null;
+  let undoLabel = '', winFiles = false, thumbs = false, thumbBusy = false, favorites: string[] = [];
+  const pictures = new Map<string, string>();
   const selected = new Set<string>();
   let cursor = 0, anchor = 0, shown = 0, turn = 0, previewId = '', previewTimer = 0;
 
@@ -90,9 +111,17 @@ export async function mountExplorer(root: HTMLElement, h: ExplorerHelpers): Prom
       <button class="t-btn t-btn-sm" data-do="refresh" aria-label="Actualiser" title="Actualiser (F5)">⟳</button>
       <input class="t-input" data-address aria-label="Adresse" spellcheck="false" style="flex:1;min-width:0;">
       <input class="t-input" data-search type="search" aria-label="Chercher dans ce dossier" placeholder="Chercher ici" style="width:170px;">
+      <button class="t-btn t-btn-sm" data-do="filters" aria-expanded="false">Filtres</button>
+    </div>
+    <div class="t-row" data-filters hidden>
+      <select class="t-select" data-f="kind" aria-label="Type"><option value="">Tous les types</option><option value="image">Images</option><option value="video">Vidéos</option><option value="audio">Musiques</option><option value="doc">Documents</option><option value="archive">Archives</option><option value="program">Programmes</option></select>
+      <select class="t-select" data-f="size" aria-label="Taille"><option value="">Toutes les tailles</option><option value="0-1048576">Moins de 1 Mo</option><option value="1048576-">Plus de 1 Mo</option><option value="10485760-">Plus de 10 Mo</option><option value="104857600-">Plus de 100 Mo</option><option value="1073741824-">Plus de 1 Go</option></select>
+      <select class="t-select" data-f="date" aria-label="Date"><option value="">Toutes les dates</option><option value="0">Aujourd’hui</option><option value="7">7 derniers jours</option><option value="30">30 derniers jours</option><option value="365">12 derniers mois</option></select>
+      <span class="t-muted" style="font-size:.8rem;">Cherche aussi dans les sous-dossiers.</span>
     </div>
     <div class="t-between"><div class="t-row" data-tools></div><div class="t-row">
       <label class="t-row" style="font-size:.8rem;gap:5px;"><input type="checkbox" data-hidden> Fichiers cachés</label>
+      <label class="t-row" style="font-size:.8rem;gap:5px;"><input type="checkbox" data-thumbs> Miniatures</label>
       <label class="t-row" style="font-size:.8rem;gap:5px;"><input type="checkbox" data-preview> Aperçu</label></div></div>
     <div class="exp-main">
       <nav class="t-card exp-places" aria-label="Emplacements"></nav>
@@ -129,6 +158,7 @@ export async function mountExplorer(root: HTMLElement, h: ExplorerHelpers): Prom
     all = items;
     found = null;
     search.value = '';
+    root.querySelectorAll<HTMLSelectElement>('[data-f]').forEach((s) => { s.value = ''; });
     address.value = addressOf(l);
     selected.clear();
     keep?.forEach((p) => selected.add(p));
@@ -166,8 +196,8 @@ export async function mountExplorer(root: HTMLElement, h: ExplorerHelpers): Prom
   }
 
   /** `name`: path on the disk, or in the archive that contains it. */
-  async function readArc(file: string, name: string): Promise<Arc> {
-    const r = await job<{ listing: { format: string; entries: Entry[]; warning: string | null }; password: string | null }>(`Lecture de « ${baseName(name)} »`, 'arc_list', { path: file, password: null });
+  async function readArc(file: string, name: string, password: string | null = null): Promise<Arc> {
+    const r = await job<{ listing: { format: string; entries: Entry[]; warning: string | null }; password: string | null }>(`Lecture de « ${baseName(name)} »`, 'arc_list', { path: file, password });
     if (r.listing.warning) toast(r.listing.warning);
     return { file, name, entries: r.listing.entries, password: r.password, format: r.listing.format, warning: r.listing.warning };
   }
@@ -220,17 +250,26 @@ export async function mountExplorer(root: HTMLElement, h: ExplorerHelpers): Prom
   // Actions
   // -------------------------------------------------------------------------
 
+  function filter(): Filter {
+    const v = (k: string) => $<HTMLSelectElement>(`[data-f="${k}"]`).value, f: Filter = {};
+    if (v('kind')) f.exts = KINDS[v('kind')].split(' ');
+    const [min, max] = v('size').split('-');
+    if (min) f.min = Number(min);
+    if (max) f.max = Number(max);
+    if (v('date')) f.after = v('date') === '0' ? new Date().setHours(0, 0, 0, 0) : Date.now() - Number(v('date')) * 864e5;
+    return f;
+  }
   async function doSearch() {
-    const query = search.value.trim();
+    const query = search.value.trim(), f = filter();
     if (!loc) return;
-    if (!query) { found = null; render(); return; }
+    if (!query && !Object.keys(f).length) { found = null; render(); return; }
     const a = arc(), l = loc;
     let r: { entries: Item[]; more: boolean };
     if (a) {
-      const words = plain(query).split(/\s+/), base = inArc()!.inner;
-      const hits = a.entries.filter((e) => (!base || e.path.startsWith(base + '/')) && words.every((w) => plain(baseName(e.path)).includes(w)));
+      const words = plain(query).split(/\s+/).filter(Boolean), base = inArc()!.inner;
+      const hits = a.entries.filter((e) => (!base || e.path.startsWith(base + '/')) && accepts(f, e) && words.every((w) => plain(baseName(e.path)).includes(w)));
       r = { entries: hits.slice(0, 2000).map((e) => ({ ...e, name: baseName(e.path) })), more: hits.length > 2000 };
-    } else r = await job('Recherche', 'exp_search', { path: here(), query, hidden });
+    } else r = await job('Recherche', 'exp_search', { path: here(), query, hidden, filter: f });
     if (l !== loc) return;
     found = { query, items: r.entries, more: r.more };
     selected.clear();
@@ -300,27 +339,79 @@ export async function mountExplorer(root: HTMLElement, h: ExplorerHelpers): Prom
     await showReport(r, `« ${baseName(r.dest)} » est prêt.`, toast);
   }
 
+  /** One archive on the disk, of a kind that can be written. */
+  const editable = () => { const l = inArc(); return !!l && l.chain.length === 1 && !found && /^(zip|7z)$/i.test(l.chain[0].format) && !/\.0\d\d$/.test(l.chain[0].file); };
+  async function editArc(add: string[], del: string[]) {
+    const { chain: [a], inner } = inArc()!;
+    const r = await job<Report>('Modification de l’archive', 'arc_edit', { req: { archive: a.file, password: a.password, add, into: inner, delete: del } });
+    const now = await readArc(a.file, a.name, a.password);
+    // The places visited before show the new content too.
+    for (const l of [...back, ...forward]) if ('chain' in l && l.chain[0].file === a.file) Object.assign(l.chain[0], now);
+    let to = inner;
+    while (to && !now.entries.some((e) => e.path === to || e.path.startsWith(to + '/'))) to = to.includes('/') ? to.slice(0, to.lastIndexOf('/')) : '';
+    await show({ chain: [now], inner: to });
+    await showReport(r, `Archive modifiée : ${del.length ? count(r.done, 'fichier retiré', 'fichiers retirés') : count(r.done, 'fichier ajouté', 'fichiers ajoutés')}.`, toast);
+  }
+  async function addFiles() {
+    const { open } = await import('@tauri-apps/plugin-dialog');
+    const f = await open({ multiple: true, title: 'Ajouter à l’archive', defaultPath: outside() });
+    if (f?.length) await editArc(([] as string[]).concat(f), []);
+  }
+
+  const readClip = () => invoke<WinClip | undefined>('exp_clip_read').catch(() => undefined);
+  /** Another program may have copied files. */
+  async function lookClip() {
+    const has = !!(await readClip())?.files?.length;
+    if (has !== winFiles) { winFiles = has; paint(); }
+  }
+  async function lookUndo() {
+    undoLabel = (await invoke<string | null>('exp_undo_label').catch(() => null)) || '';
+    paint();
+  }
+  async function undo() {
+    const r = await job<Report>('Annulation', 'exp_undo', {});
+    await reload().catch(goUp);
+    await lookUndo();
+    await showReport(r, r.done ? 'Action annulée.' : 'Rien n’a pu être annulé.', toast);
+  }
+
   async function paste() {
-    const dir = here();
-    if (!clip || !dir) return;
-    const c = clip;
+    const dir = here(), w = await readClip();
+    let c = clip;
+    // The last copy wins, wherever it was made.
+    if (w?.files?.length && (!c || 'files' in c || c.seq !== w.seq)) c = { files: w.files, cut: w.cut };
+    if (!c) return;
+    if (!dir) {
+      if ('arc' in c) throw new Error('Extrayez d’abord ces fichiers dans un dossier, puis ajoutez-les.');
+      return editArc(c.files, []);
+    }
     if ('arc' in c) {
       const r = await job<Report>('Extraction', 'arc_extract', { req: { archive: c.arc.file, dest: dir, password: c.arc.password, select: c.select, base: c.base, ownFolder: false } });
       await reload();
       return showReport(r, `${count(r.done, 'fichier extrait', 'fichiers extraits')}.`, toast);
     }
-    await transfer(c.files, c.cut);
-    if (c.cut) clip = null;
+    const r = await transfer(c.files, c.cut);
+    if (c.cut) {
+      clip = null;
+      // What was moved cannot be pasted again.
+      if (w?.files?.length && !r.errors.length && (await readClip())?.seq === w.seq) await invoke('exp_clip_write', { files: [], cut: false }).catch(() => {});
+      winFiles = false;
+    }
     paint();
   }
   async function transfer(files: string[], cut: boolean) {
-    const r = await job<Report>(cut ? 'Déplacement' : 'Copie', 'exp_transfer', { files, dest: here(), cut });
+    const r = await job<Report>(cut ? 'Déplacement' : 'Copie', 'exp_transfer', { files, dest: here(), cut }).finally(lookUndo);
     await reload(files.map((f) => joinPath(here()!, baseName(f))));
     await showReport(r, `${count(r.done, 'élément')} ${cut ? 'déplacé' : 'copié'}${r.done > 1 ? 's' : ''}.`, toast);
+    return r;
   }
 
   async function remove(items: Item[]) {
     const what = items.length === 1 ? `« ${items[0].name} »` : `${items.length} éléments`;
+    if (inArc()) {
+      if (await window.confirm(`Retirer ${what} de l’archive ? Il sera impossible de revenir en arrière.`)) await editArc([], items.map((i) => i.path));
+      return;
+    }
     if (!(await window.confirm(`Mettre ${what} à la corbeille ?`))) return;
     type R = { deleted: number; noBin: string[]; errors: string[] };
     const r = await invoke<R>('exp_delete', { paths: items.map((i) => i.path), permanent: false });
@@ -337,12 +428,12 @@ export async function mountExplorer(root: HTMLElement, h: ExplorerHelpers): Prom
     const v = await form('Renommer', `<label>Nouveau nom<input class="t-input" name="name" type="text" value="${esc(i.name)}"></label>`, 'Renommer', (x) => (x.name.trim() ? '' : 'Donnez un nom.'),
       // The ending stays out of the selection, once the box has selected everything.
       (el) => setTimeout(() => el.querySelector<HTMLInputElement>('input')?.setSelectionRange(0, i.dir ? i.name.length : stem(i.name).length)));
-    if (v) await reload([await invoke<string>('exp_rename', { path: i.path, name: v.name })]);
+    if (v) { await reload([await invoke<string>('exp_rename', { path: i.path, name: v.name })]); await lookUndo(); }
   }
 
   async function mkdir() {
     const v = await form('Nouveau dossier', '<label>Nom<input class="t-input" name="name" type="text" value="Nouveau dossier"></label>', 'Créer', (x) => (x.name.trim() ? '' : 'Donnez un nom.'));
-    if (v) await reload([await invoke<string>('exp_mkdir', { path: here(), name: v.name })]);
+    if (v) { await reload([await invoke<string>('exp_mkdir', { path: here(), name: v.name })]); await lookUndo(); }
   }
 
   async function properties(items: Item[]) {
@@ -369,22 +460,39 @@ export async function mountExplorer(root: HTMLElement, h: ExplorerHelpers): Prom
   const setClip = (cut: boolean) => {
     const a = arc(), p = picked();
     clip = a ? { arc: a, select: p.map((i) => i.path), base: found ? '' : inArc()!.inner } : { files: p.map((i) => i.path), cut };
+    const c = clip;
+    if ('arc' in c) void readClip().then((w) => { c.seq = w?.seq; });
+    // Also for the Explorer of Windows and the other programs.
+    else void invoke('exp_clip_write', { files: c.files, cut }).catch(() => {});
     toast(`${count(p.length, 'élément')} ${cut ? 'à déplacer' : 'copié'}${p.length > 1 && !cut ? 's' : ''} : collez dans un autre dossier.`);
     render();
   };
+  /** Folder that the favourites button is about. */
+  const favorite = () => { const p = picked(); return !here() ? null : p.length === 1 && p[0].dir ? p[0].path : p.length ? null : here(); };
+  async function toggleFavorite() {
+    const p = favorite()!;
+    favorites = favorites.includes(p) ? favorites.filter((f) => f !== p) : [...favorites, p];
+    await invoke('store_set', { key: 'exp_favorites', value: favorites });
+    await places();
+    paint();
+  }
   const ACTIONS: Record<string, Action> = {
     open: { text: 'Ouvrir', keys: 'Entrée', on: () => !!one(), run: () => openItem(one()!) },
+    openWith: { text: 'Ouvrir avec…', on: () => !!here() && !!one() && !one()!.dir, run: () => invoke('exp_open_with', { path: one()!.path }) },
     asArchive: { text: 'Ouvrir comme une archive', on: () => !!one() && !one()!.dir && ZIP_BASED.has(extOf(one()!.name)), run: () => openItem(one()!, true) },
     extractAll: { text: 'Tout extraire…', bar: true, primary: true, on: () => !!arc(), run: () => extract([]) },
     extract: { text: 'Extraire…', bar: true, on: () => (arc() ? picked().length > 0 : archives()), run: () => extract(picked()) },
     test: { text: 'Vérifier l’archive', bar: true, on: () => !!arc() || archives(), run: () => { const a = arc(); return test(a ? [{ name: baseName(a.name), file: a.file, password: a.password }] : picked().map((i) => ({ name: i.name, file: i.path, password: null }))); } },
+    addFiles: { text: 'Ajouter des fichiers…', bar: true, on: editable, run: addFiles },
     compress: { text: 'Compresser…', bar: true, on: () => !!here() && picked().length > 0, run: () => compress(picked()) },
     mkdir: { text: 'Nouveau dossier…', bar: true, on: () => !!here() && !found, run: mkdir },
     copy: { text: 'Copier', keys: 'Ctrl + C', bar: true, on: () => picked().length > 0, run: () => setClip(false) },
     cut: { text: 'Couper', keys: 'Ctrl + X', bar: true, on: () => !!here() && picked().length > 0, run: () => setClip(true) },
-    paste: { text: 'Coller', keys: 'Ctrl + V', bar: true, on: () => !!here() && !!clip && !found, run: paste },
+    paste: { text: 'Coller', keys: 'Ctrl + V', bar: true, on: () => (editable() || (!!here() && !found)) && (!!clip || winFiles), run: paste },
     rename: { text: 'Renommer…', keys: 'F2', bar: true, on: () => !!here() && !!one(), run: () => rename(one()!) },
-    remove: { text: 'Supprimer', keys: 'Suppr', bar: true, on: () => !!here() && picked().length > 0, run: () => remove(picked()) },
+    remove: { text: 'Supprimer', keys: 'Suppr', bar: true, on: () => (!!here() || editable()) && picked().length > 0, run: () => remove(picked()) },
+    undo: { get text() { return `Annuler : ${undoLabel}`; }, keys: 'Ctrl + Z', bar: true, on: () => !!undoLabel && !!here(), run: undo },
+    favorite: { get text() { return favorites.includes(favorite() ?? '') ? 'Retirer des favoris' : 'Ajouter aux favoris'; }, on: () => !!favorite(), run: toggleFavorite },
     properties: { text: 'Propriétés', keys: 'Alt + Entrée', bar: true, on: () => !!loc, run: () => properties(picked()) }
   };
   const act = (k: string) => { if (ACTIONS[k].on()) void guard(ACTIONS[k].run as () => unknown)(); };
@@ -394,11 +502,44 @@ export async function mountExplorer(root: HTMLElement, h: ExplorerHelpers): Prom
   // -------------------------------------------------------------------------
 
   const icon = (i: Item) => (i.dir ? '📁' : isArchive(i.name) ? '🗜️' : '📄');
+  const pictureKey = (i: Item) => `${i.path}|${i.mtime}`;
+  /** A file kept online is not downloaded for its picture. */
+  const hasPicture = (i: Item) => thumbs && !i.dir && !arc() && !i.online && i.size < 60e6 && THUMBS.has(extOf(i.name));
+  function iconHtml(i: Item, n: number) {
+    if (!thumbs) return icon(i);
+    const src = hasPicture(i) && pictures.get(pictureKey(i));
+    return `<span class="exp-th"${hasPicture(i) && !src ? ` data-th="${n}"` : ''}>${src ? `<img src="${esc(src)}" alt="">` : icon(i)}</span>`;
+  }
+  /** Only the pictures on the screen, a few at a time. */
+  async function loadPictures() {
+    if (!thumbs || thumbBusy) return;
+    thumbBusy = true;
+    try {
+      while (thumbs && list.isConnected) {
+        const box = list.getBoundingClientRect();
+        const spots = [...list.querySelectorAll<HTMLElement>('[data-th]')].filter((e) => { const r = e.getBoundingClientRect(); return r.bottom > box.top - 200 && r.top < box.bottom + 300; }).slice(0, 12);
+        if (!spots.length) break;
+        const items = spots.map((e) => rows[Number(e.dataset.th)]);
+        spots.forEach((e) => e.removeAttribute('data-th'));
+        const r = (await invoke<Record<string, string>>('photo_get_thumbnails', { paths: items.map((i) => i.path), maxSize: 96 }).catch(() => null)) ?? {};
+        items.forEach((i, n) => {
+          const src = r[i.path];
+          if (!src?.startsWith('data:image/')) return;
+          pictures.set(pictureKey(i), src);
+          if (pictures.size > 500) pictures.delete(pictures.keys().next().value!);
+          const img = new Image();
+          img.alt = '';
+          img.src = src;
+          spots[n].replaceChildren(img);
+        });
+      }
+    } finally { thumbBusy = false; }
+  }
   function rowHtml(i: Item, n: number) {
     const cutting = clip && 'files' in clip && clip.cut && clip.files.includes(i.path);
     const notes = [i.encrypted && '🔒', i.link && '↪', i.refused && '⛔'].filter(Boolean).join(' ');
     const title = i.refused ? 'Refusé par sécurité : son nom sort du dossier, ou ce n’est pas un fichier.' : found ? i.path : i.name;
-    return `<div class="exp-row${cutting ? ' cutting' : ''}${i.hidden ? ' hid' : ''}" role="option" id="exp-${n}" data-n="${n}" title="${esc(title)}"><span>${icon(i)} ${esc(i.name)} ${notes}${found ? ` <small>${esc(dirName(i.path) === i.path ? '' : dirName(i.path))}</small>` : ''}</span>
+    return `<div class="exp-row${cutting ? ' cutting' : ''}${i.hidden ? ' hid' : ''}" role="option" id="exp-${n}" data-n="${n}" title="${esc(title)}"><span>${iconHtml(i, n)} ${esc(i.name)} ${notes}${found ? ` <small>${esc(dirName(i.path) === i.path ? '' : dirName(i.path))}</small>` : ''}</span>
       <span class="t-muted">${esc(i.dir ? '' : extOf(i.name))}</span><span class="t-muted">${i.unknown ? '' : i.dir && !i.size ? '' : fmtSize(i.size)}</span><span class="t-muted">${fmtDate(i.mtime)}</span></div>`;
   }
   /** Draws the rows little by little: a folder can hold many thousands of them. */
@@ -407,6 +548,7 @@ export async function mountExplorer(root: HTMLElement, h: ExplorerHelpers): Prom
     if (end <= shown) return;
     list.insertAdjacentHTML('beforeend', rows.slice(shown, end).map((r, i) => rowHtml(r, shown + i)).join(''));
     shown = end;
+    void loadPictures();
   }
   function render() {
     rows = sortItems((found?.items ?? all).filter((i) => hidden || !i.hidden), sort, up);
@@ -435,7 +577,7 @@ export async function mountExplorer(root: HTMLElement, h: ExplorerHelpers): Prom
     $<HTMLButtonElement>('[data-do="back"]').disabled = !back.length;
     $<HTMLButtonElement>('[data-do="forward"]').disabled = !forward.length;
     const p = picked(), size = p.reduce((n, i) => n + i.size, 0);
-    $('[data-status]').textContent = (found ? `${count(rows.length, 'résultat')} pour « ${found.query} »${found.more ? ' (les premiers seulement)' : ''}` : count(rows.length, 'élément')) + (p.length ? ` · ${count(p.length, 'sélectionné')}${size ? `, ${fmtSize(size)}` : ''}` : '') + (arc()?.warning ? ` · ${arc()!.warning}` : '');
+    $('[data-status]').textContent = (found ? `${count(rows.length, 'résultat')}${found.query ? ` pour « ${found.query} »` : ''}${found.more ? ' (les premiers seulement)' : ''}` : count(rows.length, 'élément')) + (p.length ? ` · ${count(p.length, 'sélectionné')}${size ? `, ${fmtSize(size)}` : ''}` : '') + (arc()?.warning ? ` · ${arc()!.warning}` : '');
     $('.exp-places').querySelectorAll('button').forEach((b) => b.setAttribute('aria-current', String(b.dataset.path === here())));
     clearTimeout(previewTimer);
     if (preview) previewTimer = window.setTimeout(() => void showPreview(), 250);
@@ -448,6 +590,7 @@ export async function mountExplorer(root: HTMLElement, h: ExplorerHelpers): Prom
     if (!i || i.dir) { side.innerHTML = '<p class="t-muted">Choisissez un fichier.</p>'; return; }
     const head = `<b style="overflow-wrap:anywhere;">${esc(i.name)}</b><p class="t-muted">${i.unknown ? '' : fmtSize(i.size)}</p>`;
     if (i.link || i.refused || (a && i.encrypted && !a.password)) { side.innerHTML = head + `<p class="t-muted">${i.encrypted ? 'Protégé par un mot de passe.' : 'Pas d’aperçu.'}</p>`; return; }
+    if (i.online) { side.innerHTML = head + '<p class="t-muted">Ce fichier est en ligne : ouvrez-le pour le télécharger.</p>'; return; }
     let id = '';
     side.innerHTML = head + '<p class="t-muted">Lecture…</p>';
     try {
@@ -517,7 +660,7 @@ export async function mountExplorer(root: HTMLElement, h: ExplorerHelpers): Prom
     const r = list.getBoundingClientRect();
     menu(e.clientX || r.left + 40, e.clientY || r.top + 60);
   });
-  list.addEventListener('scroll', () => { if (list.scrollTop + list.clientHeight > list.scrollHeight - 600) { const n = shown; more(); if (shown > n) paint(); } });
+  list.addEventListener('scroll', () => { void loadPictures(); if (list.scrollTop + list.clientHeight > list.scrollHeight - 600) { const n = shown; more(); if (shown > n) paint(); } });
 
   let typed = '', typedAt = 0;
   list.addEventListener('keydown', (e) => {
@@ -549,7 +692,9 @@ export async function mountExplorer(root: HTMLElement, h: ExplorerHelpers): Prom
     if (k === 'f2') return run(() => act('rename'));
     if (k === 'delete') return run(() => act('remove'));
     if (ctrl && k === 'a') return run(() => { rows.forEach((r) => selected.add(r.path)); paint(); });
-    if (ctrl && 'cxv'.includes(k)) return run(() => act({ c: 'copy', x: 'cut', v: 'paste' }[k]!));
+    if (ctrl && k === 'z') return run(() => act('undo'));
+    if (ctrl && k === 'v') return run(async () => { await lookClip(); act('paste'); });
+    if (ctrl && 'cx'.includes(k)) return run(() => act({ c: 'copy', x: 'cut' }[k]!));
   });
   address.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') void guard(async () => { await openPath(address.value); list.focus(); })();
@@ -559,6 +704,8 @@ export async function mountExplorer(root: HTMLElement, h: ExplorerHelpers): Prom
   search.addEventListener('keydown', (e) => { if (e.key === 'Enter') void guard(doSearch)(); });
   // The cross of the field empties it.
   search.addEventListener('input', () => { if (!search.value && found) void guard(doSearch)(); });
+  root.querySelectorAll('[data-f]').forEach((s) => s.addEventListener('change', guard(doSearch)));
+  $('[data-thumbs]').addEventListener('change', (e) => { thumbs = (e.target as HTMLInputElement).checked; render(); });
   $('[data-hidden]').addEventListener('change', (e) => { hidden = (e.target as HTMLInputElement).checked; render(); });
   $('[data-preview]').addEventListener('change', (e) => { preview = (e.target as HTMLInputElement).checked; side.hidden = !preview; paint(); });
   page.addEventListener('click', (e) => {
@@ -566,7 +713,7 @@ export async function mountExplorer(root: HTMLElement, h: ExplorerHelpers): Prom
     if (!b) return;
     if (b.dataset.act) return act(b.dataset.act);
     if (b.dataset.path) return void guard(() => go({ dir: b.dataset.path! }))();
-    void guard({ back: () => history(back, forward), forward: () => history(forward, back), up: goUp, refresh: async () => { await places(); await reload(); } }[b.dataset.do!]!)();
+    void guard({ back: () => history(back, forward), forward: () => history(forward, back), up: goUp, filters: () => { const f = $('[data-filters]'); f.hidden = !f.hidden; b.setAttribute('aria-expanded', String(!f.hidden)); if (f.hidden) { f.querySelectorAll('select').forEach((s) => { s.value = ''; }); if (found) return doSearch(); } }, refresh: async () => { await places(); await reload(); } }[b.dataset.do!]!)();
   });
 
   /** Files dropped from Windows: copied here, or opened when it is one archive or folder. */
@@ -576,7 +723,13 @@ export async function mountExplorer(root: HTMLElement, h: ExplorerHelpers): Prom
     const single = files.length === 1 && (await invoke<{ kind: string; path: string }>('exp_resolve', { path: files[0] }));
     const canOpen = single && (single.kind === 'dir' || isArchive(single.path));
     const dir = here();
-    if (!dir || dirName(files[0]) === dir) { if (canOpen) await openPath(files[0]); else if (!dir) toast('Ouvrez un dossier pour y copier des fichiers. Une archive ne peut pas être modifiée ici.'); return; }
+    if (editable()) {
+      const choice = await new Promise<string>((done) => { const b = box(`Que faire de ${name} ?`, `<p class="t-muted">Archive affichée : ${esc(baseName(arc()!.name))}</p>`, [['', 'Annuler'], ...(canOpen ? [['open', 'Ouvrir'] as [string, string]] : []), ['add', 'Ajouter à l’archive', 't-btn-primary']], (v) => { b.close(); done(v); }); });
+      if (choice === 'open') await openPath(files[0]);
+      if (choice === 'add') await editArc(files, []);
+      return;
+    }
+    if (!dir || dirName(files[0]) === dir) { if (canOpen) await openPath(files[0]); else if (!dir) toast('Ouvrez un dossier pour y copier des fichiers. Cette archive ne peut pas être modifiée.'); return; }
     const choice = await new Promise<string>((done) => { const b = box(`Que faire de ${name} ?`, `<p class="t-muted">Dossier affiché : ${esc(dir)}</p>`, [['', 'Annuler'], ...(canOpen ? [['open', 'Ouvrir'] as [string, string]] : []), ['copy', 'Copier ici', 't-btn-primary']], (v) => { b.close(); done(v); }); });
     if (choice === 'open') await openPath(files[0]);
     if (choice === 'copy') await transfer(files, false);
@@ -587,10 +740,17 @@ export async function mountExplorer(root: HTMLElement, h: ExplorerHelpers): Prom
   async function places() {
     const l = await invoke<{ name: string; path: string; drive?: boolean; free?: number; total?: number }[]>('exp_places');
     first = l.find((p) => !p.drive)?.path ?? l[0]?.path ?? '';
-    $('.exp-places').innerHTML = l.map((p) => `<button data-path="${esc(p.path)}" title="${esc(p.path)}">${p.drive ? '💽' : '📁'} ${esc(p.name)}${p.total ? `<br><small class="t-muted">${esc(fmtSize(p.free ?? 0))} libres</small>` : ''}</button>`).join('');
+    const f = await invoke<string[]>('store_get', { key: 'exp_favorites', fallback: [] }).catch(() => null);
+    if (Array.isArray(f)) favorites = f.filter((x) => typeof x === 'string');
+    const stars = favorites.map((p) => `<button data-path="${esc(p)}" title="${esc(p)}">⭐ ${esc(baseName(p))}</button>`).join('');
+    $('.exp-places').innerHTML = (stars && `<small class="t-muted head">Favoris</small>${stars}<small class="t-muted head">Emplacements</small>`) + l.map((p) => `<button data-path="${esc(p.path)}" title="${esc(p.path)}">${p.drive ? '💽' : '📁'} ${esc(p.name)}${p.total ? `<br><small class="t-muted">${esc(fmtSize(p.free ?? 0))} libres</small>` : ''}</button>`).join('');
   }
   render();
   await places().catch(fail);
+  void lookClip();
+  void lookUndo();
+  const focus = () => { if (root.isConnected && page.isConnected) void lookClip(); else removeEventListener('focus', focus); };
+  addEventListener('focus', focus);
   // `open` may be called right after: the last place asked wins.
   if (first) void guard(() => go({ dir: first }))();
   return { open: (path) => void guard(() => openPath(path))() };

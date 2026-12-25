@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"Permissions natives Toolityy 365","local":true,"windows":["main","win_*","wt_*"],"permissions":["core:default","core:window:allow-destroy","dialog:default","opener:default"]}}
+{"default":{"identifier":"default","description":"Permissions natives Toolityy 365","local":true,"windows":["main","win_*","wt_*"],"permissions":["core:default","core:window:allow-destroy","core:window:allow-set-size","core:window:allow-set-position","core:window:allow-maximize","dialog:default","opener:default"]}}

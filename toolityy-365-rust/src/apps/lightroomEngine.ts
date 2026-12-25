@@ -1,5 +1,7 @@
 import { applyShadowsHighlights, applyTemperatureAndClarity, applyUnsharpMask } from './gimpEngine';
 
+import { coverScale, mirrorCrop, readCrop, turnCrop, type CropRect } from './photoCrop';
+
 export type FlagStatus = 'none' | 'pick' | 'reject';
 export type ColorLabel = 'none' | 'red' | 'yellow' | 'green' | 'blue' | 'purple';
 
@@ -23,6 +25,9 @@ export interface DevelopRecipe {
   flipH: boolean;
   flipV: boolean;
   presetId: string | null;
+  /** Fine rotation in degrees and area kept, both applied after the turns and mirrors. Absent: untouched. */
+  straighten?: number;
+  crop?: CropRect;
 }
 
 export interface DevelopPreset {
@@ -194,7 +199,34 @@ export function normalizeRecipe(raw?: Partial<DevelopRecipe> | null): DevelopRec
     flipH: Boolean(raw.flipH),
     flipV: Boolean(raw.flipV),
     presetId: raw.presetId ?? null,
+    ...framing(raw),
   };
+}
+
+/** Only the settings in use, so that recipes made before they existed stay the same. */
+function framing(raw: Partial<DevelopRecipe>): Partial<DevelopRecipe> {
+  const straighten = clampNum(raw.straighten, -45, 45, 0), crop = readCrop(raw.crop);
+  return { ...(Math.abs(straighten) > 0.01 ? { straighten } : {}), ...(crop ? { crop } : {}) };
+}
+
+/** A recipe that only keeps the geometry: the photo before its colour settings. */
+export function geometryOnly(r: DevelopRecipe): DevelopRecipe {
+  return { ...defaultRecipe(), rotateDeg: r.rotateDeg, flipH: r.flipH, flipV: r.flipV, ...framing(r) };
+}
+
+/** Quarter turn to the right (1) or to the left (-1); the area kept follows the photo. */
+export function turnRecipe(r: DevelopRecipe, dir: 1 | -1) {
+  r.rotateDeg = ((r.rotateDeg + 90 * dir + 360) % 360) as DevelopRecipe['rotateDeg'];
+  if (r.crop) for (let i = 0; i < (dir === 1 ? 1 : 3); i++) r.crop = turnCrop(r.crop);
+}
+
+/** Horizontal mirror of the photo as it is shown. */
+export function mirrorRecipe(r: DevelopRecipe) {
+  // Flips are applied before the rotation: on a photo turned a quarter, the visible
+  // horizontal mirror is the vertical one.
+  if (r.rotateDeg === 90 || r.rotateDeg === 270) r.flipV = !r.flipV; else r.flipH = !r.flipH;
+  if (r.crop) r.crop = mirrorCrop(r.crop);
+  if (r.straighten) r.straighten = -r.straighten;
 }
 
 function clampNum(v: unknown, min: number, max: number, fallback: number): number {
@@ -224,7 +256,7 @@ export function hasDevelopPixelEdits(r: DevelopRecipe): boolean {
 
 export function hasDevelopEdits(r?: DevelopRecipe | null): boolean {
   if (!r) return false;
-  return hasDevelopPixelEdits(r) || r.rotateDeg !== 0 || r.flipH || r.flipV;
+  return hasDevelopPixelEdits(r) || r.rotateDeg !== 0 || r.flipH || r.flipV || Boolean(r.straighten) || Boolean(r.crop);
 }
 
 export function defaultSyncMask(): DevelopSyncMask {
@@ -262,20 +294,20 @@ export function syncRecipeWithMask(target: DevelopRecipe, source: DevelopRecipe,
     out.rotateDeg = s.rotateDeg;
     out.flipH = s.flipH;
     out.flipV = s.flipV;
+    delete out.straighten; delete out.crop;
+    Object.assign(out, framing(s));
   }
   return out;
 }
 
 export function applyPresetToRecipe(preset: DevelopPreset, existing?: DevelopRecipe): DevelopRecipe {
   const geo = existing
-    ? { rotateDeg: existing.rotateDeg, flipH: existing.flipH, flipV: existing.flipV }
+    ? { rotateDeg: existing.rotateDeg, flipH: existing.flipH, flipV: existing.flipV, ...framing(existing) }
     : { rotateDeg: 0 as const, flipH: false, flipV: false };
   return {
     ...defaultRecipe(),
     ...preset.recipe,
-    rotateDeg: geo.rotateDeg,
-    flipH: geo.flipH,
-    flipV: geo.flipV,
+    ...geo,
     presetId: preset.id === 'original' ? null : preset.id,
   };
 }
@@ -518,8 +550,11 @@ export function renderDevelopedCanvas(
   const srcW = source instanceof HTMLCanvasElement ? source.width : source.naturalWidth;
   const srcH = source instanceof HTMLCanvasElement ? source.height : source.naturalHeight;
   const rot90 = r.rotateDeg === 90 || r.rotateDeg === 270;
-  let tw = rot90 ? srcH : srcW;
-  let th = rot90 ? srcW : srcH;
+  // The whole photo once turned, then the part of it that is kept.
+  const frameW = rot90 ? srcH : srcW, frameH = rot90 ? srcW : srcH, crop = r.crop;
+  const keptW = crop ? Math.max(1, Math.round(frameW * crop.w)) : frameW, keptH = crop ? Math.max(1, Math.round(frameH * crop.h)) : frameH;
+  let tw = keptW;
+  let th = keptH;
 
   if (opts.exactWidth && opts.exactHeight && opts.exactWidth > 0 && opts.exactHeight > 0) {
     tw = Math.round(opts.exactWidth);
@@ -539,11 +574,20 @@ export function renderDevelopedCanvas(
   const ctx = out.getContext('2d')!;
   ctx.save();
   ctx.imageSmoothingQuality = 'high';
-  ctx.translate(tw / 2, th / 2);
+  if (crop || r.straighten) {
+    ctx.scale(tw / keptW, th / keptH);
+    ctx.translate(frameW / 2 - (crop ? crop.x * frameW : 0), frameH / 2 - (crop ? crop.y * frameH : 0));
+    if (r.straighten) {
+      const k = coverScale(frameW, frameH, r.straighten);
+      ctx.rotate((r.straighten * Math.PI) / 180);
+      ctx.scale(k, k);
+    }
+  } else ctx.translate(tw / 2, th / 2);
   if (r.rotateDeg) ctx.rotate((r.rotateDeg * Math.PI) / 180);
   ctx.scale(r.flipH ? -1 : 1, r.flipV ? -1 : 1);
-  const drawW = rot90 ? th : tw;
-  const drawH = rot90 ? tw : th;
+  const whole = Boolean(crop || r.straighten);
+  const drawW = whole ? srcW : rot90 ? th : tw;
+  const drawH = whole ? srcH : rot90 ? tw : th;
   ctx.drawImage(source, -drawW / 2, -drawH / 2, drawW, drawH);
   ctx.restore();
 

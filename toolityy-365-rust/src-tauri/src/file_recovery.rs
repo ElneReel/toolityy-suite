@@ -793,10 +793,128 @@ pub fn job_scan(payload: serde_json::Value, rep: &Reporter) -> Result<serde_json
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RecoverPayload {
     volume: String,
+    #[serde(default)]
     dest: String,
     items: Vec<FoundFile>,
+    #[serde(default)]
+    keep_folders: bool,
+    /// Shows the content instead of copying it.
+    #[serde(default)]
+    preview: bool,
+}
+
+/// Creates the former folder of a file under `dest`.
+fn old_folder(dest: &Path, folder: &str) -> Result<PathBuf, String> {
+    let mut dir = dest.to_path_buf();
+    for part in folder.split('\\').filter(|p| !p.is_empty()).take(40) {
+        dir.push(safe_name(part));
+        // A link could lead to the disk being recovered.
+        match fs::symlink_metadata(&dir) {
+            Ok(m) if m.is_dir() && !m.is_symlink() => {}
+            Ok(_) => return Err(format!("« {} » existe déjà et n’est pas un dossier.", dir.display())),
+            Err(_) => fs::create_dir(&dir).map_err(|e| e.to_string())?,
+        }
+    }
+    Ok(dir)
+}
+
+/// Keeps only the start of what is written.
+struct Head {
+    data: Vec<u8>,
+    max: usize,
+}
+
+impl Write for Head {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        let n = b.len().min(self.max - self.data.len());
+        self.data.extend_from_slice(&b[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+const MAX_PREVIEWS: usize = 12;
+const TEXT_HEAD: usize = 6000;
+
+fn text_of(b: &[u8]) -> Option<String> {
+    if let Some(rest) = b.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = rest.chunks_exact(2).map(|x| u16::from_le_bytes([x[0], x[1]])).collect();
+        return Some(String::from_utf16_lossy(&units));
+    }
+    if b.is_empty() || b.iter().any(|&c| c < 32 && !matches!(c, b'\t' | b'\n' | b'\r' | 12 | 27)) {
+        return None;
+    }
+    // Older Windows files are not UTF-8.
+    Some(match std::str::from_utf8(b) {
+        Ok(s) => s.into(),
+        Err(e) if e.error_len().is_none() => String::from_utf8_lossy(&b[..e.valid_up_to()]).into(),
+        Err(_) => b.iter().map(|&c| c as char).collect(),
+    })
+}
+
+fn small_image(b: &[u8]) -> Option<String> {
+    use base64::Engine;
+    let mut r = image::ImageReader::new(io::Cursor::new(b)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(20_000);
+    limits.max_image_height = Some(20_000);
+    limits.max_alloc = Some(400 * MIB as u64);
+    r.limits(limits);
+    let img = r.decode().ok()?.thumbnail(420, 420).to_rgb8();
+    let mut out = Vec::new();
+    img.write_to(&mut io::Cursor::new(&mut out), image::ImageFormat::Jpeg).ok()?;
+    Some(format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(out)))
+}
+
+fn preview_one<S: Source>(
+    fs: &mut Option<Ntfs<S>>,
+    raw: &mut S,
+    item: &FoundFile,
+    tick: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<serde_json::Value, String> {
+    let mut read = |max: usize| -> Result<Vec<u8>, String> {
+        let mut h = Head { data: Vec::new(), max };
+        match recover_one(fs, raw, item, &mut h, tick) {
+            // Full: the rest is not wanted.
+            Err(e) if h.data.len() < max => Err(e),
+            _ => Ok(h.data),
+        }
+    };
+    let head = read(TEXT_HEAD)?;
+    if image::guess_format(&head).is_ok() {
+        if item.size > 60 * MIB as u64 {
+            return Err("Image trop grande pour un aperçu.".into());
+        }
+        let img = small_image(&read(item.size as usize)?).ok_or("Image illisible : elle est sans doute abîmée.")?;
+        return Ok(serde_json::json!({ "name": item.name, "image": img }));
+    }
+    let text = text_of(&head).ok_or("Pas d’aperçu pour ce fichier.")?;
+    Ok(serde_json::json!({ "name": item.name, "text": text }))
+}
+
+fn job_preview(p: &RecoverPayload, letter: char, rep: &Reporter) -> Result<serde_json::Value, String> {
+    // The answer goes through a small file of the app.
+    if real_drive_letter(&crate::store::get_appdata_root())? == letter {
+        return Err("Pas d’aperçu pour le disque de Windows : l’afficher y écrirait des données. Récupérez les fichiers sur un autre disque pour les regarder.".into());
+    }
+    let mut raw = open_volume(letter)?;
+    let mut fs = if p.items.iter().any(|i| i.kind == "mft") { Some(Ntfs::open(open_volume(letter)?)?) } else { None };
+    let mut out = Vec::new();
+    for (i, item) in p.items.iter().take(MAX_PREVIEWS).enumerate() {
+        rep.check()?;
+        rep.set(i as f64 * 100.0 / p.items.len().min(MAX_PREVIEWS) as f64, format!("Aperçu de {}", item.name));
+        match preview_one(&mut fs, &mut raw, item, &mut || rep.check()) {
+            Ok(v) => out.push(v),
+            Err(_) if rep.cancelled() => return Err(crate::elevated::CANCELLED.into()),
+            Err(e) => out.push(serde_json::json!({ "name": item.name, "error": e })),
+        }
+    }
+    Ok(serde_json::json!({ "previews": out }))
 }
 
 /// Names come from a damaged disk: never let them choose the folder.
@@ -838,7 +956,7 @@ fn recover_one<S: Source>(
     fs: &mut Option<Ntfs<S>>,
     raw: &mut S,
     item: &FoundFile,
-    out: &mut File,
+    out: &mut impl Write,
     tick: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<u64, String> {
     if item.kind == "mft" {
@@ -865,6 +983,9 @@ fn recover_one<S: Source>(
 pub fn job_recover(payload: serde_json::Value, rep: &Reporter) -> Result<serde_json::Value, String> {
     let p: RecoverPayload = serde_json::from_value(payload).map_err(|e| e.to_string())?;
     let letter = drive_letter(&p.volume)?;
+    if p.preview {
+        return job_preview(&p, letter, rep);
+    }
     let dest = PathBuf::from(&p.dest);
     // Writing on the scanned disk would destroy what is being recovered.
     if real_drive_letter(&dest)? == letter {
@@ -882,7 +1003,18 @@ pub fn job_recover(payload: serde_json::Value, rep: &Reporter) -> Result<serde_j
         if !seen.insert((item.kind.clone(), item.pos)) {
             continue;
         }
-        let (mut out, path) = create_unique(&dest, &item.name)?;
+        let dir = if p.keep_folders {
+            match old_folder(&dest, &item.folder) {
+                Ok(d) => d,
+                Err(e) => {
+                    failed.push(serde_json::json!({ "name": item.name, "error": e }));
+                    continue;
+                }
+            }
+        } else {
+            dest.clone()
+        };
+        let (mut out, path) = create_unique(&dir, &item.name)?;
         let res = recover_one(&mut fs, &mut raw, item, &mut out, &mut || rep.check())
             .and_then(|n| out.sync_all().map(|_| n).map_err(|e| e.to_string()));
         drop(out);
@@ -1029,6 +1161,13 @@ mod tests {
         assert_eq!(got.len(), 5000);
         assert!(got[..4096].iter().all(|&b| b == b'A') && got[4096..].iter().all(|&b| b == b'B'));
         assert_eq!(fs::read(d.join("note.txt")).unwrap(), b"bonjour");
+        let note = preview_one(&mut fs, &mut Mem(volume()), get("note.txt").unwrap(), &mut || Ok(())).unwrap();
+        assert_eq!(note["text"], "bonjour");
+        // 5000 letters under the name of a photo.
+        assert!(preview_one(&mut fs, &mut Mem(volume()), &photo, &mut || Ok(())).unwrap()["text"].is_string());
+        let inside = old_folder(&d, "..\\Vacances\\a:b").unwrap();
+        assert!(inside == d.join("fichier_").join("Vacances").join("a_b") && inside.is_dir());
+        assert!(old_folder(&d, "note.txt").is_err());
         // Same record, other sequence number: the slot was reused.
         let stale = FoundFile { seq: 99, ..photo };
         let (mut f, _) = create_unique(&d, "x").unwrap();
@@ -1102,6 +1241,17 @@ mod tests {
         for (item, (f, ext)) in out.items.iter().zip(files) {
             assert_eq!((item.size, ext_of(&item.name).as_str()), (f.len() as u64, ext));
         }
+    }
+
+    #[test]
+    fn previews_show_images_and_text_only() {
+        let mut png = Vec::new();
+        image::RgbImage::new(900, 300).write_to(&mut io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        assert!(small_image(&png).unwrap().starts_with("data:image/jpeg;base64,"));
+        assert!(small_image(&png[..60]).is_none());
+        assert_eq!(text_of("été".as_bytes()).unwrap(), "été");
+        assert_eq!(text_of(&[b'\xE9', b't', b'\xE9']).unwrap(), "été");
+        assert!(text_of(&[0, 1, 2]).is_none());
     }
 
     #[test]

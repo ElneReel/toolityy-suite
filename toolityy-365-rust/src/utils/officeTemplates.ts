@@ -619,7 +619,8 @@ export async function syncSoutienCatalogOnline(): Promise<{ ok: boolean; catalog
 }
 
 export interface TemplatesGalleryCallbacks {
-  onSelectTemplate: (result: { title: string; html: string }) => void;
+  /** False when the user keeps the document already open. */
+  onSelectTemplate: (result: { title: string; html: string }) => Promise<boolean>;
   showToast: (msg: string) => void;
 }
 
@@ -649,7 +650,14 @@ export async function openTemplatesGalleryModal(callbacks: TemplatesGalleryCallb
   };
   let fieldValues: Record<string, string> = {};
 
-  const close = () => back.remove();
+  const onKey = (e: KeyboardEvent) => {
+    if (!back.isConnected) return document.removeEventListener('keydown', onKey, true);
+    if (e.key !== 'Escape' || back.style.display === 'none') return;
+    e.stopPropagation();
+    close();
+  };
+  const close = () => { back.remove(); document.removeEventListener('keydown', onKey, true); };
+  document.addEventListener('keydown', onKey, true);
   back.addEventListener('click', (e) => {
     if (e.target === back) close();
   });
@@ -732,7 +740,7 @@ export async function openTemplatesGalleryModal(callbacks: TemplatesGalleryCallb
   const renderDetail = () => {
     const kind = selectedItem.kind;
     const m = selectedItem.item;
-    const fields = kind === 'soutien' ? ((m as SoutienModel).fields || []).slice(0, 8) : (m.fields || []);
+    const fields = kind === 'soutien' ? ((m as SoutienModel).fields || []) : (m.fields || []);
     const title = m.title;
     const badge = kind === 'classic'
       ? (m as ClassicDocTemplate).badge
@@ -789,7 +797,7 @@ export async function openTemplatesGalleryModal(callbacks: TemplatesGalleryCallb
       });
     });
 
-    detailPane.querySelector('#tplUseBtn')!.addEventListener('click', () => {
+    detailPane.querySelector('#tplUseBtn')!.addEventListener('click', async () => {
       const cleanName = title
         .toLowerCase()
         .normalize('NFD')
@@ -802,8 +810,13 @@ export async function openTemplatesGalleryModal(callbacks: TemplatesGalleryCallb
         : kind === 'intl'
           ? renderInternationalTemplateToHtml(m as InternationalTemplate, fieldValues)
           : renderSoutienModelToDocHtml(m as SoutienModel, fieldValues);
+      // Kept aside while the question about the open document is asked.
+      back.style.display = 'none';
+      if (!await callbacks.onSelectTemplate({ title: cleanName, html }).catch(() => false)) {
+        back.style.display = 'flex';
+        return;
+      }
       close();
-      callbacks.onSelectTemplate({ title: cleanName, html });
       callbacks.showToast(`Modèle « ${title} » ouvert dans Écrire !`);
     });
   };
@@ -850,7 +863,7 @@ export async function openTemplatesGalleryModal(callbacks: TemplatesGalleryCallb
       return;
     }
 
-    listPane.innerHTML = items.slice(0, 300).map((entry, idx) => {
+    listPane.innerHTML = `<div class="t-muted" style="font-size:0.76rem;">${items.length} modèle${items.length > 1 ? 's' : ''}${items.length > 300 ? ' : les 300 premiers sont affichés, précisez la recherche' : ''}</div>` + items.slice(0, 300).map((entry, idx) => {
       const active = selectedItem.kind === entry.kind && selectedItem.item.id === entry.item.id;
       const badge = entry.kind === 'classic'
         ? entry.item.badge

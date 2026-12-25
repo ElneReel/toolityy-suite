@@ -4,7 +4,9 @@ export interface LangOption {
   dir?: 'ltr' | 'rtl';
 }
 
-export const SUITE_LANGS: LangOption[] = [
+/** Only the menu is translated, the pages stay in French: the list says so. */
+export const SUITE_LANGS: LangOption[] = ([
+
   { code: 'fr', label: '🇫🇷 Français' },
   { code: 'en', label: '🇬🇧 English' },
   { code: 'es', label: '🇪🇸 Español' },
@@ -29,14 +31,10 @@ export const SUITE_LANGS: LangOption[] = [
   { code: 'ko', label: '🇰🇷 한국어' },
   { code: 'hi', label: '🇮🇳 हिन्दी' },
   { code: 'ln', label: '🇨🇩 Lingála' },
-  { code: 'sg', label: '🇨🇫 Sängö' },
   { code: 'sw', label: '🇹🇿 Kiswahili' },
   { code: 'wo', label: '🇸🇳 Wolof' },
-  { code: 'bm', label: '🇲🇱 Bamanankan' },
-  { code: 'yo', label: '🇳🇬 Yorùbá' },
-  { code: 'ha', label: '🇳🇪 Hausa' },
   { code: 'ht', label: '🇭🇹 Kreyòl ayisyen' }
-];
+] as LangOption[]).map((l) => (l.code === 'fr' ? l : { ...l, label: `${l.label} (menu)` }));
 
 export interface UiStrings {
   brandSub: string;
@@ -121,7 +119,7 @@ const EN: UiStrings = {
   langApplied: 'Language updated!'
 };
 
-// Compact localized dictionaries for all 31 site languages (falls back cleanly to EN/FR for any missing key)
+// Dictionaries of the menu (falls back cleanly to EN/FR for any missing key)
 const PACKS: Record<string, Partial<UiStrings>> = {
   fr: FR,
   en: EN,
@@ -225,11 +223,7 @@ const PACKS: Record<string, Partial<UiStrings>> = {
   ht: { brandSub: 'Biwo ak Medya', localPill: '🔒 100% prive sou òdinatè sa a', openFile: '📂 Louvri fichye', themeToggle: '🌓 Klè / Fènwa', nav: { home: 'Akèy', mail: 'Mesajri', calendar: 'Kalandriye', contacts: 'Kontak', notes: 'Nòt ak Travay', docs: 'Ekri', sheets: 'Tablo', slides: 'Dyaporama', pdf: 'PDF', photos: 'Foto', media: 'Videyo ak Mizik', toolbox: 'Zouti', settings: 'Paramèt' } },
   sw: { brandSub: 'Ofisi na Vyombo', openFile: '📂 Fungua faili', nav: { home: 'Mwanzo', mail: 'Barua pepe', calendar: 'Kalenda', contacts: 'Anwani', notes: 'Maelezo', docs: 'Andika', sheets: 'Majedwali', slides: 'Slaidi', pdf: 'PDF', photos: 'Picha', media: 'Video na Muziki', toolbox: 'Zana', settings: 'Mipangilio' } },
   ln: { brandSub: 'Biro na Medya', openFile: '📂 Fungola fisyé', nav: { home: 'Ebandeli', mail: 'Mikanda', calendar: 'Kalandriye', contacts: 'Baninga', notes: 'Bikomi', docs: 'Koma', sheets: 'Tablo', slides: 'Elili', pdf: 'PDF', photos: 'Bafoto', media: 'Video na Miziki', toolbox: 'Bisaleli', settings: 'Bongisi' } },
-  wo: { brandSub: 'Biro ak Medya', openFile: '📂 Ubbi dencukaay', nav: { home: 'Dàllal', mail: 'Bataaxal', calendar: 'Arminaatu', contacts: 'Jokkondiral', notes: 'Bind', docs: 'Bind', sheets: 'Tablo', slides: 'Nataal', pdf: 'PDF', photos: 'Nataal', media: 'Wideo ak Misik', toolbox: 'Jumtukaay', settings: 'Parameetar' } },
-  sg: { brandSub: 'Biro na Medya', openFile: '📂 Zï fisyé' },
-  bm: { brandSub: 'Biro ni Medya', openFile: '📂 Gafe dayɛlɛn' },
-  yo: { brandSub: 'Ọ́fíìsì àti Mídíà', openFile: '📂 Ṣí fáìlì' },
-  ha: { brandSub: 'Ofis da Kafofin', openFile: '📂 Buɗe fayil' }
+  wo: { brandSub: 'Biro ak Medya', openFile: '📂 Ubbi dencukaay', nav: { home: 'Dàllal', mail: 'Bataaxal', calendar: 'Arminaatu', contacts: 'Jokkondiral', notes: 'Bind', docs: 'Bind', sheets: 'Tablo', slides: 'Nataal', pdf: 'PDF', photos: 'Nataal', media: 'Wideo ak Misik', toolbox: 'Jumtukaay', settings: 'Parameetar' } }
 };
 
 let currentLang = 'fr';

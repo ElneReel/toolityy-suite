@@ -4,11 +4,15 @@
 //! `files` handles folders. A long job (`Ctx`) reports its progress to the window that started it,
 //! can be cancelled, and can ask a question (password, existing file, unusual size).
 
+pub mod clip;
 mod create;
+mod edit;
 mod extract;
 mod files;
 mod iso;
+mod parts;
 mod read;
+mod undo;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -20,7 +24,7 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-pub use files::cleanup;
+pub use files::{cleanup, free_space, size_text};
 
 // ---------------------------------------------------------------------------
 // Shared types
@@ -323,38 +327,6 @@ impl Ctx {
     }
 }
 
-/// The archive file itself: counts what is read and stops when the job is cancelled.
-pub struct Source {
-    file: std::fs::File,
-    ctx: Arc<Ctx>,
-}
-
-impl Source {
-    pub fn open(path: &Path, ctx: &Arc<Ctx>) -> Res<Source> {
-        let file = std::fs::File::open(path).map_err(|e| format!("{} : {}", path.display(), io_text(&e)))?;
-        Ok(Source { file, ctx: ctx.clone() })
-    }
-}
-
-impl Read for Source {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.ctx.cancelled() {
-            // Not `Interrupted`: that one means "try again".
-            return Err(io::Error::other(CANCELLED));
-        }
-        let n = self.file.read(buf)?;
-        self.ctx.read.fetch_add(n as u64, Ordering::Relaxed);
-        self.ctx.tell("");
-        Ok(n)
-    }
-}
-
-impl io::Seek for Source {
-    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
-        self.file.seek(pos)
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Files that are already there
 // ---------------------------------------------------------------------------
@@ -570,6 +542,23 @@ pub async fn arc_create(window: tauri::WebviewWindow, id: String, req: create::C
     run(window, id, move |ctx| create::create(&req, ctx)).await
 }
 
+/// Adds and removes files in a ZIP or a 7z.
+#[tauri::command]
+pub async fn arc_edit(window: tauri::WebviewWindow, id: String, req: edit::EditReq) -> Result<Report, String> {
+    run(window, id, move |ctx| edit::edit(&req, ctx)).await
+}
+
+/// Takes back the last move, copy, new name or new folder.
+#[tauri::command]
+pub async fn exp_undo(window: tauri::WebviewWindow, id: String) -> Result<Report, String> {
+    run(window, id, undo::undo).await
+}
+
+#[tauri::command]
+pub fn exp_undo_label() -> Option<String> {
+    undo::label()
+}
+
 /// Puts one file of the archive in a private temporary folder. `nested`: only to look inside it.
 #[tauri::command]
 pub async fn arc_open_entry(window: tauri::WebviewWindow, id: String, archive: String, entry: String, password: Option<String>, nested: bool) -> Result<String, String> {
@@ -593,8 +582,8 @@ pub async fn exp_properties(window: tauri::WebviewWindow, id: String, paths: Vec
 }
 
 #[tauri::command]
-pub async fn exp_search(window: tauri::WebviewWindow, id: String, path: String, query: String, hidden: bool) -> Result<Value, String> {
-    run(window, id, move |ctx| files::search(&path, &query, hidden, ctx)).await
+pub async fn exp_search(window: tauri::WebviewWindow, id: String, path: String, query: String, hidden: bool, filter: Option<files::Filter>) -> Result<Value, String> {
+    run(window, id, move |ctx| files::search(&path, &query, hidden, &filter.unwrap_or_default(), ctx)).await
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {

@@ -116,6 +116,33 @@ describe('photos', () => {
     expect(() => run(file, 'a.heic', 'edit', { title: 'x' })).toThrow(/effacement/);
   });
 
+  it('removes only the position of a JPEG, everything else byte for byte', () => {
+    const xmp = 'http://ns.adobe.com/xap/1.0/\0<x dc:title="Vue" exif:GPSLatitude="48,51.4N" exif:FNumber="28/10"><exif:GPSLongitude>2,21E</exif:GPSLongitude></x>';
+    const src = cat([0xff, 0xd8], seg(0xe1, 'Exif\0\0', EXIF()), seg(0xe1, xmp), seg(0xe2, 'ICC_PROFILE\0', [1, 1, 9]), seg(0xfe, 'mon commentaire'), SCAN, [0xff, 0xd9], 'AUTRE IMAGE', 'Exif\0\0', EXIF());
+    const out = run(src, 'a.jpg', 'gps');
+    expect(out.length).toBe(src.length);
+    const i = E.inspectFileBytes(out, 'a.jpg', '');
+    expect(i.meta).toEqual({ title: 'Été', comment: 'mon commentaire' });
+    expect(E.parseTiffExif(out, text(out).indexOf('Exif\0\0') + 6).orientation).toBe(6);
+    const s = text(out);
+    for (const kept of ['dc:title="Vue"', 'exif:FNumber="28/10"', 'ICC_PROFILE', 'mon commentaire', 'AUTRE IMAGE', text(SCAN)]) expect(s).toContain(kept);
+    expect(s).not.toMatch(/GPSL|48,51|2,21E/);
+    expect(E.parseTiffExif(out, s.lastIndexOf('Exif\0\0') + 6).gpsLat).toBeUndefined();
+    expect(() => run(out, 'a.jpg', 'gps')).toThrow(/aucune position/);
+  });
+
+  it('removes only the position of a PNG, a WebP and a HEIC', () => {
+    const png = run(run(cat([0x89], 'PNG\r\n\x1a\n', be32(13), 'IHDR', '0123456789012', be32(0), be32(2), 'IDAT', 'px', be32(0), be32(0), 'IEND', be32(0)), 'a.png', 'edit',
+      { title: 'T', artist: 'A', gpsLat: '1.5', gpsLon: '2.5' }), 'a.png', 'gps');
+    expect(E.inspectFileBytes(png, 'a.png', '').meta).toEqual({ title: 'T', artist: 'A' });
+    const webp = run(run(cat('RIFF', le32(18), 'WEBP', 'VP8L', le32(6), [0x2f, 9, 0, 0, 0x10, 0]), 'a.webp', 'edit', { title: 'T', gpsLat: '1.5', gpsLon: '2.5' }), 'a.webp', 'gps');
+    expect(E.inspectFileBytes(webp, 'a.webp', '').meta).toEqual({ title: 'T' });
+    const { file, at } = heif(), out = run(file, 'IMG.HEIC', 'gps');
+    expect(out.length).toBe(file.length);
+    expect(text(out.slice(at, at + 6))).toBe('PIXELS');
+    expect(E.inspectFileBytes(out, 'IMG.HEIC', '').meta).toEqual({ title: 'Été' });
+  });
+
   it('cleans a GIF and keeps its animation', () => {
     const gif = cat('GIF89a', [1, 0, 1, 0, 0x80, 0, 0], 'RGBRGB', [0x21, 0xff, 11], 'NETSCAPE2.0', [3, 1, 0, 0, 0],
       [0x21, 0xfe, 10], 'Midjourney', [0], [0x21, 0xff, 11], 'XMP DataXMP', [3], 'xmp', [0], [0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2], 'PX', [0, 0x3b], 'APRES');
@@ -232,6 +259,24 @@ describe('music', () => {
   });
 });
 
+it('removes the position of a phone video in place, and refuses when a sensor track is left', () => {
+  const full = (...p: any[]) => cat([0, 0, 0, 0], ...p), key = (n: string) => cat(be32(8 + n.length), 'mdta', n);
+  const item = (n: number, v: string) => cat(be32(24 + v.length), be32(n), box('data', be32(1), be32(0), v));
+  const moov = (extra: any = []) => box('moov', box('mvhd', full(be32(9), be32(9), new Uint8Array(12))), extra,
+    box('meta', box('hdlr', full(be32(0), 'mdta', new Uint8Array(13))), box('keys', full(be32(2), key('com.apple.quicktime.location.ISO6709'), key('com.apple.quicktime.model'))),
+      box('ilst', item(1, '+48.8566+002.3522/'), item(2, 'iPhone 16'))),
+    box('udta', box('\xa9xyz', [0, 18, 0x15, 0xc7], '+48.8566+002.3522/')));
+  const src = cat(box('ftyp', 'qt  ', be32(0)), moov(), box('mdat', 'IMAGES'));
+  expect(E.inspectFileBytes(src, 'a.mov', '').meta.gpsLat).toBe('48.856600');
+  const out = run(src, 'a.mov', 'gps');
+  expect(out.length).toBe(src.length);
+  expect(E.inspectFileBytes(out, 'a.mov', '').meta).toEqual({ model: 'iPhone 16' });
+  expect(text(out)).toContain('IMAGES');
+  expect(text(out)).not.toContain('48.8566');
+  const track = box('trak', box('mdia', box('hdlr', full(be32(0), 'meta', new Uint8Array(12)))));
+  expect(() => run(cat(box('ftyp', 'qt  ', be32(0)), moov(track), box('mdat', 'x')), 'a.mov', 'gps')).toThrow(/Tout effacer/);
+});
+
 describe('screen', () => {
   let root: HTMLElement, toasts: string[], names: string[], blobs: Blob[], answer: boolean, add: (f: any[]) => Promise<void>;
   const $ = (s: string) => root.querySelector(s) as any;
@@ -247,6 +292,41 @@ describe('screen', () => {
       $: (s: string) => root.querySelector(s), $$: (s: string) => [...root.querySelectorAll(s)], showToast: (m: string) => toasts.push(m),
       downloadBlob: async (b: Blob, n: string) => { names.push(n); blobs.push(b); return answer; }, incrementProcessed: () => {}, bindDropzone: (_z: any, _i: any, cb: any) => { add = cb; }
     });
+  });
+
+  it('hides the form for a format that cannot be edited', async () => {
+    await add([file(cat('GIF89a', [1, 0, 1, 0, 0, 0, 0, 0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 0, 0x3b]), 'a.gif')]);
+    $('#exModeEdit').click();
+    expect($('#exEditForm').style.display).toBe('none');
+    expect($('#exNoEdit').style.display).toBe('block');
+  });
+
+  it('asks for the folder once and never writes over a file', async () => {
+    const disk = new Set(['C:\\S\\photo-1.jpg']), asked: string[] = [];
+    W.__TAURI_INTERNALS__ = { invoke: async (cmd: string, a: any) => {
+      asked.push(cmd);
+      if (cmd === 'plugin:dialog|open') return 'C:\\S';
+      if (cmd === 'fs_hash_file') { if (!disk.has(a.filePath)) throw new Error('absent'); return {}; }
+      disk.add(a.filePath); return 1;
+    } };
+    try {
+      root.innerHTML = '';
+      W.renderExifStudio(root, { $: (s: string) => root.querySelector(s), $$: () => [], showToast: (m: string) => toasts.push(m), downloadBlob: async () => { throw new Error('dialog'); }, incrementProcessed: () => {}, bindDropzone: (_z: any, _i: any, cb: any) => { add = cb; } });
+      await add([file(jpeg(), 'a.jpg'), file(jpeg(), 'b.jpg')]);
+      $('#exCleanEachBtn').click();
+      await settle();
+    } finally { delete W.__TAURI_INTERNALS__; }
+    expect(asked.filter((c) => c.startsWith('plugin'))).toHaveLength(1);
+    expect([...disk]).toEqual(['C:\\S\\photo-1.jpg', 'C:\\S\\photo-1 (2).jpg', 'C:\\S\\photo-2.jpg']);
+    expect(toasts.pop()).toMatch(/^2 fichier/);
+  });
+
+  it('opens the photo sent by the photo app', async () => {
+    W.__TOOLITYY_PHOTO__ = { tab: 'exif', file: file(jpeg(), 'envoyee.jpg') };
+    window.dispatchEvent(new CustomEvent('toolityy:photo'));
+    await settle();
+    expect(root.textContent).toContain('envoyee.jpg');
+    expect(W.__TOOLITYY_PHOTO__).toBeNull();
   });
 
   it('announces success only when the file was saved', async () => {

@@ -1,7 +1,31 @@
 import { rustApi } from '../api/tauriBridge';
+import { videoTools } from '../api/videoTools';
+import { mountLyrics } from './lyrics';
+import { groupTracks, moveItem, NamedList, playlistStore, TrackInfo } from './musicLibrary';
+
+/** What a panel needs to work with the track being played. */
+export interface MusicPractice {
+  /** Playing element. Two of them take turns: ask again after each track change. */
+  audio: () => HTMLAudioElement;
+  /** Audio context, started on first use; null when the audio engine is unavailable. */
+  context: () => AudioContext | null;
+  /** Source node of the playing element. */
+  source: () => MediaElementAudioSourceNode | null;
+  /** Node both elements go through, before the equalizer. */
+  bus: () => AudioNode | null;
+  current: () => { path: string; title: string; artist: string } | null;
+  play: () => void;
+  pause: () => void;
+  seek: (sec: number) => void;
+  speed: () => number;
+  setSpeed: (v: number, keepPitch?: boolean) => void;
+  /** Called with the new track, or null when there is none. Returns the way to stop. */
+  onTrackChange: (cb: (path: string | null) => void) => () => void;
+}
 
 export interface MusicPlayerController {
   openAudioPath: (filePath: string, startAtSec?: number) => Promise<void>;
+  practice: MusicPractice;
 }
 
 const esc = (s: string) =>
@@ -20,6 +44,9 @@ interface MusicTrackMeta {
   album?: string;
   coverDataUrl?: string;
   favorite?: boolean;
+  /** Lyrics file chosen by hand, and its shift in seconds. */
+  lrcPath?: string;
+  lyricOffset?: number;
 }
 
 interface MusicTrackItem {
@@ -30,6 +57,12 @@ interface MusicTrackItem {
 }
 
 const AUDIO_EXTS = ['mp3', 'flac', 'wav', 'ogg', 'm4a', 'aac', 'opus', 'wma'];
+
+/** Formats the web engine does not read: played from a converted copy. */
+const NEEDS_COPY = /\.wma$/i;
+
+/** Settings found again at the next start. The speed is not: a forgotten one would be a surprise. */
+interface MusicSettings { vol: number; eq: number[]; preset: string; preamp: number; xf: number; curve: 'linear' | 'smooth'; repeat: 'off' | 'all' | 'one'; shuffle: boolean; bal: number; rev: number; comp: boolean; viz: string; view: string }
 
 const EQ10_BANDS = [
   { freq: 32, label: '32' },
@@ -103,7 +136,7 @@ function shrinkCover(dataUrl: string, max = 600): Promise<string> {
 
 export function mountMusicPlayer(
   root: HTMLElement,
-  opts: { showToast: (m: string) => void; openInToolbox: (tab: string) => void }
+  opts: { showToast: (m: string) => void; openInToolbox: (tab: string, filePath?: string) => void }
 ): MusicPlayerController {
   const { showToast, openInToolbox } = opts;
 
@@ -189,6 +222,18 @@ export function mountMusicPlayer(
             <input class="t-input" id="muSearch" placeholder="🔍 Filtrer pistes…" style="flex:1;font-size:0.8rem;" />
             <button type="button" class="t-btn t-btn-sm" id="muFavFilter" title="Afficher uniquement les favoris">❤️</button>
           </div>
+          <div class="t-row" style="margin-bottom:6px;gap:5px;">
+            <select class="t-select" id="muView" style="flex:1;min-width:0;font-size:0.76rem;padding:4px 6px;" title="Classer les pistes">
+              <option value="list">Liste</option><option value="artist">Par artiste</option><option value="album">Par album</option>
+            </select>
+            <select class="t-select" id="muPlSel" style="flex:1;min-width:0;font-size:0.76rem;padding:4px 6px;" title="Mes listes enregistrées"></select>
+            <button type="button" class="t-btn t-btn-sm" id="muPlSave" title="Enregistrer la liste sous un nom" aria-label="Enregistrer la liste sous un nom">💾</button>
+            <button type="button" class="t-btn t-btn-sm" id="muPlDel" title="Supprimer une liste enregistrée" aria-label="Supprimer une liste enregistrée">🗑</button>
+          </div>
+          <div id="muUndoBar" class="mu-card-box" style="display:none;align-items:center;gap:8px;margin-bottom:6px;font-size:0.76rem;">
+            <span id="muUndoMsg" style="flex:1;"></span>
+            <button type="button" class="t-btn t-btn-primary t-btn-sm" id="muUndoBtn">Annuler</button>
+          </div>
           <div class="t-between" style="font-size:0.74rem;color:var(--t-muted);margin-bottom:6px;">
             <span id="muLibCount">0 piste</span>
             <button type="button" class="t-btn t-btn-sm" id="muClearPl" style="padding:2px 7px;font-size:0.7rem;">Vider</button>
@@ -237,6 +282,7 @@ export function mountMusicPlayer(
                 <button type="button" class="t-btn t-btn-sm" id="muNextBtn" title="Piste suivante">⏭</button>
                 <button type="button" class="t-btn t-btn-sm" id="muRepBtn" title="Mode répétition">🔁 Tous</button>
                 <button type="button" class="t-btn t-btn-sm" id="muABBtn" title="Boucle sur un passage A → B">A↔B</button>
+                <button type="button" class="t-btn t-btn-sm" id="muPracticeBtn" title="Ralentir, boucler, trouver les accords, changer de tonalité, s’accorder">🎸 Travailler le morceau</button>
               </div>
               <div class="t-row">
                 <span style="font-size:0.78rem;">🔊</span>
@@ -253,6 +299,7 @@ export function mountMusicPlayer(
             <button type="button" class="ps-tab active" data-mtab="eq">🎚️ EQ 10b</button>
             <button type="button" class="ps-tab" data-mtab="trans">🔀 Transitions</button>
             <button type="button" class="ps-tab" data-mtab="dsp">🎛️ DSP Pro</button>
+            <button type="button" class="ps-tab" data-mtab="lyrics">📝 Paroles</button>
           </div>
 
           <!-- TAB 1: 10-BAND AUDIOPHILE EQUALIZER -->
@@ -320,6 +367,9 @@ export function mountMusicPlayer(
             </label>
             <button type="button" class="t-btn t-btn-sm" id="muDspReset">↺ Réinitialiser le DSP</button>
           </div>
+
+          <!-- TAB 4: LYRICS -->
+          <div id="muPane-lyrics" style="display:none;flex-direction:column;gap:8px;min-height:0;"></div>
         </aside>
       </div>
     </div>
@@ -327,12 +377,20 @@ export function mountMusicPlayer(
 
   const $ = <T extends HTMLElement>(s: string) => root.querySelector(s) as T;
   const vizCanvas = $<HTMLCanvasElement>('#muVizCanvas');
+  const seekTo = (sec: number) => {
+    const a = getActiveAudio();
+    if (a.src) a.currentTime = Math.max(0, sec);
+    else if (playlist[currentIdx]) playIndex(currentIdx, false, sec);
+  };
+  const lyrics = mountLyrics($('#muPane-lyrics'), { seek: seekTo, showToast, save: (path, x) => { void updateMeta(path, x); } });
 
   // Load persisted track metadata (covers, titles, favorites)
   rustApi.storeGet<Record<string, MusicTrackMeta>>('music_meta', {}).then((m) => {
     if (m && typeof m === 'object') metaMap = m;
     renderTrackList();
     updateNowPlayingCard();
+    const tr = playlist[currentIdx];
+    if (tr && (metaMap[tr.path]?.lrcPath || metaMap[tr.path]?.lyricOffset)) void lyrics.load(tr.path, metaMap[tr.path]);
   }).catch(() => {});
 
   // Saves one track at a time on top of what is stored: writing the whole in-memory
@@ -356,13 +414,99 @@ export function mountMusicPlayer(
     return job;
   }
 
+  // ---- Tags and covers held in the files. What was typed in Toolityy comes first. ----
+  const tags = new Map<string, TrackInfo>();
+  const covers = new Map<string, string>();
+  let tagJob = false;
+  function info(path: string, name: string): TrackInfo {
+    const m = metaMap[path] || {}, g = tags.get(path);
+    return { title: m.title || g?.title || name.replace(/\.[^.]+$/, ''), artist: m.artist || g?.artist || '', album: m.album || g?.album || '', track: g?.track || 0 };
+  }
+  const coverOf = (path: string) => metaMap[path]?.coverDataUrl || covers.get(path) || '';
+  async function readTags(paths: string[]) {
+    const got = await videoTools.readTags(paths).catch(() => null);
+    const none: TrackInfo = { title: '', artist: '', album: '', track: 0 };
+    paths.forEach((x) => { if (!tags.has(x)) tags.set(x, none); });
+    if (Array.isArray(got)) got.forEach((x) => tags.set(x.path, { title: x.title || '', artist: x.artist || '', album: x.album || '', track: Number(x.track) || 0 }));
+    return Boolean(got?.length);
+  }
+  /** Reads what is missing, a few files at a time, without blocking the list. */
+  async function loadTags() {
+    if (tagJob) return;
+    tagJob = true;
+    try {
+      for (;;) {
+        const todo = playlist.filter((x) => !tags.has(x.path)).slice(0, 150).map((x) => x.path);
+        if (!todo.length) break;
+        if (await readTags(todo)) { renderTrackList(); updateNowPlayingCard(); }
+      }
+    } finally { tagJob = false; }
+  }
+  /** Tags again (they may have been edited since) and cover of the track being opened. */
+  async function loadTrackDetails(path: string) {
+    if (await readTags([path])) { renderTrackList(); updateNowPlayingCard(); }
+    if (coverOf(path)) return;
+    const raw = await videoTools.cover(path).catch(() => null);
+    if (!raw) return;
+    const small = await shrinkCover(raw).catch(() => '');
+    if (!small) return;
+    covers.set(path, small);
+    if (covers.size > 30) covers.delete(covers.keys().next().value!);
+    if (playlist[currentIdx]?.path === path) updateNowPlayingCard();
+  }
+
+  // ---- Settings ----
+  let settingsTouched = false;
+  let settingsTimer: number | undefined;
+  function saveSettings() {
+    settingsTouched = true;
+    window.clearTimeout(settingsTimer);
+    settingsTimer = window.setTimeout(() => {
+      const s: MusicSettings = { vol: masterVolPct, eq: eqGains, preset: $<HTMLSelectElement>('#muEqPreset').value, preamp: preampDb, xf: crossfadeSec, curve: transitionCurve, repeat: repeatMode, shuffle, bal: balanceVal, rev: reverbMix, comp: compressorOn, viz: vizMode, view };
+      rustApi.storeSet('music_settings', s).catch(() => {});
+    }, 400);
+  }
+  function showModes() {
+    $('#muShufBtn').style.borderColor = shuffle ? '#38bdf8' : '';
+    $('#muRepBtn').textContent = repeatMode === 'all' ? '🔁 Tous' : (repeatMode === 'one' ? '🔂 1 piste' : '➡️ Off');
+    $('#muVolLbl').textContent = `${masterVolPct}%`;
+    $('#muXfLbl').textContent = crossfadeSec === 0 ? '0 s (direct)' : `${crossfadeSec} s`;
+    $('#muBalLbl').textContent = balanceVal === 0 ? 'Centre' : (balanceVal < 0 ? `Gauche ${Math.abs(balanceVal)}%` : `Droite ${balanceVal}%`);
+    $('#muRevLbl').textContent = String(reverbMix);
+    $('#muPreampV').textContent = fmtDb(preampDb);
+  }
+  async function loadSettings() {
+    const s = await rustApi.storeGet<Partial<MusicSettings> | null>('music_settings', null).catch(() => null);
+    if (!s || typeof s !== 'object' || settingsTouched) return;
+    const num = (v: unknown, min: number, max: number, d: number) => (typeof v === 'number' && Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : d);
+    const put = (sel: string, v: string | number) => { $<HTMLInputElement>(sel).value = String(v); };
+    masterVolPct = num(s.vol, 0, 200, 100); put('#muVol', masterVolPct);
+    if (Array.isArray(s.eq)) eqGains = EQ10_BANDS.map((_, i) => num(s.eq![i], -12, 12, 0));
+    if (s.preset && s.preset in EQ10_PRESETS) put('#muEqPreset', s.preset);
+    preampDb = num(s.preamp, -12, 12, 0); put('#muPreamp', preampDb);
+    crossfadeSec = num(s.xf, 0, 12, 3); put('#muXfRange', crossfadeSec);
+    if (s.curve === 'linear') { transitionCurve = 'linear'; put('#muXfCurve', 'linear'); }
+    if (s.repeat === 'one' || s.repeat === 'off') repeatMode = s.repeat;
+    shuffle = s.shuffle === true;
+    balanceVal = num(s.bal, -100, 100, 0); put('#muBal', balanceVal);
+    reverbMix = num(s.rev, 0, 60, 0); put('#muRev', reverbMix);
+    compressorOn = s.comp === true; $<HTMLInputElement>('#muCompChk').checked = compressorOn;
+    if (s.viz === 'wave' || s.viz === 'vu') vizMode = s.viz;
+    if (s.view === 'artist' || s.view === 'album') { view = s.view; put('#muView', view); }
+    resetPlan();
+    showModes();
+    syncEqSliders();
+    renderTrackList();
+  }
+
+  let srcA: MediaElementAudioSourceNode | null = null, srcB: MediaElementAudioSourceNode | null = null;
   let audioFailed = false;
   function initAudioGraph() {
     if (audioReady || audioFailed) return;
     try {
       audioCtx = new AudioContext();
-      const srcA = audioCtx.createMediaElementSource(deckA);
-      const srcB = audioCtx.createMediaElementSource(deckB);
+      srcA = audioCtx.createMediaElementSource(deckA);
+      srcB = audioCtx.createMediaElementSource(deckB);
       deckAGain = audioCtx.createGain();
       deckBGain = audioCtx.createGain();
       deckAGain.gain.value = 1;
@@ -563,17 +707,17 @@ export function mountMusicPlayer(
       return;
     }
     const meta = metaMap[tr.path] || {};
-    const cleanTitle = meta.title || tr.name.replace(/\.[^.]+$/, '');
-    $('#muTitle').textContent = cleanTitle;
-    $('#muArtist').textContent = [meta.artist || 'Artiste inconnu', meta.album || ''].filter(Boolean).join(' • ');
+    const it = info(tr.path, tr.name);
+    $('#muTitle').textContent = it.title;
+    $('#muArtist').textContent = [it.artist || 'Artiste inconnu', it.album].filter(Boolean).join(' • ');
     const extUpper = (tr.name.split('.').pop() || 'AUDIO').toUpperCase();
     $('#muTrackExt').textContent = extUpper;
     $('#muFormatPill').style.display = 'inline-flex';
     $('#muFormatPill').textContent = `${extUpper} • ${puristBypass ? 'SANS EFFETS' : 'EQ 10 BANDES'}`;
     $('#muFavBtn').textContent = meta.favorite ? '❤️ Favori' : '🤍 Favori';
 
-    if (meta.coverDataUrl) {
-      coverBox.innerHTML = `<img src="${esc(meta.coverDataUrl)}" alt="Pochette" style="width:100%;height:100%;object-fit:cover;border-radius:inherit;" />`;
+    if (coverOf(tr.path)) {
+      coverBox.innerHTML = `<img src="${esc(coverOf(tr.path))}" alt="Pochette" style="width:100%;height:100%;object-fit:cover;border-radius:inherit;" />`;
     } else {
       coverBox.innerHTML = '🎵';
     }
@@ -584,10 +728,10 @@ export function mountMusicPlayer(
   function visibleTracks() {
     const q = searchQ.toLowerCase();
     return playlist
-      .map((t, idx) => ({ t, idx, meta: metaMap[t.path] || {} }))
-      .filter(({ t, meta }) => {
+      .map((t, idx) => ({ t, idx, meta: metaMap[t.path] || {}, info: info(t.path, t.name) }))
+      .filter(({ t, meta, info: it }) => {
         if (onlyFavs && !meta.favorite) return false;
-        if (q && !`${t.name} ${meta.title || ''} ${meta.artist || ''} ${meta.album || ''}`.toLowerCase().includes(q)) return false;
+        if (q && !`${t.name} ${it.title} ${it.artist} ${it.album}`.toLowerCase().includes(q)) return false;
         return true;
       });
   }
@@ -595,6 +739,9 @@ export function mountMusicPlayer(
   // Very large libraries are shown in slices: thousands of rows froze the view.
   const LIST_SLICE = 400;
   let listMax = LIST_SLICE;
+  let view = 'list';
+  let openGroup = '';
+  let groups: ReturnType<typeof groupTracks> = [];
 
   function renderTrackList() {
     const list = $('#muTrackList');
@@ -606,19 +753,193 @@ export function mountMusicPlayer(
         : 'Cliquez sur « Ouvrir musiques » pour charger vos fichiers FLAC, WAV, MP3…'}</p>`;
       return;
     }
+    void loadTags();
+    const byIdx = new Map(filtered.map((x) => [x.idx, x]));
+    const row = (idx: number, tools: boolean) => {
+      const { t, meta, info: it } = byIdx.get(idx)!;
+      return `<div class="t-row" data-row="${idx}" style="gap:3px;flex-wrap:nowrap;">
+        ${tools ? '<span data-grip title="Glisser pour déplacer (ou Alt + flèches)" style="cursor:grab;touch-action:none;color:var(--t-muted);padding:0 2px;">⠿</span>' : ''}
+        <button type="button" class="mp-pl-item ${idx === currentIdx ? 'active' : ''}" data-midx="${idx}" title="${esc(t.name)}" style="flex:1;min-width:0;">
+          ${idx === currentIdx ? '▶ ' : ''}${meta.favorite ? '❤️ ' : ''}${esc(it.title)}${it.artist && view !== 'artist' ? `<small style="color:var(--t-muted);"> · ${esc(it.artist)}</small>` : ''}
+        </button>
+        <button type="button" class="t-btn t-btn-sm" data-mdel="${idx}" title="Retirer de la liste" aria-label="Retirer de la liste" style="padding:2px 6px;">✕</button>
+      </div>`;
+    };
+    if (view !== 'list') {
+      groups = groupTracks(filtered, view === 'artist' ? 'artist' : 'album');
+      list.innerHTML = groups.map((g, i) => `
+        <div class="t-row" style="gap:3px;flex-wrap:nowrap;">
+          <button type="button" class="mp-pl-item" data-group="${i}" aria-expanded="${g.key === openGroup}" style="flex:1;min-width:0;">${g.key === openGroup ? '▾' : '▸'} <strong>${esc(g.title)}</strong> <small style="color:var(--t-muted);">${esc(g.sub)}</small></button>
+          <button type="button" class="t-btn t-btn-sm" data-gplay="${i}" title="Lire seulement ce groupe" aria-label="Lire seulement ce groupe">▶</button>
+        </div>${g.key === openGroup ? g.idx.slice(0, 1000).map((idx) => row(idx, false)).join('') : ''}`).join('');
+      return;
+    }
     const max = Math.max(listMax, filtered.findIndex((x) => x.idx === currentIdx) + 20);
-    list.innerHTML = filtered.slice(0, max).map(({ t, idx, meta }) => `
-      <button type="button" class="mp-pl-item ${idx === currentIdx ? 'active' : ''}" data-midx="${idx}" title="${esc(t.name)}">
-        ${idx === currentIdx ? '▶ ' : ''}${meta.favorite ? '❤️ ' : ''}${esc(meta.title || t.name.replace(/\.[^.]+$/, ''))}
-      </button>
-    `).join('') + (filtered.length > max ? `<button type="button" class="t-btn t-btn-sm" data-mmore>Afficher plus (${filtered.length - max} restantes)</button>` : '');
+    list.innerHTML = filtered.slice(0, max).map((x) => row(x.idx, true)).join('')
+      + (filtered.length > max ? `<button type="button" class="t-btn t-btn-sm" data-mmore>Afficher plus (${filtered.length - max} restantes)</button>` : '');
   }
-  $('#muTrackList').addEventListener('click', (e) => {
+  const trackList = $('#muTrackList');
+  trackList.addEventListener('click', (e) => {
     const el = e.target as HTMLElement;
     if (el.closest('[data-mmore]')) { listMax += LIST_SLICE; renderTrackList(); return; }
+    const del = el.closest<HTMLElement>('[data-mdel]');
+    if (del) return removeTrack(Number(del.dataset.mdel));
+    const head = el.closest<HTMLElement>('[data-group]');
+    if (head) { const k = groups[Number(head.dataset.group)]?.key ?? ''; openGroup = openGroup === k ? '\u0000' : k; renderTrackList(); return; }
+    const all = el.closest<HTMLElement>('[data-gplay]');
+    if (all) {
+      const g = groups[Number(all.dataset.gplay)];
+      if (g) { setScope(g.idx); openGroup = g.key; playIndex(g.idx[0], crossfadeSec > 0); }
+      return;
+    }
     const b = el.closest<HTMLElement>('[data-midx]');
-    if (b) playIndex(Number(b.dataset.midx), crossfadeSec > 0);
+    if (!b) return;
+    const idx = Number(b.dataset.midx);
+    setScope(view === 'list' ? null : groups.find((g) => g.idx.includes(idx))?.idx || null);
+    playIndex(idx, crossfadeSec > 0);
   });
+  trackList.addEventListener('keydown', (e) => {
+    const b = (e.target as HTMLElement).closest<HTMLElement>('[data-midx]');
+    if (!b) return;
+    const idx = Number(b.dataset.midx);
+    if (e.key === 'Delete') { e.preventDefault(); removeTrack(idx); }
+    else if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown') && view === 'list') {
+      e.preventDefault();
+      const to = idx + (e.key === 'ArrowUp' ? -1 : 1);
+      moveTrack(idx, to);
+      root.querySelector<HTMLElement>(`[data-midx="${to}"]`)?.focus();
+    }
+  });
+  // Dragging a row by its handle.
+  trackList.addEventListener('pointerdown', (e) => {
+    const grip = (e.target as HTMLElement).closest<HTMLElement>('[data-grip]');
+    if (!grip || e.button !== 0) return;
+    e.preventDefault();
+    const from = Number(grip.closest<HTMLElement>('[data-row]')!.dataset.row);
+    let over: HTMLElement | null = null;
+    const move = (m: PointerEvent) => {
+      const box = trackList.getBoundingClientRect();
+      if (m.clientY < box.top + 24) trackList.scrollTop -= 12; else if (m.clientY > box.bottom - 24) trackList.scrollTop += 12;
+      if (over) over.style.boxShadow = '';
+      over = document.elementFromPoint(m.clientX, m.clientY)?.closest<HTMLElement>('[data-row]') || null;
+      if (over) over.style.boxShadow = `0 ${Number(over.dataset.row) > from ? 2 : -2}px 0 var(--t-accent)`;
+    };
+    const stop = (u: PointerEvent) => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', stop);
+      window.removeEventListener('pointercancel', stop);
+      if (over) over.style.boxShadow = '';
+      if (u.type === 'pointerup' && over && root.contains(over)) moveTrack(from, Number(over.dataset.row));
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', stop);
+    window.addEventListener('pointercancel', stop);
+  });
+
+  // ---- Changes to the list, all reversible ----
+  let undoState: { playlist: MusicTrackItem[]; path: string; at: number; playing: boolean } | null = null;
+  let undoTimer: number | undefined;
+  function hideUndo() { undoState = null; window.clearTimeout(undoTimer); $('#muUndoBar').style.display = 'none'; }
+  /** Call before the change. */
+  function keepForUndo(message: string) {
+    if (!playlist.length) return;
+    const a = getActiveAudio();
+    undoState = { playlist: [...playlist], path: playlist[currentIdx]?.path || '', at: a.src ? a.currentTime || 0 : resumeAt, playing: !a.paused };
+    $('#muUndoMsg').textContent = message;
+    $('#muUndoBar').style.display = 'flex';
+    window.clearTimeout(undoTimer);
+    undoTimer = window.setTimeout(hideUndo, 60_000);
+  }
+  function unloadDecks() {
+    playSeq++; // drops a track still being opened
+    loopA = null; loopB = null;
+    pausePlayback();
+    [deckA, deckB].forEach((d) => { d.removeAttribute('src'); d.load(); });
+    miniOn = false;
+    emitMiniState(false);
+    $('#muCurTime').textContent = '00:00'; $('#muDurTime').textContent = '00:00';
+    $<HTMLInputElement>('#muSeek').value = '0';
+  }
+  function replaceList(items: MusicTrackItem[], index = -1, at = 0) {
+    playlist = items; currentIdx = index; resumeAt = at; listMax = LIST_SLICE;
+    shuffleDone = new Set(); shuffleBack = [];
+    scope = null;
+    resetPlan();
+    unloadDecks();
+    trackChanged();
+    renderTrackList();
+    syncPlayState();
+    saveSession();
+  }
+  $('#muUndoBtn').addEventListener('click', () => {
+    const u = undoState;
+    if (!u) return;
+    hideUndo();
+    const idx = u.playlist.findIndex((x) => x.path === u.path);
+    if (idx >= 0 && playlist[currentIdx]?.path === u.path) {
+      // Same track still loaded: only the list comes back, the music goes on.
+      playlist = u.playlist; currentIdx = idx; resetPlan(); renderTrackList(); saveSession();
+      return;
+    }
+    replaceList(u.playlist, idx, idx >= 0 ? u.at : 0);
+    if (u.playing && idx >= 0) playIndex(idx, false, u.at);
+  });
+  function moveTrack(from: number, to: number) {
+    if (from === to || to < 0 || to >= playlist.length || !playlist[from]) return;
+    hideUndo();
+    const r = moveItem(playlist, from, to, currentIdx);
+    playlist = r.list; currentIdx = r.current;
+    resetPlan(); renderTrackList(); saveSession();
+  }
+  function removeTrack(idx: number) {
+    const tr = playlist[idx];
+    if (!tr) return;
+    const was = !getActiveAudio().paused;
+    keepForUndo(`« ${info(tr.path, tr.name).title} » retirée.`);
+    if (idx !== currentIdx) {
+      playlist.splice(idx, 1);
+      if (idx < currentIdx) currentIdx--;
+      resetPlan(); renderTrackList(); saveSession();
+      return;
+    }
+    const rest = playlist.filter((_, i) => i !== idx);
+    replaceList(rest, rest.length ? Math.min(idx, rest.length - 1) : -1);
+    if (was && rest.length) playIndex(currentIdx, false);
+  }
+
+  // ---- Named playlists ----
+  let lists: NamedList[] = [];
+  let listName = '';
+  function renderLists() {
+    $('#muPlSel').innerHTML = `<option value="">${lists.length ? 'Mes listes…' : 'Aucune liste enregistrée'}</option>` + lists.map((l) => `<option value="${esc(l.id)}">${esc(l.name)} (${l.items.length})</option>`).join('');
+  }
+  renderLists();
+  playlistStore.list().then((l) => { lists = l; renderLists(); }).catch(() => {});
+  $('#muPlSel').addEventListener('change', (e) => {
+    const l = lists.find((x) => x.id === (e.target as HTMLSelectElement).value);
+    if (!l) return;
+    keepForUndo(`Liste « ${l.name} » ouverte à la place de l’ancienne.`);
+    listName = l.name;
+    replaceList(l.items.map((x) => ({ ...x })), l.items.length ? 0 : -1);
+    showToast(`Liste « ${l.name} » : ${l.items.length} piste(s).`);
+  });
+  $('#muPlSave').addEventListener('click', async () => {
+    if (!playlist.length) return showToast('La liste est vide.');
+    const name = (window.prompt('Nom de la liste :', listName) || '').trim().slice(0, 80);
+    if (!name) return;
+    if (lists.some((l) => l.name.toLowerCase() === name.toLowerCase()) && !(await window.confirm(`Remplacer la liste « ${name} » par la liste actuelle ?`))) return;
+    try { lists = await playlistStore.save(name, playlist); listName = name; renderLists(); showToast(`Liste « ${name} » enregistrée.`); }
+    catch (err) { showToast(`Liste non enregistrée : ${String(err)}`); }
+  });
+  $('#muPlDel').addEventListener('click', async () => {
+    const id = $<HTMLSelectElement>('#muPlSel').value;
+    const l = lists.find((x) => x.id === id);
+    if (!l) return showToast('Choisissez d’abord une liste enregistrée.');
+    if (!(await window.confirm(`Supprimer la liste « ${l.name} » ? Les fichiers de musique ne sont pas touchés.`))) return;
+    try { lists = await playlistStore.remove(id); renderLists(); showToast('Liste supprimée.'); }
+    catch (err) { showToast(`Suppression impossible : ${String(err)}`); }
+  });
+  $('#muView').addEventListener('change', (e) => { view = (e.target as HTMLSelectElement).value; openGroup = '\u0000'; renderTrackList(); saveSettings(); });
 
   // ---- Remembered list (main window only: a detached player has its own) ----
   const isMainWindow = !(window as any).__T365_LAUNCH__?.app;
@@ -634,13 +955,25 @@ export function mountMusicPlayer(
     }, 400);
   }
 
+  // The position has its own small entry: the whole list is not rewritten every few seconds.
+  let posSaved = 0;
+  function savePosition() {
+    const tr = playlist[currentIdx], a = getActiveAudio();
+    if (!isMainWindow || !tr || !a.src) return;
+    posSaved = Date.now();
+    rustApi.storeSet('music_position', { path: tr.path, at: a.currentTime || 0 }).catch(() => {});
+  }
+  window.addEventListener('pagehide', savePosition);
+
   if (isMainWindow) {
-    rustApi.storeGet<{ playlist?: MusicTrackItem[]; index?: number; at?: number } | null>('music_session', null).then((s) => {
+    rustApi.storeGet<{ playlist?: MusicTrackItem[]; index?: number; at?: number } | null>('music_session', null).then(async (s) => {
+      const pos = await rustApi.storeGet<{ path?: string; at?: number } | null>('music_position', null).catch(() => null);
       const items = Array.isArray(s?.playlist) ? s!.playlist.filter((t) => t && typeof t.path === 'string' && typeof t.name === 'string') : [];
       if (!items.length || playlist.length || playSeq) return; // the user was faster
       playlist = items;
       currentIdx = Number.isInteger(s!.index) && s!.index! >= 0 && s!.index! < items.length ? s!.index! : -1;
-      resumeAt = currentIdx >= 0 ? Number(s!.at) || 0 : 0;
+      resumeAt = currentIdx >= 0 ? Number(pos?.path === items[currentIdx].path ? pos!.at : s!.at) || 0 : 0;
+      trackChanged();
       renderTrackList();
       updateNowPlayingCard();
     }).catch(() => {});
@@ -655,6 +988,37 @@ export function mountMusicPlayer(
   let preloadReady = false;
   let shuffleDone = new Set<string>();
   let shuffleBack: string[] = [];
+
+  // Playing one artist or album: only these tracks follow each other.
+  let scope: string[] | null = null;
+  function setScope(idx: number[] | null) { scope = idx ? idx.map((i) => playlist[i].path) : null; resetPlan(); }
+  function order(): number[] {
+    if (!scope) return playlist.map((_, i) => i);
+    const at = new Map(playlist.map((x, i) => [x.path, i]));
+    const o = scope.map((x) => at.get(x) ?? -1).filter((i) => i >= 0);
+    if (o.includes(currentIdx)) return o;
+    scope = null;
+    return order();
+  }
+
+  const trackListeners = new Set<(path: string | null) => void>();
+  function trackChanged() {
+    const tr = playlist[currentIdx];
+    void lyrics.load(tr?.path || '', tr ? metaMap[tr.path] : undefined);
+    if (tr) void loadTrackDetails(tr.path);
+    trackListeners.forEach((cb) => { try { cb(tr?.path || null); } catch (err) { console.error(err); } });
+  }
+
+  /** File the engine can read: WMA is converted once, in the cache. */
+  async function playablePath(path: string): Promise<string> {
+    if (!NEEDS_COPY.test(path)) return path;
+    if (!(await rustApi.mediaFfmpegStatus().catch(() => null))) {
+      showToast('Ce format demande le moteur vidéo : téléchargement unique, connexion Internet nécessaire…');
+      await rustApi.mediaInstallFfmpeg();
+    }
+    showToast('Préparation du fichier WMA…');
+    return (await videoTools.playable(path)) || path;
+  }
 
   /** Forget the chosen next track: the list or the play order has changed. */
   function resetPlan() { plannedNext = null; preloadPath = null; preloadReady = false; }
@@ -704,7 +1068,9 @@ export function mountMusicPlayer(
     let url = '';
     if (!preloaded) {
       try {
-        url = await rustApi.mediaStreamUrl(tr.path);
+        const real = await playablePath(tr.path);
+        if (seq !== playSeq) return;
+        url = await rustApi.mediaStreamUrl(real);
       } catch (err) {
         if (seq === playSeq) { crossfadingNow = false; showToast(`Impossible d’ouvrir « ${tr.name} » : ${String(err)}`); }
         return;
@@ -714,6 +1080,9 @@ export function mountMusicPlayer(
 
     endFade();
     const previous = playlist[currentIdx];
+    // The list may have changed while the file was being prepared.
+    idx = playlist.indexOf(tr);
+    if (idx < 0) return;
     if (previous && previous !== tr && !goingBack) { shuffleBack.push(previous.path); if (shuffleBack.length > 500) shuffleBack.shift(); }
     shuffleDone.add(tr.path);
     currentIdx = idx;
@@ -735,6 +1104,7 @@ export function mountMusicPlayer(
     applyRate(deck);
     renderTrackList();
     updateNowPlayingCard();
+    trackChanged();
     saveSession();
 
     try {
@@ -766,8 +1136,10 @@ export function mountMusicPlayer(
     if (repeatMode === 'one' && !manual) return currentIdx;
     if (plannedNext !== null && plannedNext < playlist.length) return plannedNext;
     let n = -1;
-    if (shuffle && playlist.length > 1) {
-      const pool = (all: boolean) => playlist.map((_, i) => i).filter((i) => i !== currentIdx && (all || !shuffleDone.has(playlist[i].path)));
+    const seqIdx = order();
+    const here = seqIdx.indexOf(currentIdx);
+    if (shuffle && seqIdx.length > 1) {
+      const pool = (all: boolean) => seqIdx.filter((i) => i !== currentIdx && (all || !shuffleDone.has(playlist[i].path)));
       let left = pool(false);
       if (!left.length) {
         if (repeatMode === 'off' && !manual) return -1; // everything has been played once
@@ -775,8 +1147,8 @@ export function mountMusicPlayer(
         left = pool(true);
       }
       n = left[Math.floor(Math.random() * left.length)];
-    } else if (currentIdx + 1 < playlist.length) n = currentIdx + 1;
-    else if (repeatMode !== 'off') n = 0;
+    } else if (here + 1 < seqIdx.length) n = seqIdx[here + 1];
+    else if (repeatMode !== 'off') n = seqIdx[0];
     if (n >= 0) plannedNext = n;
     return n;
   }
@@ -784,7 +1156,7 @@ export function mountMusicPlayer(
   // Without a crossfade the next file is loaded ahead of time in the idle deck.
   async function preloadNext() {
     const nxt = nextIndex();
-    if (nxt < 0 || nxt === currentIdx) return;
+    if (nxt < 0 || nxt === currentIdx || NEEDS_COPY.test(playlist[nxt].path)) return;
     const path = playlist[nxt].path;
     const deck = getInactiveAudio();
     preloadPath = path;
@@ -799,7 +1171,7 @@ export function mountMusicPlayer(
   function onTrackError() {
     const tr = playlist[currentIdx];
     if (!tr) return;
-    showToast(`« ${tr.name} » ne peut pas être lu : fichier absent, abîmé ou format non pris en charge (WMA…). Essayez de l’ouvrir dans le Lecteur Vidéo.`);
+    showToast(`« ${tr.name} » ne peut pas être lu : fichier absent, abîmé ou format non pris en charge. Essayez de l’ouvrir dans le Lecteur Vidéo.`);
     failStreak++;
     syncPlayState();
     const nxt = failStreak < playlist.length && repeatMode !== 'one' ? nextIndex() : -1;
@@ -813,13 +1185,12 @@ export function mountMusicPlayer(
   function emitMiniState(active = true) {
     const tr = playlist[currentIdx];
     const a = getActiveAudio();
-    const meta = tr ? (metaMap[tr.path] || {}) : {};
     window.dispatchEvent(new CustomEvent('t365-nowplaying', {
       detail: {
         source: 'music',
         active: active && Boolean(tr && a.src),
-        title: tr ? (meta.title || tr.name.replace(/\.[^.]+$/, '')) : '',
-        cover: meta.coverDataUrl || '',
+        title: tr ? info(tr.path, tr.name).title : '',
+        cover: tr ? coverOf(tr.path) : '',
         playing: !a.paused,
         cur: a.currentTime || 0,
         dur: a.duration || 0
@@ -848,7 +1219,7 @@ export function mountMusicPlayer(
   function bindDeckEvents(deck: HTMLAudioElement, tag: 'A' | 'B') {
     deck.addEventListener('play', () => { startVisualizer(); if (activeDeck === tag) { miniOn = true; syncPlayState(); } });
     deck.addEventListener('playing', () => { if (activeDeck === tag) failStreak = 0; });
-    deck.addEventListener('pause', () => { if (activeDeck === tag) { syncPlayState(); saveSession(); } });
+    deck.addEventListener('pause', () => { if (activeDeck === tag) { syncPlayState(); saveSession(); savePosition(); } });
     deck.addEventListener('error', () => {
       if (activeDeck === tag) { if (deck.src) onTrackError(); }
       else preloadReady = false;
@@ -862,6 +1233,8 @@ export function mountMusicPlayer(
       if (d > 0) $<HTMLInputElement>('#muSeek').value = String(Math.round((t / d) * 1000));
       // pause() also fires this event: it must not bring a closed mini-player back.
       if (miniOn) emitMiniState(true);
+      lyrics.tick(t);
+      if (!deck.paused && Date.now() - posSaved > 10_000) savePosition();
       if (loopA !== null && loopB !== null) {
         if (t >= loopB) deck.currentTime = loopA;
         return; // a looped passage never runs into the next track
@@ -910,6 +1283,8 @@ export function mountMusicPlayer(
         if (audioFiles.length) {
           // The folder listing skips some formats (WMA): never play a neighbour instead.
           if (!audioFiles.some((x) => x.path === filePath)) audioFiles.push(toItem(filePath));
+          if (playlist.length > 1) keepForUndo('Liste remplacée par le dossier de ce fichier.');
+          scope = null;
           playlist = audioFiles.sort(byName);
           shuffleDone = new Set(); shuffleBack = [];
           currentIdx = -1;
@@ -929,6 +1304,8 @@ export function mountMusicPlayer(
     if (picked.length === 1) {
       await openAudioPath(picked[0]);
     } else {
+      if (playlist.length > 1) keepForUndo('Liste remplacée par les fichiers choisis.');
+      scope = null;
       playlist = picked.map(toItem);
       shuffleDone = new Set(); shuffleBack = [];
       currentIdx = -1;
@@ -941,17 +1318,19 @@ export function mountMusicPlayer(
     const dir = await rustApi.pickFolder();
     if (!dir) return;
     let files: MusicTrackItem[];
-    try { files = await rustApi.listFolderRename(dir, ''); }
-    catch (err) { return showToast(`Dossier illisible : ${String(err)}`); }
-    const audioFiles = files.filter((f) => AUDIO_EXTS.includes(f.ext.toLowerCase())).sort(byName);
-    if (!audioFiles.length) return showToast('Aucun fichier audio directement dans ce dossier (les sous-dossiers ne sont pas parcourus).');
+    try {
+      const found = await videoTools.scanFolder(dir, AUDIO_EXTS);
+      files = Array.isArray(found) ? found.map(toItem) : await rustApi.listFolderRename(dir, '');
+    } catch (err) { return showToast(`Dossier illisible : ${String(err)}`); }
+    const audioFiles = files.filter((f) => AUDIO_EXTS.includes(f.ext.toLowerCase())).sort((a, b) => a.path.localeCompare(b.path, 'fr', { numeric: true, sensitivity: 'base' }));
+    if (!audioFiles.length) return showToast('Aucun fichier audio dans ce dossier ni dans ses sous-dossiers.');
     const known = new Set(playlist.map((x) => x.path));
     const added = audioFiles.filter((f) => !known.has(f.path));
     playlist = playlist.concat(added);
     resetPlan();
     renderTrackList();
     saveSession();
-    showToast(added.length ? `${added.length} piste(s) ajoutée(s) (sous-dossiers non parcourus).` : 'Toutes les pistes de ce dossier sont déjà dans la liste.');
+    showToast(added.length ? `${added.length} piste(s) ajoutée(s), sous-dossiers compris.` : 'Toutes les pistes de ce dossier sont déjà dans la liste.');
     if (currentIdx < 0) await playIndex(0, false);
   });
 
@@ -971,7 +1350,8 @@ export function mountMusicPlayer(
       const i = playlist.findIndex((x) => x.path === back);
       if (i >= 0) { playIndex(i, crossfadeSec > 0, 0, true); return; }
     }
-    playIndex(currentIdx > 0 ? currentIdx - 1 : playlist.length - 1, crossfadeSec > 0, 0, true);
+    const o = order(), i = o.indexOf(currentIdx);
+    playIndex(i > 0 ? o[i - 1] : o[o.length - 1], crossfadeSec > 0, 0, true);
   });
   $('#muNextBtn').addEventListener('click', () => {
     const nxt = nextIndex(true);
@@ -986,19 +1366,20 @@ export function mountMusicPlayer(
     masterVolPct = Number((e.target as HTMLInputElement).value);
     $('#muVolLbl').textContent = `${masterVolPct}%`;
     applyDspSettings();
+    saveSettings();
   });
   $('#muShufBtn').addEventListener('click', () => {
     shuffle = !shuffle;
     shuffleDone = new Set(playlist[currentIdx] ? [playlist[currentIdx].path] : []);
     shuffleBack = [];
     resetPlan();
-    $('#muShufBtn').style.borderColor = shuffle ? '#38bdf8' : '';
+    showModes(); saveSettings();
     showToast(shuffle ? 'Lecture aléatoire activée.' : 'Lecture aléatoire désactivée.');
   });
   $('#muRepBtn').addEventListener('click', () => {
     repeatMode = repeatMode === 'all' ? 'one' : (repeatMode === 'one' ? 'off' : 'all');
     resetPlan();
-    $('#muRepBtn').textContent = repeatMode === 'all' ? '🔁 Tous' : (repeatMode === 'one' ? '🔂 1 piste' : '➡️ Off');
+    showModes(); saveSettings();
   });
   $('#muABBtn').addEventListener('click', () => {
     const t = getActiveAudio().currentTime;
@@ -1060,27 +1441,16 @@ export function mountMusicPlayer(
   });
   $('#muFavFilter').addEventListener('click', () => { onlyFavs = !onlyFavs; $('#muFavFilter').style.borderColor = onlyFavs ? '#ef4444' : ''; renderTrackList(); });
   $('#muClearPl').addEventListener('click', () => {
-    playSeq++; // drops a track still being opened
-    playlist = []; currentIdx = -1; resumeAt = 0; listMax = LIST_SLICE;
-    shuffleDone = new Set(); shuffleBack = [];
-    loopA = null; loopB = null;
-    resetPlan();
-    pausePlayback();
-    [deckA, deckB].forEach((d) => { d.removeAttribute('src'); d.load(); });
-    miniOn = false;
-    emitMiniState(false);
-    $('#muCurTime').textContent = '00:00'; $('#muDurTime').textContent = '00:00';
-    $<HTMLInputElement>('#muSeek').value = '0';
-    renderTrackList();
-    syncPlayState();
-    saveSession();
+    if (!playlist.length) return;
+    keepForUndo(`Liste vidée (${playlist.length} piste${playlist.length > 1 ? 's' : ''}).`);
+    replaceList([]);
   });
   $('#muSpinChk').addEventListener('change', (e) => { vinylSpin = (e.target as HTMLInputElement).checked; updateNowPlayingCard(); });
-  $('#muId3Btn').addEventListener('click', () => openInToolbox('exif'));
+  $('#muId3Btn').addEventListener('click', () => openInToolbox('exif', playlist[currentIdx]?.path));
 
   // Visualizer tabs
   root.querySelectorAll<HTMLButtonElement>('[data-viz]').forEach((b) => {
-    b.addEventListener('click', () => { vizMode = (b.dataset.viz || 'spectrum') as any; });
+    b.addEventListener('click', () => { vizMode = (b.dataset.viz || 'spectrum') as any; saveSettings(); });
   });
 
   // Right rack tabs
@@ -1088,7 +1458,7 @@ export function mountMusicPlayer(
     b.addEventListener('click', () => {
       const t = b.dataset.mtab || 'eq';
       root.querySelectorAll('.ps-tab[data-mtab]').forEach((x) => x.classList.toggle('active', x === b));
-      (['eq', 'trans', 'dsp'] as const).forEach((p) => { $(`#muPane-${p}`).style.display = p === t ? 'flex' : 'none'; });
+      (['eq', 'trans', 'dsp', 'lyrics'] as const).forEach((p) => { $(`#muPane-${p}`).style.display = p === t ? 'flex' : 'none'; });
     });
   });
 
@@ -1109,6 +1479,7 @@ export function mountMusicPlayer(
     if (!p) return;
     eqGains = [...p.gains];
     syncEqSliders();
+    saveSettings();
   });
   root.querySelectorAll<HTMLInputElement>('[data-meq]').forEach((inp) => {
     inp.addEventListener('input', () => {
@@ -1116,12 +1487,14 @@ export function mountMusicPlayer(
       eqGains[i] = Number(inp.value);
       $(`#meqV${i}`).textContent = fmtDb(eqGains[i]);
       applyDspSettings();
+      saveSettings();
     });
   });
   $('#muPreamp').addEventListener('input', (e) => {
     preampDb = Number((e.target as HTMLInputElement).value);
     $('#muPreampV').textContent = fmtDb(preampDb);
     applyDspSettings();
+    saveSettings();
   });
   $('#muEqReset').addEventListener('click', () => {
     eqGains = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -1130,6 +1503,7 @@ export function mountMusicPlayer(
     $('#muPreampV').textContent = '0.0 dB';
     $<HTMLSelectElement>('#muEqPreset').value = 'flat';
     syncEqSliders();
+    saveSettings();
   });
 
   // Transitions & Crossfade wiring
@@ -1137,8 +1511,9 @@ export function mountMusicPlayer(
     crossfadeSec = Number((e.target as HTMLInputElement).value);
     resetPlan();
     $('#muXfLbl').textContent = crossfadeSec === 0 ? '0 s (direct)' : `${crossfadeSec} s`;
+    saveSettings();
   });
-  $('#muXfCurve').addEventListener('change', (e) => { transitionCurve = (e.target as HTMLSelectElement).value as any; });
+  $('#muXfCurve').addEventListener('change', (e) => { transitionCurve = (e.target as HTMLSelectElement).value as any; saveSettings(); });
   $('#muTestFadeBtn').addEventListener('click', () => {
     if (playlist.length < 2) return showToast('Chargez au moins 2 pistes pour tester la transition.');
     if (crossfadeSec > 0 && getActiveAudio().paused) return showToast('Lancez d’abord la lecture : le fondu mélange la piste en cours et la suivante.');
@@ -1152,11 +1527,13 @@ export function mountMusicPlayer(
     balanceVal = Number((e.target as HTMLInputElement).value);
     $('#muBalLbl').textContent = balanceVal === 0 ? 'Centre' : (balanceVal < 0 ? `Gauche ${Math.abs(balanceVal)}%` : `Droite ${balanceVal}%`);
     applyDspSettings();
+    saveSettings();
   });
   $('#muRev').addEventListener('input', (e) => {
     reverbMix = Number((e.target as HTMLInputElement).value);
     $('#muRevLbl').textContent = String(reverbMix);
     applyDspSettings();
+    saveSettings();
   });
   $('#muSpd').addEventListener('input', (e) => {
     playbackSpeed = Number((e.target as HTMLInputElement).value) / 100;
@@ -1164,7 +1541,7 @@ export function mountMusicPlayer(
     applyDspSettings();
   });
   $('#muPitchChk').addEventListener('change', (e) => { preservePitch = (e.target as HTMLInputElement).checked; applyDspSettings(); });
-  $('#muCompChk').addEventListener('change', (e) => { compressorOn = (e.target as HTMLInputElement).checked; applyDspSettings(); });
+  $('#muCompChk').addEventListener('change', (e) => { compressorOn = (e.target as HTMLInputElement).checked; applyDspSettings(); saveSettings(); });
   $('#muDspReset').addEventListener('click', () => {
     balanceVal = 0; reverbMix = 0; playbackSpeed = 1; preservePitch = true; compressorOn = false;
     $<HTMLInputElement>('#muBal').value = '0'; $('#muBalLbl').textContent = 'Centre';
@@ -1173,6 +1550,7 @@ export function mountMusicPlayer(
     $<HTMLInputElement>('#muPitchChk').checked = true;
     $<HTMLInputElement>('#muCompChk').checked = false;
     applyDspSettings();
+    saveSettings();
   });
 
   // Purist Bypass toggle
@@ -1210,5 +1588,27 @@ export function mountMusicPlayer(
     }, mins * 60 * 1000 - FADE_SEC * 1000);
   });
 
-  return { openAudioPath };
+  void loadSettings();
+
+  const practice: MusicPractice = {
+    audio: getActiveAudio,
+    context: () => { initAudioGraph(); return audioCtx; },
+    source: () => { initAudioGraph(); return activeDeck === 'A' ? srcA : srcB; },
+    bus: () => { initAudioGraph(); return preampNode; },
+    current: () => { const tr = playlist[currentIdx]; if (!tr) return null; const it = info(tr.path, tr.name); return { path: tr.path, title: it.title, artist: it.artist }; },
+    play: () => { if (getActiveAudio().paused) $('#muPlayBtn').click(); },
+    pause: pausePlayback,
+    seek: seekTo,
+    speed: () => playbackSpeed,
+    setSpeed: (v, keepPitch = preservePitch) => {
+      playbackSpeed = Math.max(0.25, Math.min(4, v));
+      preservePitch = keepPitch;
+      $<HTMLInputElement>('#muSpd').value = String(Math.round(playbackSpeed * 100));
+      $('#muSpdLbl').textContent = `${playbackSpeed.toFixed(2)}×`;
+      $<HTMLInputElement>('#muPitchChk').checked = keepPitch;
+      applyDspSettings();
+    },
+    onTrackChange: (cb) => { trackListeners.add(cb); return () => { trackListeners.delete(cb); }; }
+  };
+  return { openAudioPath, practice };
 }

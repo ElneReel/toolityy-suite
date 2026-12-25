@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Toolityy Drop</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 18px; min-height: 100vh; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0b1120; color: #f8fafc; }
+    .wrap { max-width: 540px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+    .card { background: #111827; border: 1px solid #2b3648; border-radius: 16px; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+    h1 { margin: 0; font-size: 1.2rem; }
+    h2 { margin: 0; font-size: 1rem; color: #e2e8f0; }
+    .btn { display: inline-flex; align-items: center; justify-content: center; padding: 12px 16px; border-radius: 12px; border: none; font: inherit; font-weight: 700; cursor: pointer; text-decoration: none; background: #2563eb; color: #fff; }
+    .btn:disabled { opacity: .5; }
+    .soft { background: #1e293b; border: 1px solid #3b4a61; }
+    textarea, input[type=text] { width: 100%; border-radius: 12px; padding: 10px 12px; background: #0f172a; color: #f8fafc; border: 1px solid #334155; font: inherit; }
+    textarea { min-height: 92px; }
+    #pin { font-size: 1.5rem; text-align: center; letter-spacing: 6px; }
+    .row { padding: 10px 12px; border-radius: 11px; background: #0f172a; border: 1px solid #1e293b; }
+    .file { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .name { font-weight: 700; overflow: hidden; text-overflow: ellipsis; }
+    .muted { color: #a3b1c6; font-size: .84rem; }
+    .bad { color: #fca5a5; }
+    .ok { color: #6ee7b7; }
+    progress { width: 100%; height: 8px; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card"><h1>Toolityy Drop</h1><div class="muted">Échange direct avec l’ordinateur, sur votre Wi-Fi.</div></div>
+
+    <form class="card" id="login" hidden>
+      <h2>Code à 6 chiffres</h2>
+      <div class="muted">Il est affiché sur l’ordinateur.</div>
+      <input type="text" id="pin" inputmode="numeric" maxlength="6" autocomplete="off" aria-label="Code à 6 chiffres" />
+      <button class="btn" type="submit">Se connecter</button>
+      <div id="loginSt" class="bad" role="alert"></div>
+    </form>
+
+    <div id="main" class="wrap" style="width:100%;" hidden>
+      <div class="card">
+        <h2>Envoyer vers l’ordinateur</h2>
+        <input type="file" id="up" multiple hidden />
+        <button type="button" class="btn" id="pick">Choisir des fichiers</button>
+        <div class="muted">Gardez cette page ouverte pendant l’envoi.</div>
+        <div id="sent" style="display:flex;flex-direction:column;gap:8px;"></div>
+      </div>
+      <div class="card">
+        <h2>Fichiers de l’ordinateur</h2>
+        <div id="files" class="muted" style="display:flex;flex-direction:column;gap:8px;">Chargement…</div>
+      </div>
+      <div class="card">
+        <h2>Note ou lien</h2>
+        <textarea id="note" aria-label="Note ou lien" placeholder="Écrivez ou collez un texte…"></textarea>
+        <div style="display:flex;gap:8px;">
+          <button type="button" class="btn" id="sendNote" style="flex:1;">Envoyer vers le PC</button>
+          <button type="button" class="btn soft" id="copyNote">Copier</button>
+        </div>
+        <div id="noteSt" class="muted" role="status"></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text) e.textContent = text; return e; };
+    const LOST = 'Connexion perdue. Vérifiez le Wi-Fi et que Toolityy Drop est toujours activé sur l’ordinateur.';
+    let noteDirty = false, timer = 0, shown = '';
+
+    function fmt(b) {
+      const u = ['o', 'Ko', 'Mo', 'Go', 'To']; let i = 0;
+      while (b >= 1024 && i < 4) { b /= 1024; i++; }
+      return b.toFixed(i ? 1 : 0).replace('.', ',') + ' ' + u[i];
+    }
+    async function errorOf(res) { try { return (await res.json()).error; } catch { return LOST; } }
+
+    function open(on) {
+      $('main').hidden = !on; $('login').hidden = on;
+      clearInterval(timer);
+      if (on) { refresh(); timer = setInterval(refresh, 2500); }
+    }
+    async function login(pin) {
+      try {
+        const res = await fetch('/api/login', { method: 'POST', body: pin });
+        if (res.ok) return open(true);
+        $('loginSt').textContent = await errorOf(res);
+      } catch { $('loginSt').textContent = LOST; }
+      open(false);
+    }
+    $('login').addEventListener('submit', (e) => { e.preventDefault(); login($('pin').value.trim()); });
+
+    // The code of the QR stays after "#": it is never sent in an address, nor kept in the history.
+    const code = new URLSearchParams(location.hash.slice(1)).get('pin');
+    if (location.hash) history.replaceState(null, '', '/');
+    if (code) login(code);
+    else fetch('/api/state').then((r) => open(r.ok), () => open(false));
+
+    $('pick').addEventListener('click', () => $('up').click());
+    $('up').addEventListener('change', async () => {
+      const list = Array.from($('up').files || []);
+      if (!list.length) return;
+      $('pick').disabled = true;
+      const rows = list.map((f) => {
+        const row = el('div', 'row'), bar = el('progress'), st = el('div', 'muted', 'En attente');
+        bar.max = 1; bar.value = 0;
+        row.append(el('div', 'name', f.name), bar, st);
+        $('sent').prepend(row);
+        return { bar, st };
+      });
+      for (let i = 0; i < list.length; i++) {
+        const { bar, st } = rows[i];
+        const err = await send(list[i], (done) => { bar.value = list[i].size ? done / list[i].size : 1; st.textContent = fmt(done) + ' sur ' + fmt(list[i].size); });
+        bar.hidden = true;
+        st.className = err ? 'bad' : 'ok';
+        st.textContent = err || 'Reçu sur l’ordinateur (' + fmt(list[i].size) + ')';
+      }
+      $('up').value = '';
+      $('pick').disabled = false;
+    });
+    /** Gives the reason of a failure, or an empty text. */
+    async function send(f, onProgress) {
+      try {
+        // Asked first: a refusal in the middle of a big file would hide its reason.
+        const room = await fetch('/api/room?size=' + f.size);
+        if (!room.ok) return await errorOf(room);
+      } catch { return LOST; }
+      return new Promise((done) => {
+        const x = new XMLHttpRequest();
+        x.open('POST', '/upload?name=' + encodeURIComponent(f.name));
+        x.upload.onprogress = (e) => onProgress(e.loaded);
+        x.onload = () => { let r = {}; try { r = JSON.parse(x.responseText); } catch {} done(x.status === 200 ? '' : r.error || 'Refusé par l’ordinateur.'); };
+        x.onerror = x.onabort = () => done(LOST);
+        x.send(f);
+      });
+    }
+
+    $('note').addEventListener('input', () => { noteDirty = true; });
+    $('sendNote').addEventListener('click', async () => {
+      try {
+        const res = await fetch('/api/note', { method: 'POST', body: $('note').value });
+        if (res.ok) noteDirty = false;
+        $('noteSt').textContent = res.ok ? 'Texte envoyé.' : await errorOf(res);
+      } catch { $('noteSt').textContent = LOST; }
+    });
+    $('copyNote').addEventListener('click', async () => {
+      const t = $('note');
+      let ok = false;
+      // Without HTTPS, phones only allow the older way.
+      if (navigator.clipboard && window.isSecureContext) ok = await navigator.clipboard.writeText(t.value).then(() => true, () => false);
+      if (!ok) { t.focus(); t.setSelectionRange(0, t.value.length); try { ok = document.execCommand('copy'); } catch {} }
+      $('noteSt').textContent = ok ? 'Copié.' : 'Le texte est sélectionné : appuyez longuement dessus, puis « Copier ».';
+    });
+
+    async function refresh() {
+      let st;
+      try {
+        const res = await fetch('/api/state');
+        if (res.status === 401) return open(false);
+        if (!res.ok) return;
+        st = await res.json();
+      } catch { return; }
+      if (!noteDirty && document.activeElement !== $('note') && $('note').value !== st.sharedNote) $('note').value = st.sharedNote;
+      const key = JSON.stringify(st.sharedFiles);
+      if (key === shown) return;
+      shown = key;
+      $('files').textContent = st.sharedFiles.length ? '' : 'Aucun fichier partagé pour l’instant.';
+      for (const f of st.sharedFiles) {
+        const row = el('div', 'row file'), left = el('div'), a = el('a', 'btn', 'Enregistrer');
+        left.style.minWidth = '0';
+        left.append(el('div', 'name', f.name), el('div', 'muted', fmt(f.size)));
+        a.href = '/download/' + f.id;
+        row.append(left, a);
+        $('files').append(row);
+      }
+    }
+  </script>
+</body>
+</html>

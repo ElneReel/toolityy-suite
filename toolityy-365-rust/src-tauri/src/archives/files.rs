@@ -1,5 +1,6 @@
 //! The folder side of the explorer: list, search, copy, move, delete, open, preview.
 
+use super::undo::Step;
 use super::*;
 
 // ---------------------------------------------------------------------------
@@ -105,13 +106,21 @@ fn is_hidden(_name: &str, _m: &std::fs::Metadata) -> bool {
     _name.starts_with('.')
 }
 
+/// Only on the Internet: reading it would download it.
+fn is_online(_m: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    return attributes(_m) & (0x1000 | 0x40000 | 0x40_0000) != 0; // OFFLINE, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS
+    #[cfg(not(windows))]
+    false
+}
+
 fn row(path: &Path, m: &std::fs::Metadata) -> Value {
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string_lossy().to_string());
     let link = m.is_symlink();
     // A link to a folder opens like a folder.
     let target = if link { path.metadata().ok() } else { None };
     let t = target.as_ref().unwrap_or(m);
-    json!({ "name": name, "path": path.to_string_lossy(), "dir": t.is_dir(), "size": if t.is_dir() { 0 } else { t.len() }, "mtime": ms(t.modified()), "hidden": is_hidden(&name, m), "link": link })
+    json!({ "name": name, "path": path.to_string_lossy(), "dir": t.is_dir(), "size": if t.is_dir() { 0 } else { t.len() }, "mtime": ms(t.modified()), "hidden": is_hidden(&name, m), "link": link, "online": is_online(m) })
 }
 
 pub fn places() -> Value {
@@ -185,10 +194,38 @@ fn plain(s: &str) -> String {
     }).collect()
 }
 
-pub fn search(path: &str, query: &str, hidden: bool, ctx: &Arc<Ctx>) -> Res<Value> {
+/// Narrows a search. Folders are left out as soon as one of these is given.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Filter {
+    /// Endings, without the dot.
+    exts: Vec<String>,
+    min: Option<u64>,
+    max: Option<u64>,
+    /// Milliseconds since 1970.
+    after: Option<i64>,
+}
+
+impl Filter {
+    fn is_empty(&self) -> bool {
+        self.exts.is_empty() && self.min.is_none() && self.max.is_none() && self.after.is_none()
+    }
+
+    fn accepts(&self, path: &Path, m: &std::fs::Metadata) -> bool {
+        let ext = || path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+        self.is_empty()
+            || m.is_file()
+                && (self.exts.is_empty() || self.exts.contains(&ext()))
+                && self.min.is_none_or(|n| m.len() >= n)
+                && self.max.is_none_or(|n| m.len() <= n)
+                && self.after.is_none_or(|t| ms(m.modified()).is_some_and(|x| x >= t))
+    }
+}
+
+pub fn search(path: &str, query: &str, hidden: bool, filter: &Filter, ctx: &Arc<Ctx>) -> Res<Value> {
     const MAX: usize = 2000;
     let words: Vec<String> = plain(query).split_whitespace().map(String::from).collect();
-    if words.is_empty() {
+    if words.is_empty() && filter.is_empty() {
         return msg("Tapez un mot à chercher.");
     }
     let mut rows = Vec::new();
@@ -199,7 +236,9 @@ pub fn search(path: &str, query: &str, hidden: bool, ctx: &Arc<Ctx>) -> Res<Valu
         let name = plain(&e.file_name().to_string_lossy());
         if words.iter().all(|w| name.contains(w.as_str())) {
             if let Ok(m) = e.path().symlink_metadata() {
-                rows.push(row(e.path(), &m));
+                if filter.accepts(e.path(), &m) {
+                    rows.push(row(e.path(), &m));
+                }
             }
             if rows.len() >= MAX {
                 return Ok(json!({ "entries": rows, "more": true }));
@@ -261,6 +300,7 @@ fn check_name(name: &str) -> Result<&str, String> {
 pub fn mkdir(path: &str, name: &str) -> Result<String, String> {
     let p = Path::new(path).join(check_name(name)?);
     std::fs::create_dir(&p).map_err(|e| format!("« {} » : {}", name.trim(), io_text(&e)))?;
+    undo::remember("nouveau dossier", vec![Step::Dir(p.clone())], 0);
     Ok(p.to_string_lossy().to_string())
 }
 
@@ -277,6 +317,7 @@ pub fn rename(path: &str, name: &str) -> Result<String, String> {
     } else {
         publish(old, &new, false)
     }.map_err(|e| format!("« {name} » : {}", io_text(&e)))?;
+    undo::remember("nouveau nom", vec![Step::Moved { from: old.into(), to: new.clone() }], 0);
     Ok(new.to_string_lossy().to_string())
 }
 
@@ -332,6 +373,31 @@ pub fn delete(paths: &[String], permanent: bool) -> Result<Value, String> {
     Ok(json!({ "deleted": deleted, "noBin": no_bin, "errors": errors }))
 }
 
+/// Only the recycle bin: refuses where there is none.
+pub fn to_bin(path: &Path) -> Result<(), String> {
+    if !may_delete(path) {
+        return Err("refusé".into());
+    }
+    if !has_bin(path) {
+        return Err("ce disque n’a pas de corbeille, supprimez-le vous-même".into());
+    }
+    trash::delete(path).map_err(|e| trash_text(&e))
+}
+
+/// Moves without ever replacing, also to another disk. A folder of another disk was moved file by file.
+pub fn move_back(from: &Path, to: &Path, ctx: &Ctx) -> io::Result<()> {
+    match publish(from, to, false) {
+        Err(e) if e.kind() == io::ErrorKind::CrossesDevices && from.is_file() => {
+            let part = part_name(to.parent().unwrap_or(Path::new("")));
+            copy_file(from, &part, ctx).and_then(|_| publish(&part, to, false)).inspect_err(|_| {
+                let _ = std::fs::remove_file(&part);
+            })?;
+            std::fs::remove_file(from)
+        }
+        r => r,
+    }
+}
+
 /// The bin is off, full, or the item is too big for it.
 fn refused_by_bin(_e: &trash::Error) -> bool {
     #[cfg(windows)]
@@ -361,10 +427,20 @@ struct Mover<'a> {
     ctx: &'a Arc<Ctx>,
     conflicts: Conflicts,
     report: Report,
+    /// To take everything back.
+    steps: Vec<Step>,
+    replaced: u64,
 }
 
 /// Copies or moves into a folder. Nothing is erased from the source before its copy is complete.
 pub fn transfer(files: &[String], dest: &str, cut: bool, ctx: &Arc<Ctx>) -> Res<Report> {
+    let (r, steps, replaced) = transfer_steps(files, dest, cut, ctx)?;
+    undo::remember(if cut { "déplacement" } else { "copie" }, steps, replaced);
+    r
+}
+
+/// Also says what was done, even when it was stopped on the way.
+pub fn transfer_steps(files: &[String], dest: &str, cut: bool, ctx: &Arc<Ctx>) -> Res<(Res<Report>, Vec<Step>, u64)> {
     let dest = PathBuf::from(dest);
     if !dest.is_absolute() || !dest.is_dir() {
         return msg("Ce dossier n’existe pas.");
@@ -378,31 +454,36 @@ pub fn transfer(files: &[String], dest: &str, cut: bool, ctx: &Arc<Ctx>) -> Res<
         }
     }
     ctx.set_total(total);
-    let mut m = Mover { cut, ctx, conflicts: Conflicts::default(), report: Report { dest: dest.to_string_lossy().to_string(), ..Default::default() } };
-    for f in files {
-        let from = Path::new(f);
-        let Some(name) = from.file_name() else {
-            m.report.error(format!("{f} : un disque entier ne peut pas être copié ainsi"));
-            continue;
-        };
-        let real_from = from.parent().and_then(|p| p.canonicalize().ok()).map(|p| p.join(name));
-        let is_dir = from.symlink_metadata().map(|x| x.is_dir()).unwrap_or(false);
-        if is_dir && real_from.as_ref().map(|p| real.starts_with(p)).unwrap_or(false) {
-            m.report.error(format!("{f} : un dossier ne peut pas aller dans lui-même"));
-            continue;
-        }
-        let to = dest.join(name);
-        // Pasting in the same folder: a copy gets a new name, a move changes nothing.
-        if real_from == Some(real.join(name)) {
-            if cut { m.report.skipped += 1 } else { m.item(from, &free_name(&to))?; }
-            continue;
-        }
-        m.item(from, &to)?;
-    }
-    Ok(m.report)
+    let mut m = Mover { cut, ctx, conflicts: Conflicts::default(), report: Report { dest: dest.to_string_lossy().to_string(), ..Default::default() }, steps: Vec::new(), replaced: 0 };
+    let r = m.all(files, &dest, &real);
+    Ok((r.map(|_| m.report), m.steps, m.replaced))
 }
 
 impl Mover<'_> {
+    fn all(&mut self, files: &[String], dest: &Path, real: &Path) -> Res<()> {
+        for f in files {
+            let from = Path::new(f);
+            let Some(name) = from.file_name() else {
+                self.report.error(format!("{f} : un disque entier ne peut pas être copié ainsi"));
+                continue;
+            };
+            let real_from = from.parent().and_then(|p| p.canonicalize().ok()).map(|p| p.join(name));
+            let is_dir = from.symlink_metadata().map(|x| x.is_dir()).unwrap_or(false);
+            if is_dir && real_from.as_ref().map(|p| real.starts_with(p)).unwrap_or(false) {
+                self.report.error(format!("{f} : un dossier ne peut pas aller dans lui-même"));
+                continue;
+            }
+            let to = dest.join(name);
+            // Pasting in the same folder: a copy gets a new name, a move changes nothing.
+            if real_from == Some(real.join(name)) {
+                if self.cut { self.report.skipped += 1 } else { self.item(from, &free_name(&to))?; }
+                continue;
+            }
+            self.item(from, &to)?;
+        }
+        Ok(())
+    }
+
     fn error(&mut self, p: &Path, e: &io::Error) {
         self.report.error(format!("{} : {}", p.display(), io_text(e)));
     }
@@ -427,6 +508,7 @@ impl Mover<'_> {
             match publish(from, &to, replace) {
                 Ok(()) => {
                     self.report.done += 1;
+                    if replace { self.replaced += 1 } else { self.steps.push(Step::Moved { from: from.into(), to }) }
                     return Ok(());
                 }
                 Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {}
@@ -448,6 +530,7 @@ impl Mover<'_> {
             if let Err(e) = std::fs::create_dir(&to) {
                 return Ok(self.error(&to, &e));
             }
+            self.steps.push(Step::Dir(to.clone()));
         }
         let list = match std::fs::read_dir(from) {
             Ok(l) => l,
@@ -477,12 +560,15 @@ impl Mover<'_> {
             }
             return Ok(self.error(from, &e));
         }
+        let mut moved = self.cut;
         if self.cut {
             if let Err(e) = std::fs::remove_file(from) {
+                moved = false;
                 self.report.error(format!("{} : copié, mais l’original n’a pas pu être retiré ({})", from.display(), io_text(&e)));
             }
         }
         self.report.done += 1;
+        if replace { self.replaced += 1 } else if moved { self.steps.push(Step::Moved { from: from.into(), to: to.into() }) } else { self.steps.extend(Step::file(to)) }
         Ok(())
     }
 }
@@ -698,8 +784,11 @@ mod tests {
         let r = resolve(&s(&a.join("dans").join("b.txt"))).unwrap();
         assert_eq!((r["kind"].as_str(), r["inner"].as_str()), (Some("file"), Some("dans/b.txt")));
         assert!(resolve(&s(&t.0.join("absent"))).is_err() && resolve("abc").is_err());
-        let r = search(&s(&t.0), "MER ete", false, &ctx(vec![])).unwrap();
+        let r = search(&s(&t.0), "MER ete", false, &Filter::default(), &ctx(vec![])).unwrap();
         assert_eq!(r["entries"][0]["name"], "Été à la mer.txt");
+        let found = |f: Value| search(&s(&t.0), "", false, &serde_json::from_value(f).unwrap(), &ctx(vec![])).map(|r| r["entries"].as_array().unwrap().len());
+        assert_eq!((found(json!({ "min": 2 })), found(json!({ "exts": ["txt"] })), found(json!({ "exts": ["png"] }))), (Ok(1), Ok(2), Ok(0)));
+        assert_eq!((found(json!({ "after": 1 })), found(json!({ "after": 9e15 as i64 })), found(json!({})).is_err()), (Ok(2), Ok(0), true));
         let r = properties(&[s(&t.0.join("d"))], &ctx(vec![])).unwrap();
         assert_eq!((r["size"].as_u64(), r["files"].as_u64(), r["folders"].as_u64()), (Some(6), Some(2), Some(1)));
         assert!(places().as_array().unwrap().iter().any(|p| p["drive"] == true));

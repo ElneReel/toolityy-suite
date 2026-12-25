@@ -1,21 +1,43 @@
 mod archives;
+mod backup;
 mod calc_engine;
+mod clip_history;
+mod calc_functions;
+mod calendar_sync;
 mod crypto_fs;
+mod desktop_notify;
 mod dlna_server;
 mod elevated;
 mod file_recovery;
+mod folder_backup;
 mod font_manager;
 mod mail_engine;
+mod mail_queue;
 mod media_server;
+mod music_tags;
 mod ooxml_engine;
 mod os_defaults;
 mod pc_care;
+mod pdf_sign;
+mod heic;
+mod photo_align;
 mod photo_engine;
+mod photo_merge;
 mod quick_drop;
+mod screen_record;
+mod sheet_refs;
 mod store;
 mod system_image;
+mod totp;
 mod updater;
+mod versions;
+mod win_identity;
+mod video_tools;
 mod wintools;
+mod xlsx_extras;
+mod xlsx_package;
+mod xlsx_save;
+mod xlsx_structure;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::Serialize;
@@ -82,16 +104,18 @@ fn sys_show_in_folder(file_path: String) -> bool {
 #[tauri::command]
 async fn sys_trash_item(file_path: String) -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        trash::delete(&file_path).map_err(|e| e.to_string())?;
-        Ok(true)
+        match crypto_fs::trash_or_refuse(&file_path, false)? {
+            crypto_fs::Trashed::Done => Ok(true),
+            crypto_fs::Trashed::NoBin => Err("SANS_CORBEILLE : ce disque n’a pas de Corbeille (clé USB, réseau) ou le fichier est trop gros pour elle. Rien n’a été supprimé.".to_string()),
+        }
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-async fn fs_trash_duplicates(groups: Vec<crypto_fs::DupCleanGroup>) -> Result<crypto_fs::TrashReport, String> {
-    tauri::async_runtime::spawn_blocking(move || crypto_fs::trash_duplicates(groups))
+async fn fs_trash_duplicates(groups: Vec<crypto_fs::DupCleanGroup>, permanent: Option<bool>) -> Result<crypto_fs::TrashReport, String> {
+    tauri::async_runtime::spawn_blocking(move || crypto_fs::trash_duplicates(groups, permanent.unwrap_or(false)))
         .await
         .map_err(|e| e.to_string())
 }
@@ -130,6 +154,11 @@ async fn sys_monitor() -> crypto_fs::SystemMonitorDto {
             appdata_bytes: 0,
             appdata_files: 0,
         })
+}
+
+#[tauri::command]
+async fn sys_gpus() -> Result<Vec<crypto_fs::GpuDto>, String> {
+    tauri::async_runtime::spawn_blocking(crypto_fs::detect_gpus).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -264,6 +293,7 @@ async fn rust_calc_sheet(cells: HashMap<String, String>) -> calc_engine::CalcRes
     .unwrap_or_else(|_| calc_engine::CalcResponse {
         values: HashMap::new(),
         numeric: HashMap::new(),
+        dates: HashMap::new(),
         evaluated_count: 0,
         elapsed_us: 0,
     })
@@ -299,22 +329,40 @@ async fn rust_read_xlsx(file_path: String) -> Result<ooxml_engine::XlsxReadResul
         let meta_sz = fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
         let name = Path::new(&file_path).file_name().and_then(|s| s.to_str()).unwrap_or("sheet.xlsx");
         store::add_recent_file(&file_path, name, meta_sz);
-        ooxml_engine::read_xlsx_native(&file_path)
+        ooxml_engine::open_xlsx(&file_path)
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-async fn rust_write_xlsx(file_path: String, sheets: Vec<ooxml_engine::SheetData>) -> Result<u64, String> {
+async fn rust_write_xlsx(file_path: String, book: xlsx_save::SaveBook) -> Result<u64, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let sz = ooxml_engine::write_xlsx_native(&file_path, sheets)?;
+        let sz = xlsx_save::save(&file_path, &book)?;
         let name = Path::new(&file_path).file_name().and_then(|s| s.to_str()).unwrap_or("sheet.xlsx");
         store::add_recent_file(&file_path, name, sz);
         Ok(sz)
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// What saving the workbook would change besides its cells.
+#[tauri::command]
+async fn rust_check_xlsx(book: xlsx_save::SaveBook) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || xlsx_save::check(&book)).await.map_err(|e| e.to_string())?
+}
+
+/// Inserts, deletes or renames rows, columns and sheets.
+#[tauri::command]
+async fn rust_edit_xlsx(book: xlsx_save::SaveBook, change: xlsx_save::Edit) -> Result<xlsx_save::SaveBook, String> {
+    tauri::async_runtime::spawn_blocking(move || xlsx_save::edit(book, change)).await.map_err(|e| e.to_string())?
+}
+
+/// Forgets the old copies of opened workbooks, except the one of the draft.
+#[tauri::command]
+async fn rust_forget_xlsx(keep: String) {
+    let _ = tauri::async_runtime::spawn_blocking(move || xlsx_save::forget_originals(&keep)).await;
 }
 
 #[tauri::command]
@@ -441,43 +489,21 @@ async fn fs_execute_rename(operations: Vec<crypto_fs::RenameOp>) -> Result<Vec<c
 }
 
 #[tauri::command]
-fn fs_export_backup(file_path: String) -> Result<bool, String> {
-    // The backup is not encrypted: only the texts the user chose to keep go in.
-    let pinned: Vec<serde_json::Value> = store::read_store("clipboard", serde_json::json!([]))
-        .as_array()
-        .map(|l| l.iter().filter(|x| x["pinned"] == true).cloned().collect())
-        .unwrap_or_default();
-    let bundle = serde_json::json!({
-        "app": "Toolityy Suite",
-        "version": env!("CARGO_PKG_VERSION"),
-        "exportedAt": chrono::Utc::now().to_rfc3339(),
-        "calendar": store::read_json_value("calendar", serde_json::json!([])),
-        "contacts": store::read_json_value("contacts", serde_json::json!([])),
-        "notes": store::read_json_value("notes", serde_json::json!([])),
-        "tasks": store::read_json_value("tasks", serde_json::json!([])),
-        "settings": store::read_json_value("settings", serde_json::json!({})),
-        "mail_prefs": store::read_json_value("mail_prefs", serde_json::json!({})),
-        "clipboard": pinned
-    });
-    let txt = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
-    store::write_atomic(Path::new(&file_path), txt.as_bytes())?;
+async fn fs_export_backup(file_path: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || backup::export(&file_path)).await.map_err(|e| e.to_string())??;
     Ok(true)
 }
 
 #[tauri::command]
-fn fs_import_backup(file_path: String) -> Result<bool, String> {
-    let txt = fs::read_to_string(file_path).map_err(|e| e.to_string())?;
-    let val: serde_json::Value = serde_json::from_str(&txt).map_err(|e| e.to_string())?;
-    let app_tag = val.get("app").and_then(|v| v.as_str()).unwrap_or("");
-    if app_tag != "Toolityy Suite" && app_tag != "Toolityy 365" {
-        return Err("Fichier de sauvegarde Toolityy non reconnu.".into());
-    }
-    for k in ["calendar", "contacts", "notes", "tasks", "settings", "mail_prefs", "clipboard"] {
-        if let Some(v) = val.get(k) {
-            store::write_store(k, v)?;
-        }
-    }
-    Ok(true)
+async fn fs_check_backup(file_path: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || backup::check(&file_path)).await.map_err(|e| e.to_string())?
+}
+
+/// Returns the path of the copy of the previous data.
+#[tauri::command]
+async fn fs_import_backup(file_path: String) -> Result<String, String> {
+    let safe = tauri::async_runtime::spawn_blocking(move || backup::import(&file_path)).await.map_err(|e| e.to_string())??;
+    Ok(safe.to_string_lossy().to_string())
 }
 
 // =========================================================================
@@ -533,8 +559,8 @@ fn vault_has_pin() -> bool {
 }
 
 #[tauri::command]
-async fn vault_set_pin(pin: String) -> Result<bool, String> {
-    tauri::async_runtime::spawn_blocking(move || store::vault_set_pin(&pin))
+async fn vault_set_pin(pin: String, forgotten: Option<bool>, accept_risk: Option<bool>) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || store::vault_set_pin(&pin, forgotten.unwrap_or(false), accept_risk.unwrap_or(false)))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -967,8 +993,8 @@ fn lan_media_status() -> dlna_server::LanServerStatus {
 }
 
 #[tauri::command]
-async fn lan_media_start(folders: Vec<String>, port: u16, name: String) -> Result<dlna_server::LanServerStatus, String> {
-    tauri::async_runtime::spawn_blocking(move || dlna_server::start_server(folders, port, name))
+async fn lan_media_start(folders: Vec<String>, port: u16, name: String, code: Option<String>, tv: Option<bool>) -> Result<dlna_server::LanServerStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || dlna_server::start_server(folders, port, name, code.unwrap_or_default(), tv.unwrap_or(true)))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -997,7 +1023,13 @@ fn fs_space_cancel() {
 
 #[tauri::command]
 async fn fs_shred_folder(folder_path: String) -> Result<crypto_fs::ShredReport, String> {
-    tauri::async_runtime::spawn_blocking(move || crypto_fs::shred_folder_secure(&folder_path))
+    tauri::async_runtime::spawn_blocking(move || {
+        let res = crypto_fs::shred_folder_secure(&folder_path);
+        if res.is_ok() {
+            versions::forget(Path::new(&folder_path));
+        }
+        res
+    })
         .await
         .map_err(|e| e.to_string())?
 }
@@ -1025,7 +1057,13 @@ async fn vault_import_csv(file_path: String) -> Result<store::VaultImportReport,
 
 #[tauri::command]
 async fn fs_shred_file(file_path: String) -> Result<bool, String> {
-    tauri::async_runtime::spawn_blocking(move || crypto_fs::shred_file_secure(&file_path))
+    tauri::async_runtime::spawn_blocking(move || {
+        let res = crypto_fs::shred_file_secure(&file_path);
+        if res.is_ok() {
+            versions::forget(Path::new(&file_path));
+        }
+        res
+    })
         .await
         .map_err(|e| e.to_string())?
 }
@@ -1097,9 +1135,10 @@ async fn video_export_ffmpeg(
     crf: u32,
     duration_sec: f64,
     cleanup_input: bool,
+    use_gpu: Option<bool>,
 ) -> Result<media_server::VideoExportStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        media_server::run_video_export_ffmpeg(input_path, output_path, format, width, height, fps, crf, duration_sec, cleanup_input)
+        media_server::run_video_export_ffmpeg(input_path, output_path, format, width, height, fps, crf, duration_sec, cleanup_input, use_gpu.unwrap_or(true))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1227,6 +1266,39 @@ async fn photo_batch_convert(
         .map_err(|e| e.to_string())
 }
 
+/// HEIC photo given by its content, as a JPEG: for the tools that receive files without their path.
+#[tauri::command]
+async fn photo_decode_heic(base64_data: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let img = heic::decode_bytes(B64.decode(base64_data).map_err(|e| e.to_string())?, 0)?;
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95).encode_image(&img.to_rgb8()).map_err(|e| e.to_string())?;
+        Ok(B64.encode(jpeg))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// HDR or panorama: one new file made from several photos.
+#[tauri::command]
+async fn photo_merge(
+    request: photo_merge::MergeRequest,
+    on_progress: tauri::ipc::Channel<photo_merge::MergeProgress>,
+) -> Result<photo_merge::MergeResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        photo_merge::run(request, &|pct, text| {
+            let _ = on_progress.send(photo_merge::MergeProgress { pct, text: text.to_string() });
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn photo_merge_cancel(job: String) {
+    photo_merge::cancel(&job);
+}
+
 #[tauri::command]
 fn photo_open_folder(dir_path: String) -> bool {
     os_defaults::open_folder_native(&dir_path)
@@ -1285,6 +1357,9 @@ pub fn run() {
 
     tauri::Builder::default()
         .setup(move |app| {
+            clip_history::start();
+            folder_backup::start();
+            mail_queue::start(app.handle().clone());
             #[cfg(target_os = "windows")]
             {
                 // Without its icon near the clock, a hidden window could not be reached.
@@ -1346,12 +1421,19 @@ pub fn run() {
             rust_write_docx,
             rust_read_xlsx,
             rust_write_xlsx,
+            rust_check_xlsx,
+            rust_edit_xlsx,
+            rust_forget_xlsx,
             rust_read_pptx,
             rust_write_pptx,
             docs_fetch_soutien_models,
             docs_get_cached_soutien_models,
             fs_read_direct,
             fs_write_base64,
+            versions::versions_list,
+            versions::versions_restore,
+            versions::versions_set_enabled,
+            versions::versions_clear,
             fs_get_recents,
             fs_list_siblings,
             fs_encrypt_file,
@@ -1362,6 +1444,7 @@ pub fn run() {
             fs_execute_rename,
             fs_export_backup,
             fs_import_backup,
+            fs_check_backup,
             store_get,
             store_set,
             vault_list,
@@ -1386,9 +1469,32 @@ pub fn run() {
             mail_toggle_flag,
             mail_set_seen,
             mail_open_eml,
+            mail_engine::mail_fetch_older,
+            mail_engine::mail_search,
+            mail_engine::mail_delete_many,
+            mail_engine::mail_move_many,
+            mail_engine::mail_flag_many,
+            mail_engine::mail_attachments_to_files,
+            mail_queue::mailq_add,
+            mail_queue::mailq_list,
+            mail_queue::mailq_hold,
+            mail_queue::mailq_reschedule,
+            mail_queue::mailq_remove,
+            desktop_notify::notify_show,
+            calendar_sync::cal_accounts,
+            calendar_sync::cal_account_add,
+            calendar_sync::cal_account_calendars,
+            calendar_sync::cal_account_remove,
+            calendar_sync::cal_feed_add,
+            calendar_sync::cal_feed_read,
+            calendar_sync::cal_list,
+            calendar_sync::cal_get,
+            calendar_sync::cal_put,
+            calendar_sync::cal_delete,
             fonts_list_catalog,
             fonts_load_cached,
             fonts_ensure,
+            font_manager::fonts_import,
             cloud_list_drives,
             cloud_list_dir,
             cloud_open_embedded,
@@ -1405,6 +1511,7 @@ pub fn run() {
             drop_set_files,
             drop_set_note,
             drop_open_inbox,
+            quick_drop::drop_set_inbox,
             updater_check,
             updater_download_and_run,
             updater_prepare,
@@ -1416,6 +1523,12 @@ pub fn run() {
             archives::arc_extract,
             archives::arc_test,
             archives::arc_create,
+            archives::arc_edit,
+            archives::exp_undo,
+            archives::exp_undo_label,
+            archives::clip::exp_clip_write,
+            archives::clip::exp_clip_read,
+            archives::clip::exp_open_with,
             archives::arc_open_entry,
             archives::arc_preview,
             archives::exp_transfer,
@@ -1444,13 +1557,56 @@ pub fn run() {
             video_generate_proxy,
             video_extract_peaks,
             video_detect_speech,
+            video_tools::video_gpu_detect,
+            video_tools::video_tool_run,
+            video_tools::video_tool_status,
+            video_tools::video_tool_cancel,
+            video_tools::media_tracks,
+            video_tools::media_extract_subtitle,
+            video_tools::media_live_start,
+            video_tools::music_playable,
+            screen_record::screen_rec_backend,
+            screen_record::screen_rec_begin,
+            screen_record::screen_rec_append,
+            screen_record::screen_rec_start_native,
+            screen_record::screen_rec_running,
+            screen_record::screen_rec_stop,
+            screen_record::screen_rec_pending,
+            screen_record::screen_rec_discard,
+            music_tags::music_read_tags,
+            music_tags::music_cover,
+            music_tags::music_lyrics,
+            music_tags::music_read_lyrics_file,
+            music_tags::music_scan_folder,
             photo_explorer_roots,
             photo_list_dir,
             photo_get_thumbnails,
             photo_encode_rgba_to_file,
             photo_batch_convert,
             photo_open_folder,
+            photo_decode_heic,
+            photo_merge,
+            photo_merge_cancel,
             vault_lock,
+            store::vault_touch,
+            store::vault_totp_codes,
+            store::vault_bin,
+            store::vault_restore,
+            store::vault_purge,
+            store::vault_change_pin,
+            totp::vault_read_qr,
+            sys_gpus,
+            clip_history::clip_state,
+            clip_history::clip_set_recording,
+            clip_history::clip_change,
+            folder_backup::backup_state,
+            folder_backup::backup_save_plan,
+            folder_backup::backup_delete_plan,
+            folder_backup::backup_run,
+            folder_backup::backup_cancel,
+            folder_backup::backup_points,
+            folder_backup::backup_browse,
+            folder_backup::backup_restore,
             care_analyze,
             care_clean,
             care_startup_list,
@@ -1460,9 +1616,14 @@ pub fn run() {
             care_registry_issues,
             care_registry_fix,
             image_preflight,
+            system_image::image_left_out,
             job_start,
             job_status,
             job_result,
+            pdf_sign::pdf_sign,
+            pdf_sign::pdf_sign_verify,
+            pdf_sign::pdf_sign_create_certificate,
+            pdf_sign::pdf_protect,
             job_cancel
         ])
         .build(tauri::generate_context!())
@@ -1476,6 +1637,7 @@ pub fn run() {
                 #[cfg(target_os = "windows")]
                 wintools::engine::shutdown();
                 archives::cleanup();
+                dlna_server::shutdown();
                 updater::install_on_exit();
             }
         });

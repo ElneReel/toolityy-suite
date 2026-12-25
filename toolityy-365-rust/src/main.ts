@@ -1,4 +1,14 @@
 import { blockRemoteContent, mailFrameCsp } from './utils/mailRemoteContent';
+import { calendarEvents, changeEvents, importIcsText, initCalendar, occurrenceTime, openEvent, reloadCalendar, renderCalendarView, showDay, todayOccurrences } from './apps/calendar';
+import { expandEvents, localIso } from './apps/calendarModel';
+import { createListStore, emailsOf, mountContacts, norm, phonesOf, storeIo, type Contact, type ContactsController } from './apps/contactsApp';
+import { mountNotesTasks, startTaskReminders, type Note, type NotesTasksController, type Task } from './apps/notesTasksApp';
+import { mountInvitation } from './apps/invitationCard';
+import { askTime, initMailQueue, mayQuitWithQueue, openOutbox, queueCount, queueNeedsAnswer, sendMail, type OldOutboxItem } from './apps/mailQueue';
+import { applyRules, catKey, checkInbox, isAuto, migrateCategories, moveCategories, type MailRule } from './apps/mailWatch';
+import { bindFileDrops } from './utils/fileDrops';
+import { makeDraggable } from './utils/pointerDrag';
+import { showUndoBar } from './utils/undoBar';
 import './styles/app.css';
 import { FileReadDto, isTauriRuntime, MailAccount, MailFolder, MailMessage, MailProvider, rustApi, UpdateCheckResult } from './api/tauriBridge';
 import { ensureDocumentFonts, populateFontSelect, preloadCachedFonts } from './api/fonts';
@@ -15,10 +25,12 @@ import type { WinToolsController } from './apps/winTools';
 import type { ExplorerController } from './apps/explorer';
 import { GROUPS as WIN_TOOL_GROUPS } from './wintools/catalog';
 import { wt } from './wintools/api';
-import { listen } from '@tauri-apps/api/event';
+import { emit, listen } from '@tauri-apps/api/event';
 import { applySuiteLanguage, getUiStrings, installTranslatedContextMenu, SUITE_LANGS } from './utils/i18n';
 import { normalizeSavePath } from './utils/pathFormat';
 import { GIRLY_SVG_ICONS, GIRLY_TILE_STYLES, type SuiteThemeMode } from './utils/girlyIcons';
+import { effectiveTheme, rememberWindow, themeChoice, themePatch, watchSystemTheme, type ThemeChoice } from './utils/appearanceSync';
+import { createRichMailEditor } from './apps/richMailEditor';
 import { openTemplatesGalleryModal, syncSoutienCatalogOnline } from './utils/officeTemplates';
 import { analyzeMailSafety } from './utils/securityAudit';
 import { installCloseGuard, mayClose, type UnsavedSource } from './utils/closeGuard';
@@ -109,7 +121,21 @@ document.getElementById('t365ModalBackdrop')!.addEventListener('click', (e) => {
   if ((e.target as HTMLElement).id === 't365ModalBackdrop') closeModal();
 });
 
+/** The music studio, in its window. Returns its frame. */
+function openDaw(): HTMLIFrameElement | null {
+  const box = openModal(`<div style="display:flex;flex-direction:column;gap:8px;width:min(1180px,92vw);height:82vh;">
+        <div class="t-between"><strong>🎹 Toolityy DAW — Beatmaker &amp; Studio Vocal (100 % Local)</strong><button type="button" class="t-btn t-btn-sm" id="dawModalCl">Fermer (Échap)</button></div>
+        <iframe src="./modules/daw.html" allow="microphone" style="flex:1;width:100%;border:1px solid var(--t-border);border-radius:10px;background:#090b10;"></iframe>
+      </div>`);
+  box.querySelector('#dawModalCl')?.addEventListener('click', closeModal);
+  return box.querySelector('iframe');
+}
+
 let activeSaveDialogCount = 0;
+
+/** Files opened as text only: writing over them would destroy the rest of their content. */
+const textOnlyFiles = new Set<string>();
+const samePath = (p: string) => p.replace(/\//g, '\\').toLowerCase();
 
 async function desktopDownloadBlob(blob: Blob, filename = 'document'): Promise<boolean> {
   if (!isTauriRuntime()) {
@@ -136,6 +162,15 @@ async function desktopDownloadBlob(blob: Blob, filename = 'document'): Promise<b
     }
     // Normalize duplicated trailing extensions (e.g. .png.png from Linux GTK dialogs) and ensure expected extension
     outPath = normalizeSavePath(outPath, ext);
+    if (textOnlyFiles.has(samePath(outPath))) {
+      await confirm('Ce fichier est trop volumineux : seul son texte a été ouvert. L’écraser ferait perdre ses images et sa mise en page.\n\nChoisissez un autre nom pour enregistrer une copie.');
+      outPath = await rustApi.saveFilePath(filename.replace(/(\.[^.]+)$/, ' (texte seul)$1'), filters);
+      if (outPath) outPath = normalizeSavePath(outPath, ext);
+      if (!outPath || textOnlyFiles.has(samePath(outPath))) {
+        showToast('Rien n’a été enregistré : le fichier d’origine est gardé intact.');
+        return false;
+      }
+    }
     const b64 = await blobToBase64(blob);
     await rustApi.writeBase64File(outPath, b64);
     const parts = outPath.split(/[\\/]/);
@@ -168,6 +203,7 @@ function makeStudioHelpers(rootEl: HTMLElement) {
     incrementProcessed: () => {},
     bindDropzone: (zoneEl: HTMLElement | null, inputEl: HTMLInputElement | null, onFiles: (f: File[]) => void) => {
       if (!zoneEl || !inputEl) return;
+      zoneEl.dataset.dropzone = '1';
       zoneEl.addEventListener('click', (e) => {
         const t = e.target as HTMLElement;
         if (t.tagName !== 'INPUT' && t.tagName !== 'BUTTON') inputEl.click();
@@ -212,19 +248,6 @@ const APP_TITLES: Record<string, string> = {
   settings: 'Paramètres'
 };
 
-interface CalEvent { id: string; title: string; date: string; time: string; color: string; }
-interface Contact { id: string; name: string; email: string; phone: string; company: string; notes: string; }
-interface NoteItem { id: string; title: string; body: string; updatedAt: string; }
-interface TaskItem { id: string; title: string; prio: string; due: string; done: boolean; }
-interface MailRule {
-  id: string;
-  field?: 'any' | 'from' | 'subject';
-  keyword: string;
-  action: 'star' | 'move' | 'category' | 'delete';
-  targetFolder?: string;
-  targetCategory?: string;
-  enabled?: boolean;
-}
 interface MailDelegate {
   id: string;
   name: string;
@@ -252,8 +275,14 @@ interface MailPrefs {
   favoriteFolders?: Record<string, string[]>;
   outOfOffice?: { enabled: boolean; from: string; to: string; message: string };
   rules: MailRule[];
+  /** Seconds left to change one's mind after « Envoyer ». */
+  undoSendSec?: number;
+  notifyMail?: boolean;
+  notifyHide?: boolean;
 }
 interface AppSettings {
+  /** The theme follows the computer; `theme` still holds the one shown. */
+  followSystem?: boolean;
   dark?: boolean;
   theme?: SuiteThemeMode;
   textSize?: 'normal' | 'large' | 'xlarge';
@@ -263,10 +292,17 @@ interface AppSettings {
   langChosen?: boolean;
 }
 
-let calendarEvents: CalEvent[] = [];
 let contactsList: Contact[] = [];
-let notesList: NoteItem[] = [];
-let tasksList: TaskItem[] = [];
+let notesList: Note[] = [];
+let tasksList: Task[] = [];
+/** Each page keeps its own list, merged with the other windows; the lists above are copies for reading. */
+const contactsIo = storeIo<Contact>('contacts', rustApi.storeGet, rustApi.storeSet);
+const notesIo = storeIo<Note>('notes', rustApi.storeGet, rustApi.storeSet);
+const tasksIo = storeIo<Task>('tasks', rustApi.storeGet, rustApi.storeSet);
+let contactsPage: Promise<ContactsController> | null = null;
+let notesPage: Promise<NotesTasksController> | null = null;
+let notesCtrl: NotesTasksController | null = null;
+let contactsCtrl: ContactsController | null = null;
 let appSettings: AppSettings = { dark: false, textSize: 'normal', autoCheckUpdates: true, autoDownloadFonts: true };
 interface MailDraft {
   id: string;
@@ -279,28 +315,17 @@ interface MailDraft {
   requestReadReceipt: boolean;
   subject: string;
   body: string;
+  html?: string;
+  plain?: boolean;
   attachmentPaths: string[];
   updatedAt: string;
+  inReplyTo?: string;
+  references?: string;
 }
-interface MailOutboxItem {
-  id: string;
-  accountId: string;
-  to: string;
-  cc: string;
-  bcc: string;
-  fromOverride: string;
-  priority: string;
-  requestReadReceipt: boolean;
-  subject: string;
-  text: string;
-  html: string;
-  attachmentPaths: string[];
-  status: 'pending' | 'failed';
-  lastError: string;
-  createdAt: string;
-}
-let mailDrafts: MailDraft[] = [];
-let mailOutbox: MailOutboxItem[] = [];
+const mainWindow = !(window as any).__T365_LAUNCH__?.app;
+/** Shared by all the windows: each one adds or removes its own drafts only. */
+const drafts = createListStore<MailDraft>('mail_drafts', storeIo('mail_drafts', rustApi.storeGet, rustApi.storeSet), () => showToast('Les brouillons n’ont pas pu être enregistrés.'));
+let mailOutbox: OldOutboxItem[] = [];
 const allowRemoteImagesUids = new Set<string>();
 
 let mailPrefs: MailPrefs = {
@@ -353,10 +378,7 @@ let explorerCtrl: ExplorerController | null = null;
 let mailSyncIntervalId: number | null = null;
 
 function getActiveTheme(): SuiteThemeMode {
-  if (appSettings.theme === 'girly' || appSettings.theme === 'dark' || appSettings.theme === 'light') {
-    return appSettings.theme;
-  }
-  return appSettings.dark ? 'dark' : 'light';
+  return effectiveTheme(appSettings);
 }
 
 function applyAppearance() {
@@ -405,9 +427,8 @@ function applyAppearance() {
   });
 }
 
-async function applyThemeSelection(nextTheme: SuiteThemeMode) {
-  appSettings.theme = nextTheme;
-  appSettings.dark = nextTheme === 'dark';
+async function applyThemeSelection(nextTheme: ThemeChoice) {
+  Object.assign(appSettings, themePatch(nextTheme));
   applyAppearance();
   if (currentAppId === 'home') void renderHomeView();
   if (currentAppId === 'settings') void renderSettingsView();
@@ -530,6 +551,7 @@ const MODULE_SCRIPT = {
   pdfStudio: './modules/pdf-studio.js',
   exifStudio: './modules/exif-studio.js',
   idPhotoStudio: './modules/id-photo-studio.js',
+  officeDocsLayout: './modules/office-docs-layout.js',
   officeDocs: './modules/office-docs.js',
   officeSlides: './modules/office-slides.js'
 } as const;
@@ -539,6 +561,7 @@ function ensureScripts(srcs: readonly string[]): Promise<void[]> {
 
 async function switchApp(appId: string): Promise<void> {
   if (!APP_TITLES[appId]) return;
+  if (currentAppId === 'notes' && appId !== 'notes') void notesCtrl?.flush();
   currentAppId = appId;
   document.querySelectorAll<HTMLButtonElement>('.t365-nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.app === appId));
   document.querySelectorAll<HTMLElement>('.t365-view').forEach((v) => v.classList.toggle('active', v.id === `view-${appId}`));
@@ -549,13 +572,13 @@ async function switchApp(appId: string): Promise<void> {
   if (appId === 'home') renderHomeView();
   if (appId === 'mail') { await ensureScripts([VENDOR_SCRIPT.purify]); renderMailView(); }
   if (appId === 'calendar') renderCalendarView();
-  if (appId === 'contacts') renderContactsView();
-  if (appId === 'notes') renderNotesTasksView();
+  if (appId === 'contacts') await openContacts();
+  if (appId === 'notes') await openNotes();
   if (appId === 'settings') renderSettingsView();
 
   if (appId === 'docs' && !mounted.docs) {
     mounted.docs = true;
-    await ensureScripts([VENDOR_SCRIPT.purify, VENDOR_SCRIPT.jszip, MODULE_SCRIPT.officeDocs]);
+    await ensureScripts([VENDOR_SCRIPT.purify, VENDOR_SCRIPT.jszip, MODULE_SCRIPT.officeDocsLayout, MODULE_SCRIPT.officeDocs]);
     mountDocsStudio();
   }
   if (appId === 'sheets' && !mounted.sheets) {
@@ -582,7 +605,7 @@ async function switchApp(appId: string): Promise<void> {
     const m = await import('./apps/photos');
     photoCtrl = m.mountPhotoViewer(document.getElementById('view-photos')!, {
       showToast, downloadBlob: desktopDownloadBlob,
-      openInToolbox: (tab) => { void switchApp('toolbox').then(() => toolboxCtrl?.openTab(tab)); }
+      openInToolbox: (tab: string, path?: string) => { void switchApp('toolbox').then(() => toolboxCtrl?.openTab(tab, path)); }
     });
   }
   if (appId === 'media' && !mounted.media) {
@@ -598,16 +621,25 @@ async function switchApp(appId: string): Promise<void> {
   if (appId === 'music' && !mounted.music) {
     mounted.music = true;
     const m = await import('./apps/musicPlayer');
-    musicCtrl = m.mountMusicPlayer(document.getElementById('view-music')!, {
+    const musicView = document.getElementById('view-music')!;
+    musicCtrl = m.mountMusicPlayer(musicView, {
       showToast,
-      openInToolbox: (tab) => { void switchApp('toolbox').then(() => toolboxCtrl?.openTab(tab)); }
+      openInToolbox: (tab: string, path?: string) => { void switchApp('toolbox').then(() => toolboxCtrl?.openTab(tab, path)); }
     });
+    const { connectMusician } = await import('./apps/musician');
+    const host = document.createElement('div');
+    host.style.cssText = 'position:absolute;inset:0;z-index:5;pointer-events:none;';
+    musicView.style.position = 'relative';
+    musicView.append(host);
+    const musician = connectMusician(host, musicCtrl.practice, { showToast, openStudio: openDaw });
+    document.getElementById('muPracticeBtn')!.addEventListener('click', () => { musicView.scrollTop = 0; void musician.open(); });
   }
   if (appId === 'cloud' && !mounted.cloud) {
     mounted.cloud = true;
     const m = await import('./apps/cloudDrive');
     m.mountCloudDrive(document.getElementById('view-cloud')!, {
       showToast,
+      openInExplorer: async (p) => { await switchApp('explorer'); explorerCtrl?.open(p); },
       openPath: async (p) => { await routeOpenedFile(await rustApi.readFileDirect(p)); }
     });
   }
@@ -649,23 +681,26 @@ const unsavedSources: UnsavedSource[] = [
     { label: 'Documents', isUnsaved: () => docsCtrl?.isDirty(), flush: () => docsCtrl?.flush() },
     { label: 'Tableur', isUnsaved: () => sheetsCtrl?.hasUnsavedChanges(), flush: () => sheetsCtrl?.flush() },
     { label: 'Diaporama', isUnsaved: () => slidesCtrl?.isDirty(), flush: () => slidesCtrl?.flush() },
+    { label: 'Notes et tâches', isUnsaved: () => notesCtrl?.isUnsaved(), flush: () => void notesCtrl?.flush() },
+    { label: 'Fiche de contact', isUnsaved: () => contactsCtrl?.isEditing() },
     { label: 'PDF', isUnsaved: () => pdfCtrl?.hasUnsavedChanges() },
     { label: 'Retouche photo', isUnsaved: () => photoCtrl?.hasUnsavedChanges() },
     { label: 'Montage vidéo', isUnsaved: () => videoEditorCtrl?.hasUnsavedChanges() }
 ];
 if (isTauriRuntime()) {
-  const mainWindow = !(window as any).__T365_LAUNCH__?.app;
   if (mainWindow) {
-    void listen('wt-quit', async () => { if (await mayClose(unsavedSources)) await wt.quit(); });
+    void listen('wt-quit', async () => { if (await mayClose(unsavedSources) && await mayQuitWithQueue()) await wt.quit(); });
+    void listen<string>('notify-open', (e) => void openNotified(e.payload));
     void listen<string>('wt-open-file', async (e) => { await routeOpenedFile(await rustApi.readFileDirect(e.payload)); });
   }
-  installCloseGuard(unsavedSources, mainWindow ? wt.keepRunning : undefined).catch((err) => console.warn('Close guard unavailable:', err));
+  installCloseGuard(unsavedSources, mainWindow ? async () => await wt.keepRunning() || !await mayQuitWithQueue() : undefined).catch((err) => console.warn('Close guard unavailable:', err));
 }
 
 // Drafts too big for localStorage go to the application folder.
 const makeOfficeHelpers = (rootEl: HTMLElement) => ({
   ...makeStudioHelpers(rootEl),
   storeDraft: (key: string, value: unknown) => rustApi.storeSet(key, value),
+  useFont: (names: string[]) => ensureDocumentFonts(names, showToast),
   readDraft: (key: string) => rustApi.storeGet<unknown>(key, null)
 });
 
@@ -690,7 +725,9 @@ function mountDocsStudio() {
     void openTemplatesGalleryModal({
       showToast,
       onSelectTemplate: async ({ title, html }) => {
-        if (await docsCtrl?.canReplace()) docsCtrl?.loadHtml(title, sanitizeRichHtml(html, false));
+        if (!docsCtrl || !await docsCtrl.canReplace()) return false;
+        docsCtrl.loadHtml(title, sanitizeRichHtml(html, false));
+        return true;
       }
     });
   };
@@ -708,7 +745,7 @@ function mountDocsStudio() {
   }
 
   v.querySelector('#rDocOpen')!.addEventListener('click', async () => {
-    const p = await rustApi.pickFile([{ name: 'Document Word (.docx)', extensions: ['docx'] }]);
+    const p = await rustApi.pickFile([{ name: 'Document Word', extensions: ['docx', 'docm', 'dotx', 'dotm'] }]);
     if (p[0]) await loadDocxFile(p[0]);
   });
 
@@ -721,6 +758,7 @@ async function loadDocxFile(filePath: string, opened?: FileReadDto) {
     if (!docsCtrl) throw new Error('module Documents non chargé');
     const file = opened ?? await rustApi.readFileDirect(filePath);
     let res: DocImport | null;
+    let textOnly = false;
     if (file.base64) {
       res = await docsCtrl.importFile(file.name, base64ToUint8(file.base64));
     } else {
@@ -729,13 +767,15 @@ async function loadDocxFile(filePath: string, opened?: FileReadDto) {
       if (!await docsCtrl.canReplace()) return;
       const txt = await rustApi.readDocxRust(filePath);
       const lost = ['images, tableaux et mise en forme (fichier trop volumineux : seul le texte est lu)'];
+      textOnlyFiles.add(samePath(filePath));
+      textOnly = true;
       docsCtrl.loadHtml(txt.title, sanitizeRichHtml(txt.html, false), { losses: lost, openedTitle: txt.title });
       res = { fonts: txt.fonts || [], warnings: lost };
     }
     if (!res) return;
     if (res.fonts.length && appSettings.autoDownloadFonts !== false) ensureDocumentFonts(res.fonts, showToast);
     const perf = document.getElementById('rDocPerf');
-    if (perf) perf.textContent = res.warnings.length ? `⚠ Non conservé à l’enregistrement : ${res.warnings.join(', ')}` : `Document ouvert${res.fonts.length ? ` • Polices : ${res.fonts.slice(0, 3).join(', ')}` : ''}`;
+    if (perf) perf.textContent = res.warnings.length ? `⚠ ${textOnly ? 'Non conservé à l’enregistrement' : 'À savoir'} : ${res.warnings.join(', ')}` : `Document ouvert${res.fonts.length ? ` • Polices : ${res.fonts.slice(0, 3).join(', ')}` : ''}`;
   } catch (err) {
     showToast('Impossible d’ouvrir ce document Word : ' + String(err));
   }
@@ -764,7 +804,7 @@ function mountSlidesStudio() {
   });
 
   v.querySelector('#rPptOpen')!.addEventListener('click', async () => {
-    const p = await rustApi.pickFile([{ name: 'Présentation PowerPoint (.pptx)', extensions: ['pptx'] }]);
+    const p = await rustApi.pickFile([{ name: 'Présentation PowerPoint', extensions: ['pptx', 'pptm', 'ppsx', 'ppsm', 'potx', 'potm'] }]);
     if (p[0]) await loadPptxFile(p[0]);
   });
 }
@@ -775,6 +815,7 @@ async function loadPptxFile(filePath: string, opened?: FileReadDto) {
     if (!slidesCtrl) throw new Error('module Diaporama non chargé');
     const file = opened ?? await rustApi.readFileDirect(filePath);
     let res: DocImport | null;
+    let textOnly = false;
     if (file.base64) {
       res = await slidesCtrl.openPptx(base64ToUint8(file.base64), file.name);
     } else {
@@ -783,6 +824,8 @@ async function loadPptxFile(filePath: string, opened?: FileReadDto) {
       if (!await slidesCtrl.canReplace()) return;
       const txt = await rustApi.readPptxRust(filePath);
       const lost = ['images, notes et mise en page (fichier trop volumineux : seul le texte est lu)'];
+      textOnlyFiles.add(samePath(filePath));
+      textOnly = true;
       const id = () => 'it_' + Math.random().toString(36).slice(2, 10);
       slidesCtrl.loadDeck({
         title: txt.title,
@@ -804,7 +847,7 @@ async function loadPptxFile(filePath: string, opened?: FileReadDto) {
     if (!res) return;
     if (res.fonts.length && appSettings.autoDownloadFonts !== false) ensureDocumentFonts(res.fonts, showToast);
     const perf = document.getElementById('rPptPerf');
-    if (perf) perf.textContent = res.warnings.length ? `⚠ Non conservé à l’enregistrement : ${res.warnings.join(', ')}` : 'Présentations 16:9 plein écran';
+    if (perf) perf.textContent = res.warnings.length ? `⚠ ${textOnly ? 'Non conservé à l’enregistrement' : 'À savoir'} : ${res.warnings.join(', ')}` : 'Présentations 16:9 plein écran';
   } catch (err) {
     showToast('Impossible d’ouvrir cette présentation : ' + String(err));
   }
@@ -837,16 +880,16 @@ async function routeOpenedFile(payload: FileReadDto) {
     showToast(`« ${payload.name} » est trop volumineux pour être ouvert ici (plus de 80 Mo).`);
     return;
   }
-  if (ext === 'docx') return loadDocxFile(payload.path, payload);
-  if (ext === 'xlsx') { await switchApp('sheets'); await sheetsCtrl?.openXlsxPath(payload.path); return; }
+  if (/^(docx|docm|dotx|dotm)$/.test(ext)) return loadDocxFile(payload.path, payload);
+  if (ext === 'xlsx' || ext === 'xlsm') { await switchApp('sheets'); await sheetsCtrl?.openXlsxPath(payload.path); return; }
   if (ext === 'csv' || ext === 'tsv') { await switchApp('sheets'); await sheetsCtrl?.openCsvText(payload.name, base64ToUint8(payload.base64)); return; }
-  if (ext === 'pptx') return loadPptxFile(payload.path, payload);
+  if (/^(pptx|pptm|ppsx|ppsm|potx|potm)$/.test(ext)) return loadPptxFile(payload.path, payload);
   if (ext === 'pdf') {
     await switchApp('pdf');
     window.setTimeout(() => dispatchToInput(document.getElementById('psInput') as HTMLInputElement | null, base64ToUint8(payload.base64), payload.name, 'application/pdf'), 100);
     return;
   }
-  if (/^(png|jpe?g|webp|gif|bmp|svg|ico|avif|tiff?|tga|cr2|cr3|nef|arw|dng|raf|orf|rw2|pef|srw|toolityy-img)$/.test(ext)) { await switchApp('photos'); await photoCtrl?.openFile(payload); return; }
+  if (/^(png|jpe?g|webp|gif|bmp|svg|ico|avif|hei[cf]|tiff?|tga|cr2|cr3|nef|arw|dng|raf|orf|rw2|pef|srw|toolityy-img)$/.test(ext)) { await switchApp('photos'); await photoCtrl?.openFile(payload); return; }
   if (ext === 'toolityy-vid') { await switchApp('videoeditor'); await videoEditorCtrl?.openProjectPath(payload.path); return; }
   if (/^(mp4|mkv|webm|avi|mov|m4v|wmv|flv|ts|m2ts|mpg|mpeg|ogv)$/.test(ext)) { await switchApp('media'); await mediaCtrl?.openMediaPath(payload.path); return; }
   if (/^(mp3|wav|flac|ogg|m4a|aac|opus|wma)$/.test(ext)) { await switchApp('music'); await musicCtrl?.openAudioPath(payload.path); return; }
@@ -855,9 +898,9 @@ async function routeOpenedFile(payload: FileReadDto) {
     await docsCtrl?.importFile(payload.name, base64ToUint8(payload.base64));
     return;
   }
-  if (ext === 'eml') { await switchApp('mail'); mailState.selectedMsg = await rustApi.mailOpenEml(payload.path); renderMailView(); return; }
-  if (ext === 'ics') { await importIcsText(new TextDecoder().decode(base64ToUint8(payload.base64))); switchApp('calendar'); return; }
-  if (ext === 'vcf') { await importContactsFromVcf(new TextDecoder().decode(base64ToUint8(payload.base64))); switchApp('contacts'); return; }
+  if (ext === 'eml') { await switchApp('mail'); await openEmlFile(payload.path); return; }
+  if (ext === 'ics') { await switchApp('calendar'); await importIcsText(new TextDecoder().decode(base64ToUint8(payload.base64))); return; }
+  if (ext === 'vcf') { await switchApp('contacts'); (await openContacts()).importFile(payload.name, base64ToUint8(payload.base64)); return; }
   if (ext === 't365enc') { await switchApp('toolbox'); toolboxCtrl?.openTab('crypto', payload.path); return; }
   showToast(/^(doc|xls|ppt)$/.test(ext)
     ? `Ancien format .${ext} non pris en charge : enregistrez d’abord ce fichier en .${ext}x.`
@@ -887,7 +930,7 @@ document.getElementById('topThemeBtn')!.addEventListener('click', async () => {
 });
 document.getElementById('topOpenFileBtn')!.addEventListener('click', async () => {
   const picked = await rustApi.pickFile([
-    { name: 'Tous fichiers pris en charge', extensions: ['pdf', 'docx', 'xlsx', 'pptx', 'csv', 'txt', 'md', 'eml', 'ics', 'vcf', 'png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg', 'ico', 'avif', 'tif', 'tiff', 'tga', 'cr2', 'cr3', 'nef', 'arw', 'dng', 'raf', 'orf', 'rw2', 'pef', 'srw', 'mp4', 'mkv', 'webm', 'avi', 'mov', 'mp3', 'wav', 'flac', 'm4a', 't365enc'] }
+    { name: 'Tous fichiers pris en charge', extensions: ['pdf', 'docx', 'docm', 'dotx', 'dotm', 'xlsx', 'xlsm', 'pptx', 'pptm', 'ppsx', 'ppsm', 'potx', 'potm', 'csv', 'txt', 'md', 'eml', 'ics', 'vcf', 'png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg', 'ico', 'avif', 'heic', 'heif', 'tif', 'tiff', 'tga', 'cr2', 'cr3', 'nef', 'arw', 'dng', 'raf', 'orf', 'rw2', 'pef', 'srw', 'mp4', 'mkv', 'webm', 'avi', 'mov', 'mp3', 'wav', 'flac', 'm4a', 't365enc'] }
   ], true);
   if (!picked.length) return;
   const pdfPaths = picked.filter((p) => p.toLowerCase().endsWith('.pdf'));
@@ -939,13 +982,14 @@ async function autoUpdate() {
 }
 
 async function restartForUpdate() {
-  if (!await mayClose(unsavedSources)) return;
+  if (!await mayClose(unsavedSources) || !await mayQuitWithQueue()) return;
   try { await rustApi.updaterRestart(); } catch (err) { showToast(String(err)); }
 }
 
 async function triggerUpdateInstall(url: string) {
   if (updateReady) return restartForUpdate();
-  if (!url) return;
+  // The installer closes the program: same questions as when closing it.
+  if (!url || !await mayClose(unsavedSources) || !await mayQuitWithQueue()) return;
   const sUpdMsg = document.getElementById('sUpdMsg');
   if (sUpdMsg) sUpdMsg.textContent = '⏳ Téléchargement et lancement de la mise à jour…';
   showToast('Téléchargement de la mise à jour en cours…');
@@ -986,8 +1030,7 @@ async function renderHomeView() {
     rustApi.getRecents().catch(() => [] as Awaited<ReturnType<typeof rustApi.getRecents>>),
     rustApi.getSystemMonitor().catch(() => ({ cpuPct: 0, memPct: 0, memUsedMb: 0, memTotalMb: 0, cpuCount: 0, uptimeSec: 0 }))
   ]);
-  const todayIso = new Date().toISOString().slice(0, 10);
-  const todayEvs = calendarEvents.filter((e) => e.date === todayIso);
+  const todayEvs = todayOccurrences();
   const openTasks = tasksList.filter((t) => !t.done);
 
   const isGirlyTheme = getActiveTheme() === 'girly';
@@ -1048,6 +1091,8 @@ async function renderHomeView() {
         ${proTile('cloud', 'Mes Clouds', 'Dossiers connectés', '', '', '')}
         ${proTile('tvserver', 'Serveur TV', 'Diffusion DLNA locale', '', '', '')}
         ${proTile('drop', 'Toolityy Drop', 'Partage Wi-Fi QR Code', '', '', '')}
+        ${proTile('explorer', 'Fichiers et archives', 'Dossiers, zip, 7z…', 'linear-gradient(135deg,#fff0f6,#fbcfe8)', 'rgba(236,72,153,0.32)', '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>')}
+        ${proTile('wintools', 'Outils Windows', 'Réglages et raccourcis', 'linear-gradient(135deg,#fdf2f8,#e9d5ff)', 'rgba(168,85,247,0.32)', '<rect x="3" y="3" width="8" height="8" rx="1"/><rect x="13" y="3" width="8" height="8" rx="1"/><rect x="3" y="13" width="8" height="8" rx="1"/><rect x="13" y="13" width="8" height="8" rx="1"/>')}
         ${proTile('toolbox', 'Boîte à outils', 'Utilitaires & coffre', '', '', '')}
       </div>
       <div class="t-grid-2">
@@ -1058,7 +1103,7 @@ async function renderHomeView() {
         <div class="t-card">
           <h3 style="margin:0 0 12px;font-size:0.95rem;">Aujourd’hui</h3>
           <div style="display:flex;flex-direction:column;gap:8px;font-size:0.85rem;">
-            <div class="t-home-stat-row"><span class="t-home-stat-k">Agenda</span><span class="t-home-stat-v">${todayEvs.length ? todayEvs.map((e) => `${esc(e.time)} ${esc(e.title)}`).join(' • ') : 'Rien aujourd’hui'}</span></div>
+            <div class="t-home-stat-row"><span class="t-home-stat-k">Agenda</span><span class="t-home-stat-v">${todayEvs.length ? todayEvs.map((o) => `${esc(occurrenceTime(o))} ${esc(o.ev.title)}`).join(' • ') : 'Rien aujourd’hui'}</span></div>
             <div class="t-home-stat-row"><span class="t-home-stat-k">Tâches</span><span class="t-home-stat-v">${openTasks.length} en cours</span></div>
             <div class="t-home-stat-row" style="flex-direction:column;align-items:stretch;gap:6px;"><div class="t-between"><span class="t-home-stat-k">Mémoire</span><span class="t-home-stat-v">${mon.memPct} %</span></div><div class="t-bar"><div style="width:${mon.memPct}%;"></div></div></div>
           </div>
@@ -1133,7 +1178,7 @@ async function renderHomeView() {
           <div class="t-panel">
             <div class="t-panel-head">
               <h3>Applications</h3>
-              <span class="t-muted" style="font-size:0.74rem;">16 outils intégrés</span>
+              <span class="t-muted" style="font-size:0.74rem;">18 outils intégrés</span>
             </div>
             <div class="t-dir-sections">
               <div class="t-dir-col">
@@ -1158,6 +1203,8 @@ async function renderHomeView() {
                 ${dirRow('cloud', 'Mes Clouds', 'Montage', '<path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/>')}
                 ${dirRow('tvserver', 'Serveur TV', 'DLNA', '<rect x="2" y="7" width="20" height="15" rx="2"/><polyline points="17 2 12 7 7 2"/>')}
                 ${dirRow('drop', 'Toolityy Drop', 'Wi-Fi QR', '<rect x="7" y="2" width="10" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/>')}
+                ${dirRow('explorer', 'Fichiers et archives', '.zip/.7z', '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>')}
+                ${dirRow('wintools', 'Outils Windows', 'Réglages', '<rect x="3" y="3" width="8" height="8" rx="1"/><rect x="13" y="3" width="8" height="8" rx="1"/><rect x="3" y="13" width="8" height="8" rx="1"/><rect x="13" y="13" width="8" height="8" rx="1"/>')}
                 ${dirRow('toolbox', 'Boîte à outils', 'AES / Disque', '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>')}
               </div>
             </div>
@@ -1186,7 +1233,7 @@ async function renderHomeView() {
             <div class="t-agenda-list">
               <div class="t-agenda-row">
                 <span class="t-agenda-k">Agenda</span>
-                <span class="t-agenda-v">${todayEvs.length ? todayEvs.map((e) => `${esc(e.time)} ${esc(e.title)}`).join(' • ') : 'Aucun rendez-vous'}</span>
+                <span class="t-agenda-v">${todayEvs.length ? todayEvs.map((o) => `${esc(occurrenceTime(o))} ${esc(o.ev.title)}`).join(' • ') : 'Aucun rendez-vous'}</span>
               </div>
               <div class="t-agenda-row">
                 <span class="t-agenda-k">Tâches</span>
@@ -1236,10 +1283,28 @@ const mailState: {
   accounts: MailAccount[]; activeAccountId: string; folders: MailFolder[]; activeFolder: string;
   messages: MailMessage[]; selectedMsg: MailMessage | null; search: string; filter: string;
   loading: boolean; lastError: string;
+  /** Result of a search on the server, shown instead of the folder. */
+  found: { q: string; list: MailMessage[] } | null;
+  picked: Set<string>; pickedLast: string;
+  /** Nothing older on the server. */
+  noOlder: boolean;
 } = {
   accounts: [], activeAccountId: '', folders: [], activeFolder: 'INBOX',
-  messages: [], selectedMsg: null, search: '', filter: 'all', loading: false, lastError: ''
+  messages: [], selectedMsg: null, search: '', filter: 'all', loading: false, lastError: '',
+  found: null, picked: new Set(), pickedLast: '', noOlder: false
 };
+const msgKey = (m: MailMessage) => catKey(m.accountId || '', m.folder || 'INBOX', m.uid);
+const folderCache = new Map<string, MailFolder[]>();
+async function foldersOf(accountId: string): Promise<MailFolder[]> {
+  if (accountId === mailState.activeAccountId && mailState.folders.length) return mailState.folders;
+  if (!folderCache.has(accountId)) folderCache.set(accountId, await rustApi.mailListFolders(accountId));
+  return folderCache.get(accountId)!;
+}
+/** An account that really exists: « Toutes les boîtes » cannot send. */
+function realAccount(id?: string): MailAccount | undefined {
+  return mailState.accounts.find((a) => a.id === id) || mailState.accounts.find((a) => a.id === mailState.activeAccountId) || mailState.accounts[0];
+}
+const saveMailPrefs = () => rustApi.storeSet('mail_prefs', mailPrefs);
 
 function formatAccountLabel(a: MailAccount): string {
   if (!a.name || a.name.trim().toLowerCase() === a.email.trim().toLowerCase()) return a.email;
@@ -1248,6 +1313,14 @@ function formatAccountLabel(a: MailAccount): string {
 
 let lastMailStatusKey = '';
 let mailCheckingLive = false;
+let mailWatchedAt = 0;
+const mailWatchHost = {
+  prefs: () => mailPrefs,
+  savePrefs: saveMailPrefs,
+  arrived: (acc: string) => {
+    if (mailState.activeFolder === 'INBOX' && (mailState.activeAccountId === acc || mailState.activeAccountId === '__ALL__')) void refreshMail(false, true);
+  }
+};
 
 function getMailIntervalSec(): number {
   if (typeof mailPrefs.checkIntervalSec === 'number') return mailPrefs.checkIntervalSec;
@@ -1257,32 +1330,43 @@ function getMailIntervalSec(): number {
 function restartMailAutoCheck() {
   if (mailSyncIntervalId) { window.clearInterval(mailSyncIntervalId); mailSyncIntervalId = null; }
   const sec = getMailIntervalSec();
-  if (sec > 0 && mailState.activeAccountId && mailState.activeAccountId !== '__ALL__') {
-    mailSyncIntervalId = window.setInterval(async () => {
-      if (!mailState.activeAccountId || mailState.activeAccountId === '__ALL__' || mailState.loading || mailCheckingLive) return;
-      mailCheckingLive = true;
-      try {
-        const st = await rustApi.mailCheckStatus(mailState.activeAccountId, mailState.activeFolder || 'INBOX');
-        const key = `${mailState.activeAccountId}|${mailState.activeFolder}|${st.messages}|${st.uidnext}`;
-        if (lastMailStatusKey && lastMailStatusKey !== key) {
+  if (sec <= 0 || !mailState.accounts.length) return;
+  mailSyncIntervalId = window.setInterval(async () => {
+    if (mailState.loading || mailCheckingLive) return;
+    mailCheckingLive = true;
+    try {
+      // The other inboxes less often: each check is a connection.
+      const all = Date.now() - mailWatchedAt >= Math.max(60, sec) * 1000;
+      if (all) mailWatchedAt = Date.now();
+      const active = mailState.activeAccountId;
+      for (const acc of mailState.accounts) {
+        const shown = acc.id === active;
+        if (!shown && (!all || !mainWindow)) continue;
+        try {
+          const folder = mailState.activeFolder || 'INBOX';
+          // Only one window applies the rules and notifies.
+          const st = mainWindow && (all || (shown && folder === 'INBOX')) ? await checkInbox(acc, mailWatchHost) : null;
+          if (!shown || mailState.activeAccountId !== active || mailState.activeFolder !== folder) continue;
+          const cur = st && folder === 'INBOX' ? st : await rustApi.mailCheckStatus(active, folder);
+          const key = `${active}|${folder}|${cur.messages}|${cur.uidnext}`;
+          const changed = Boolean(lastMailStatusKey) && lastMailStatusKey.startsWith(`${active}|${folder}|`) && lastMailStatusKey !== key;
           lastMailStatusKey = key;
-          showToast('📩 Nouveau message reçu !');
-          await refreshMail(false);
-        } else {
-          lastMailStatusKey = key;
-          const badge = document.getElementById('navMailBadge');
-          if (badge) {
-            badge.textContent = String(st.unseen);
-            badge.style.display = st.unseen > 0 ? 'inline-block' : 'none';
+          if (changed) await refreshMail(false, true);
+          else {
+            const badge = document.getElementById('navMailBadge');
+            if (badge && folder === 'INBOX') {
+              badge.textContent = String(cur.unseen);
+              badge.style.display = cur.unseen > 0 ? 'inline-block' : 'none';
+            }
           }
+        } catch {
+          // Silent background check; manual sync shows full error if needed
         }
-      } catch {
-        // Silent background check; manual sync shows full error if needed
-      } finally {
-        mailCheckingLive = false;
       }
-    }, sec * 1000);
-  }
+    } finally {
+      mailCheckingLive = false;
+    }
+  }, sec * 1000);
 }
 
 async function pickAndImportSignature(): Promise<{ text: string; html: string } | null> {
@@ -1310,7 +1394,9 @@ async function pickAndImportSignature(): Promise<{ text: string; html: string } 
   return { text: raw.trim(), html: '' };
 }
 
-async function refreshMail(reloadFolders = false) {
+/** `quiet`: a check in the background, which must not disturb what is on screen. */
+let mailAsked = 0;
+async function refreshMail(reloadFolders = false, quiet = false) {
   mailState.accounts = await rustApi.mailGetAccounts().catch(() => []);
   if (!mailState.accounts.length) {
     mailState.activeAccountId = '';
@@ -1329,7 +1415,8 @@ async function refreshMail(reloadFolders = false) {
 
   mailState.loading = true;
   mailState.lastError = '';
-  renderMailView();
+  if (!quiet) { mailState.found = null; mailState.noOlder = false; renderMailView(); }
+  const asked = ++mailAsked;
   try {
     let msgs: MailMessage[] = [];
     if (mailState.activeAccountId === '__ALL__' && mailState.accounts.length >= 2) {
@@ -1359,13 +1446,13 @@ async function refreshMail(reloadFolders = false) {
       const curAcc = mailState.accounts.find((a) => a.id === mailState.activeAccountId);
       msgs = fetched.map((m) => ({ ...m, accountId: mailState.activeAccountId, accountEmail: curAcc?.email || '' }));
     }
-    // Apply user auto-star rules!
-    if (mailPrefs.rules.length) {
-      for (const m of msgs) {
-        const hay = `${m.from} ${m.subject}`.toLowerCase();
-        if (mailPrefs.rules.some((r) => r.keyword && hay.includes(r.keyword.toLowerCase()))) {
-          m.flagged = true;
-        }
+    // Another folder was chosen meanwhile: this answer is not for it.
+    if (asked !== mailAsked) return;
+    if (quiet) {
+      // Older pages already loaded stay.
+      for (const acc of new Set(msgs.map((m) => m.accountId))) {
+        const low = Math.min(...msgs.filter((m) => m.accountId === acc).map((m) => m.uid));
+        msgs.push(...mailState.messages.filter((m) => m.accountId === acc && m.folder === msgs[0].folder && m.uid < low));
       }
     }
     mailState.messages = msgs;
@@ -1374,8 +1461,9 @@ async function refreshMail(reloadFolders = false) {
     badge.textContent = String(unread);
     badge.style.display = unread > 0 ? 'inline-block' : 'none';
   } catch (e) {
-    mailState.lastError = String(e);
+    if (!quiet && asked === mailAsked) mailState.lastError = String(e);
   } finally {
+    if (asked !== mailAsked) return;
     mailState.loading = false;
     renderMailView();
     restartMailAutoCheck();
@@ -1407,7 +1495,7 @@ function renderMailView() {
     v.querySelector('#mFirstAdd')!.addEventListener('click', () => openAccountModal());
     v.querySelector('#mFirstEml')!.addEventListener('click', async () => {
       const p = await rustApi.pickFile([{ name: 'E-mail (.eml)', extensions: ['eml'] }]);
-      if (p[0]) { mailState.selectedMsg = await rustApi.mailOpenEml(p[0]); renderMailView(); }
+      if (p[0]) await openEmlFile(p[0]);
     });
     return;
   }
@@ -1452,14 +1540,12 @@ function renderMailView() {
 
   const getFilteredMessages = () => {
     const q = (mailState.search || '').trim().toLowerCase();
-    return mailState.messages.filter((m) => {
-      const mAcc = m.accountId || mailState.activeAccountId;
-      const catKey = `${mAcc}:${m.uid}`;
+    return (mailState.found?.list || mailState.messages).filter((m) => {
       if (mailState.filter === 'unread' && m.seen) return false;
       if (mailState.filter === 'flagged' && !m.flagged) return false;
       if (mailState.filter === 'att' && !m.hasAttachments && !(m.attachments && m.attachments.length)) return false;
-      if (mailState.filter.startsWith('cat:') && categoriesMap[catKey] !== mailState.filter.slice(4)) return false;
-      if (q && !`${m.from} ${m.subject} ${m.snippet || ''}`.toLowerCase().includes(q)) return false;
+      if (mailState.filter.startsWith('cat:') && categoriesMap[msgKey(m)] !== mailState.filter.slice(4)) return false;
+      if (q && !mailState.found && !`${m.from} ${m.subject} ${m.snippet || ''}`.toLowerCase().includes(q)) return false;
       return true;
     }).sort((a, b) => {
       if (sortBy === 'date_asc') return new Date(a.date).getTime() - new Date(b.date).getTime();
@@ -1472,7 +1558,7 @@ function renderMailView() {
   const filtered = getFilteredMessages();
   const msg = mailState.selectedMsg;
   const msgAccountId = msg?.accountId || (mailState.activeAccountId === '__ALL__' ? (mailState.accounts[0]?.id || '') : mailState.activeAccountId);
-  const msgCat = msg ? categoriesMap[`${msgAccountId}:${msg.uid}`] || '' : '';
+  const msgCat = msg ? categoriesMap[msgKey(msg)] || '' : '';
   const msgSafety = msg ? analyzeMailSafety(msg) : null;
   const renderSafetyBadge = (rep: ReturnType<typeof analyzeMailSafety>) => {
     const ic = rep.level === 'safe' ? '🛡️' : rep.level === 'caution' ? '⚠️' : '🚨';
@@ -1481,19 +1567,18 @@ function renderMailView() {
   };
   const buildSanitizedMailHtml = (targetMsg: MailMessage) => {
     const fsize = mailPrefs.readerTextSize === 'xlarge' ? '19px' : mailPrefs.readerTextSize === 'large' ? '16.5px' : '14.5px';
-    const accKey = targetMsg.accountId || msgAccountId;
-    const msgKey = `${accKey}:${targetMsg.uid}`;
+    const imgKey = targetMsg.isFile ? targetMsg.messageId || targetMsg.subject : msgKey(targetMsg);
     const rawSource = targetMsg.html || `<pre style="font-family:Segoe UI,sans-serif;white-space:pre-wrap;padding:16px;">${esc(targetMsg.text || '')}</pre>`;
     let cleanHtml = sanitizeRichHtml(rawSource, true);
     let blockedCount = 0;
-    const allowRemote = !mailPrefs.blockRemoteImages || allowRemoteImagesUids.has(msgKey);
+    const allowRemote = !mailPrefs.blockRemoteImages || allowRemoteImagesUids.has(imgKey);
     if (!allowRemote) {
       const r = blockRemoteContent(cleanHtml);
       cleanHtml = r.html;
       blockedCount = r.blocked;
     }
     const srcdoc = `<!DOCTYPE html><html><head><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="${mailFrameCsp(allowRemote)}"><base target="_blank"><style>html,body{margin:0;padding:18px 22px;background:#ffffff;color:#1f2937;font-family:'Segoe UI',Arial,Helvetica,sans-serif;font-size:${fsize};line-height:1.6;word-wrap:break-word;}img{max-width:100%;height:auto;}table{max-width:100%;}a{color:#2563eb;text-decoration:underline;}blockquote{margin:10px 0 10px 12px;padding-left:12px;border-left:2px solid #cbd5e1;color:#475569;}</style></head><body>${cleanHtml}</body></html>`;
-    return { srcdoc, blockedCount, msgKey };
+    return { srcdoc, blockedCount, imgKey };
   };
 
   const customOrder = (mailPrefs.folderOrder || {})[mailState.activeAccountId] || [];
@@ -1523,19 +1608,21 @@ function renderMailView() {
 
   const buildListItemsHtml = (list: MailMessage[]) => {
     if (!list.length) {
-      return `<div class="mail-empty-list">${mailState.loading ? 'Synchronisation des messages…' : 'Aucun message dans cette vue.'}</div>`;
+      return `<div class="mail-empty-list">${mailState.loading ? 'Synchronisation des messages…' : 'Aucun message dans cette vue.'}</div>${listEndHtml()}`;
     }
     const itemsHtml = list.map((m) => {
       const mAcc = m.accountId || mailState.activeAccountId;
-      const cKey = categoriesMap[`${mAcc}:${m.uid}`];
+      const cKey = categoriesMap[msgKey(m)];
       const cBadge = cKey && CAT_DEFS[cKey] ? `<span class="mail-cat-tag" style="background:${CAT_DEFS[cKey].color}18;color:${CAT_DEFS[cKey].color};">${CAT_DEFS[cKey].label}</span>` : '';
       const accTag = isUnifiedMode && m.accountEmail ? `<span class="mail-acc-tag">${esc(m.accountEmail.split('@')[0])}</span>` : '';
-      const isActive = msg?.uid === m.uid && (!msg?.accountId || !m.accountId || msg.accountId === m.accountId);
+      const isActive = Boolean(msg && !msg.isFile && msgKey(msg) === msgKey(m));
+      const isPicked = mailState.picked.has(msgKey(m));
       const hasAtt = m.hasAttachments || (m.attachments && m.attachments.length > 0);
       return `
-        <div class="mail-item ${!m.seen ? 'unread' : ''} ${isActive ? 'active' : ''}" draggable="true" data-muid="${m.uid}" data-macc="${esc(mAcc)}">
+        <div class="mail-item ${!m.seen ? 'unread' : ''} ${isActive ? 'active' : ''}" data-muid="${m.uid}" data-macc="${esc(mAcc)}" data-mkey="${esc(msgKey(m))}" style="${isPicked ? 'box-shadow:inset 0 0 0 2px var(--t-accent);' : ''}">
           <div class="mail-item-top">
             <span class="mail-item-from">
+              <input type="checkbox" class="mail-pick" data-mpick aria-label="Choisir ce message" ${isPicked ? 'checked' : ''}/>
               ${!m.seen ? '<span class="mail-unread-dot" aria-hidden="true"></span>' : ''}
               <span class="mail-sender-name">${esc(extractSenderDisplay(m.from))}</span>
               ${m.flagged ? `<span title="Important" style="color:#eab308;display:inline-flex;">${svgIcon('<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" fill="currentColor"/>', 12)}</span>` : ''}
@@ -1548,14 +1635,34 @@ function renderMailView() {
         </div>
       `;
     }).join('');
-    const olderHtml = mailState.messages.length >= (mailPrefs.messageLimit || 40) ? `
-      <div style="padding:10px;text-align:center;">
-        <button type="button" class="t-btn t-btn-sm" id="mLoadOlderBtn" style="width:100%;">Charger les messages plus anciens (+40)</button>
-      </div>
-    ` : '';
-    return itemsHtml + olderHtml;
+    return itemsHtml + listEndHtml();
   };
-
+  const listEndHtml = () => {
+    const q = mailState.search.trim();
+    const wide = 'style="width:100%;"';
+    if (mailState.found) return `<div style="padding:10px;"><button type="button" class="t-btn t-btn-sm" id="mStopFind" ${wide}>Revenir au dossier</button></div>`;
+    const search = q.length > 1 ? `<button type="button" class="t-btn t-btn-sm" id="mFindAll" ${wide}>Chercher « ${esc(q)} » dans tout le dossier</button>` : '';
+    const older = mailState.messages.length && !mailState.noOlder ? `<button type="button" class="t-btn t-btn-sm" id="mLoadOlderBtn" ${wide}>Charger les messages plus anciens</button>` : '';
+    return search || older ? `<div style="padding:10px;display:flex;flex-direction:column;gap:6px;">${search}${older}</div>` : '';
+  };
+  const bulkBarHtml = () => {
+    const n = mailState.picked.size;
+    if (!n) return '';
+    return `<div class="t-row" id="mBulk" style="flex-wrap:wrap;gap:5px;padding:7px 0;">
+      <strong style="font-size:.8rem;">${n} choisi${n > 1 ? 's' : ''}</strong>
+      <button type="button" class="t-btn t-btn-sm" data-bulk="all">Tout</button>
+      <button type="button" class="t-btn t-btn-sm" data-bulk="seen">Lu</button>
+      <button type="button" class="t-btn t-btn-sm" data-bulk="unseen">Non lu</button>
+      <button type="button" class="t-btn t-btn-sm" data-bulk="archive">Archiver</button>
+      ${isUnifiedMode ? '' : `<select class="t-select mail-compact-sel" id="mBulkMove" aria-label="Déplacer vers"><option value="">Déplacer…</option>${orderedFolders.filter((f) => f.path !== mailState.activeFolder).map((f) => `<option value="${esc(f.path)}">${esc(f.name)}</option>`).join('')}</select>`}
+      <button type="button" class="t-btn t-btn-sm t-btn-danger" data-bulk="delete">Supprimer</button>
+      <button type="button" class="t-btn t-btn-sm" data-bulk="none" aria-label="Ne rien choisir">✕</button></div>`;
+  };
+  // What the user is doing survives a redraw.
+  const listScroll = v.querySelector('#mListContainer')?.scrollTop || 0;
+  const typing = document.activeElement?.id === 'mSearch' ? (document.activeElement as HTMLInputElement).selectionStart : null;
+  const oldFrame = v.querySelector<HTMLIFrameElement>('#mFrame');
+  const readScroll = msg && oldFrame?.dataset.key === msgKey(msg) ? oldFrame.contentWindow?.scrollY || 0 : 0;
   v.innerHTML = `
     <div class="mail-shell">
       <div class="mail-toolbar">
@@ -1631,7 +1738,7 @@ function renderMailView() {
             const shortLabel = depth > 0 ? f.name.split('/').pop() || f.name : f.name;
             const isFav = favPaths.includes(f.path);
             return `
-              <div class="mail-folder-row" draggable="true" data-mf-drag="${esc(f.path)}" style="padding-left:${depth * 10}px;">
+              <div class="mail-folder-row" data-mf-drag="${esc(f.path)}" style="padding-left:${depth * 10}px;">
                 <button type="button" class="mail-folder-btn ${f.path === mailState.activeFolder ? 'active' : ''}" data-mf="${esc(f.path)}" style="flex:1;min-width:0;" title="${esc(f.name)}">
                   <span style="display:inline-flex;align-items:center;gap:7px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${folderSvg(f)} <span style="overflow:hidden;text-overflow:ellipsis;">${esc(shortLabel)}</span></span>
                 </button>
@@ -1641,8 +1748,8 @@ function renderMailView() {
           }).join('')}
 
           <div class="mail-side-head"><span>LOCAL</span></div>
-          <button type="button" class="mail-folder-btn" id="mOpenDraftsBtn"><span style="display:inline-flex;align-items:center;gap:7px;">${svgIcon('<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>', 13)} Brouillons locaux</span>${mailDrafts.length ? `<span class="mail-side-count">${mailDrafts.length}</span>` : ''}</button>
-          <button type="button" class="mail-folder-btn" id="mOpenOutboxBtn" style="${mailOutbox.length ? 'color:var(--t-warn);font-weight:700;' : ''}"><span style="display:inline-flex;align-items:center;gap:7px;">${svgIcon('<line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/>', 13)} Boîte d’envoi</span>${mailOutbox.length ? `<span class="mail-side-count">${mailOutbox.length}</span>` : ''}</button>
+          <button type="button" class="mail-folder-btn" id="mOpenDraftsBtn"><span style="display:inline-flex;align-items:center;gap:7px;">${svgIcon('<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>', 13)} Brouillons locaux</span>${drafts.items().length ? `<span class="mail-side-count">${drafts.items().length}</span>` : ''}</button>
+          <button type="button" class="mail-folder-btn" id="mOpenOutboxBtn" style="${queueNeedsAnswer() ? 'color:var(--t-warn);font-weight:700;' : ''}"><span style="display:inline-flex;align-items:center;gap:7px;">${svgIcon('<line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/>', 13)} Boîte d’envoi</span>${queueCount() ? `<span class="mail-side-count">${queueCount()}</span>` : ''}</button>
 
           <div class="mail-side-head"><span>CATÉGORIES</span></div>
           ${Object.entries(CAT_DEFS).map(([k, c]) => `<button type="button" class="mail-folder-btn ${mailState.filter === 'cat:' + k ? 'active' : ''}" data-mflt="cat:${k}"><span style="display:inline-flex;align-items:center;gap:7px;"><span style="width:8px;height:8px;border-radius:99px;background:${c.color};display:inline-block;"></span>${c.label}</span></button>`).join('')}
@@ -1681,8 +1788,9 @@ function renderMailView() {
                 <option value="off" ${readingPane === 'off' ? 'selected' : ''}>Liste</option>
               </select>
             </div>
+            <div id="mBulkBox">${bulkBarHtml()}</div>
           </div>
-          <div class="mail-list-scroll" id="mListContainer">${buildListItemsHtml(filtered)}</div>
+          <div class="mail-list-scroll" id="mListContainer" tabindex="0" aria-label="Messages">${buildListItemsHtml(filtered)}</div>
         </div>
 
         ${readingPane === 'off' ? '' : `
@@ -1695,20 +1803,20 @@ function renderMailView() {
                     <button type="button" class="t-btn t-btn-sm t-btn-primary" id="mRep">Répondre</button>
                     <button type="button" class="t-btn t-btn-sm" id="mRepAll">À tous</button>
                     <button type="button" class="t-btn t-btn-sm" id="mFwd">Transférer</button>
-                    <button type="button" class="t-btn t-btn-sm" id="mArchiveBtn" title="Archiver ce message">${svgIcon('<polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/>', 13)}</button>
+                    ${msg.isFile ? '' : `<button type="button" class="t-btn t-btn-sm" id="mArchiveBtn" title="Archiver ce message">${svgIcon('<polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/>', 13)}</button>
                     <button type="button" class="t-btn t-btn-sm" id="mToggleSeenBtn" title="Marquer Lu / Non lu">${msg.seen ? svgIcon('<rect x="2" y="4" width="20" height="16" rx="2.5"/><polyline points="22 6 12 13 2 6"/>', 13) : svgIcon('<polyline points="20 6 9 17 4 12"/>', 13)}</button>
                     <select class="t-select mail-compact-sel" id="mMoveSel" title="Déplacer vers un dossier">
                       <option value="">Déplacer…</option>
-                      ${orderedFolders.filter((f) => f.path !== mailState.activeFolder).map((f) => `<option value="${esc(f.path)}">${esc(f.name)}</option>`).join('')}
+                      ${(isUnifiedMode ? folderCache.get(msgAccountId) || [] : orderedFolders).filter((f) => f.path !== (msg.folder || mailState.activeFolder)).map((f) => `<option value="${esc(f.path)}">${esc(f.name)}</option>`).join('')}
                     </select>
                     <select class="t-select mail-compact-sel" id="mCatSel" title="Assigner une catégorie">
                       <option value="">Catégorie</option>
                       ${Object.entries(CAT_DEFS).map(([k, c]) => `<option value="${k}" ${msgCat === k ? 'selected' : ''}>${c.label}</option>`).join('')}
-                    </select>
+                    </select>`}
                     <button type="button" class="t-btn t-btn-sm" id="mExpandReaderBtn" title="Ouvrir en grande fenêtre">${svgIcon('<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>', 13)}</button>
                     <button type="button" class="t-btn t-btn-sm" id="mPrintBtn" title="Imprimer">${svgIcon('<polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/>', 13)}</button>
-                    <button type="button" class="t-btn t-btn-sm" id="mStar" title="Important">${msg.flagged ? svgIcon('<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" fill="currentColor"/>', 13) : svgIcon('<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>', 13)}</button>
-                    <button type="button" class="t-btn t-btn-sm t-btn-danger" id="mDel" title="Supprimer">${svgIcon('<polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>', 13)}</button>
+                    ${msg.isFile ? '' : `<button type="button" class="t-btn t-btn-sm" id="mStar" title="Important">${msg.flagged ? svgIcon('<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" fill="currentColor"/>', 13) : svgIcon('<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>', 13)}</button>
+                    <button type="button" class="t-btn t-btn-sm t-btn-danger" id="mDel" title="Supprimer">${svgIcon('<polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>', 13)}</button>`}
                   </div>
                 </div>
                 <div class="mail-sender-card">
@@ -1722,6 +1830,7 @@ function renderMailView() {
                   </div>
                 </div>
                 ${msgSafety ? renderSafetyBadge(msgSafety) : ''}
+                <div id="mInvite" style="display:none;"></div>
                 ${msg.attachments?.length ? `
                   <div class="t-row" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--t-border);flex-wrap:wrap;align-items:center;">
                     <span style="font-size:0.75rem;font-weight:700;color:var(--t-muted);">${msg.attachments.length} pièce(s) jointe(s) :</span>
@@ -1737,7 +1846,7 @@ function renderMailView() {
                   <button type="button" class="t-btn t-btn-sm" id="mShowRemoteImgs">Afficher les images</button>
                 </div>
               </div>
-              <iframe class="mail-reader-iframe" id="mFrame" sandbox=""></iframe>
+              <iframe class="mail-reader-iframe" id="mFrame" sandbox="allow-same-origin allow-modals"></iframe>
             `}
           </div>
         `}
@@ -1752,11 +1861,19 @@ function renderMailView() {
       const imgBar = v.querySelector('#mRemoteImgBar') as HTMLElement | null;
       if (imgBar && blockedCount > 0) imgBar.style.display = 'flex';
       fr.srcdoc = srcdoc;
+      fr.dataset.key = msgKey(msg);
+      if (readScroll) fr.addEventListener('load', () => fr.contentWindow?.scrollTo(0, readScroll), { once: true });
+      watchMailLinks(fr);
     }
+    const inv = v.querySelector('#mInvite') as HTMLElement | null;
+    if (inv && msg.calendar) mountInvitation(inv, msg, inviteDeps(msgAccountId));
   }
+  const scrollBox = v.querySelector('#mListContainer');
+  if (scrollBox) scrollBox.scrollTop = listScroll;
+  if (typing !== null) { const s = v.querySelector<HTMLInputElement>('#mSearch'); s?.focus(); s?.setSelectionRange(typing, typing); }
 
   const openMailReaderModal = (targetMsg: MailMessage) => {
-    const { srcdoc, blockedCount, msgKey } = buildSanitizedMailHtml(targetMsg);
+    const { srcdoc, blockedCount, imgKey } = buildSanitizedMailHtml(targetMsg);
     const rep = analyzeMailSafety(targetMsg);
     const targetAccId = targetMsg.accountId || msgAccountId;
     const modal = openModal(`
@@ -1773,10 +1890,11 @@ function renderMailView() {
             <button type="button" class="t-btn t-btn-sm" id="mrRepAll">↩↩ À tous</button>
             <button type="button" class="t-btn t-btn-sm" id="mrFwd">↪ Transférer</button>
             <button type="button" class="t-btn t-btn-sm" id="mrPrint">🖨️</button>
-            <button type="button" class="t-btn t-btn-sm t-btn-danger" id="mrDel">🗑</button>
+            ${targetMsg.isFile ? '' : '<button type="button" class="t-btn t-btn-sm t-btn-danger" id="mrDel" aria-label="Supprimer">🗑</button>'}
             <button type="button" class="t-btn t-btn-sm" id="mrCl">✕ Fermer</button>
           </div>
         </div>
+        <div id="mrInvite" style="display:none;"></div>
         ${targetMsg.attachments?.length ? `
           <div class="t-row" style="flex-wrap:wrap;align-items:center;">
             <span style="font-size:0.75rem;font-weight:700;color:var(--t-muted);">📎 ${targetMsg.attachments.length} pièce(s) jointe(s) :</span>
@@ -1789,38 +1907,29 @@ function renderMailView() {
             <button type="button" class="t-btn t-btn-sm" id="mrShowImgs">Afficher les images</button>
           </div>
         ` : ''}
-        <iframe id="mrFrame" sandbox="" style="flex:1;width:100%;border:1px solid var(--t-border);border-radius:10px;background:#ffffff;"></iframe>
+        <iframe id="mrFrame" sandbox="allow-same-origin allow-modals" style="flex:1;width:100%;border:1px solid var(--t-border);border-radius:10px;background:#ffffff;"></iframe>
       </div>
     `);
     modal.style.width = 'min(940px, 94vw)';
 
     const fr = modal.querySelector('#mrFrame') as HTMLIFrameElement;
     fr.srcdoc = srcdoc;
+    watchMailLinks(fr);
+    if (targetMsg.calendar) mountInvitation(modal.querySelector('#mrInvite') as HTMLElement, targetMsg, inviteDeps(targetAccId));
 
     modal.querySelector('#mrCl')?.addEventListener('click', closeModal);
-    modal.querySelector('#mrRep')?.addEventListener('click', () => { closeModal(); openComposeModal({ to: targetMsg.from, subject: targetMsg.subject.startsWith('Re:') ? targetMsg.subject : `Re: ${targetMsg.subject}`, isReply: true, quote: targetMsg.text }); });
-    modal.querySelector('#mrRepAll')?.addEventListener('click', () => {
-      closeModal();
-      const myEmail = (activeAcc?.email || '').toLowerCase();
-      const all = [targetMsg.from, ...targetMsg.to.split(',').map((s) => s.trim())].filter((addr) => addr && (!myEmail || !addr.toLowerCase().includes(myEmail)));
-      openComposeModal({ to: Array.from(new Set(all)).join(', '), subject: targetMsg.subject.startsWith('Re:') ? targetMsg.subject : `Re: ${targetMsg.subject}`, isReply: true, quote: targetMsg.text });
-    });
-    modal.querySelector('#mrFwd')?.addEventListener('click', () => { closeModal(); openComposeModal({ subject: targetMsg.subject.startsWith('Tr:') ? targetMsg.subject : `Tr: ${targetMsg.subject}`, quote: targetMsg.text }); });
-    modal.querySelector('#mrPrint')?.addEventListener('click', () => { fr.contentWindow?.print(); });
+    modal.querySelector('#mrRep')?.addEventListener('click', () => { closeModal(); void answerMail(targetMsg, 'reply'); });
+    modal.querySelector('#mrRepAll')?.addEventListener('click', () => { closeModal(); void answerMail(targetMsg, 'all'); });
+    modal.querySelector('#mrFwd')?.addEventListener('click', () => { closeModal(); void answerMail(targetMsg, 'forward'); });
+    modal.querySelector('#mrPrint')?.addEventListener('click', () => printMail(fr, targetMsg));
     modal.querySelector('#mrShowImgs')?.addEventListener('click', () => {
-      allowRemoteImagesUids.add(msgKey);
+      allowRemoteImagesUids.add(imgKey);
       fr.srcdoc = buildSanitizedMailHtml(targetMsg).srcdoc;
       (modal.querySelector('#mrRemoteImgBar') as HTMLElement | null)?.remove();
     });
     const delBtn = modal.querySelector('#mrDel');
     delBtn?.addEventListener('click', async () => {
-      const folder = targetMsg.folder || mailState.activeFolder;
-      if (mailPrefs.confirmDelete && !await confirm('Supprimer ce message ?')) return;
-      await rustApi.mailDelete(targetAccId, folder, targetMsg.uid);
-      mailState.messages = mailState.messages.filter((m) => !(m.uid === targetMsg.uid && (m.accountId || targetAccId) === targetAccId));
-      if (mailState.selectedMsg?.uid === targetMsg.uid) mailState.selectedMsg = null;
-      if (delBtn.isConnected) closeModal();
-      renderMailView();
+      if (await removeMessages([{ ...targetMsg, accountId: targetAccId }]) && delBtn.isConnected) closeModal();
     });
     modal.querySelectorAll<HTMLButtonElement>('[data-mr-att]').forEach((b) => b.addEventListener('click', async () => {
       const att = targetMsg.attachments?.[Number(b.dataset.mrAtt)];
@@ -1830,8 +1939,9 @@ function renderMailView() {
     }));
   };
 
+  openMailReader = openMailReaderModal;
   const openMailByUid = async (uid: number, accountIdHint: string, forceModal: boolean) => {
-    const sum = mailState.messages.find((m) => m.uid === uid && (!accountIdHint || !m.accountId || m.accountId === accountIdHint));
+    const sum = (mailState.found?.list || mailState.messages).find((m) => m.uid === uid && (!accountIdHint || !m.accountId || m.accountId === accountIdHint));
     const accId = accountIdHint || sum?.accountId || msgAccountId;
     const folderPath = sum?.folder || mailState.activeFolder;
     const readerEl = v.querySelector('.mail-col-reader');
@@ -1850,6 +1960,7 @@ function renderMailView() {
       loaded.accountId = accId;
       loaded.accountEmail = sum?.accountEmail || mailState.accounts.find((a) => a.id === accId)?.email || '';
       mailState.selectedMsg = loaded;
+      if (isUnifiedMode && !folderCache.has(accId)) await foldersOf(accId).catch(() => {});
       renderMailView();
       if (forceModal || readingPane === 'off') {
         openMailReaderModal(loaded);
@@ -1860,23 +1971,71 @@ function renderMailView() {
     }
   };
 
+  openMailNow = (uid, acc) => openMailByUid(uid, acc, false);
+  const paintPicked = () => {
+    v.querySelectorAll<HTMLElement>('[data-mkey]').forEach((el) => {
+      const on = mailState.picked.has(el.dataset.mkey!);
+      el.style.boxShadow = on ? 'inset 0 0 0 2px var(--t-accent)' : '';
+      const box = el.querySelector<HTMLInputElement>('[data-mpick]');
+      if (box) box.checked = on;
+    });
+    v.querySelector('#mBulkBox')!.innerHTML = bulkBarHtml();
+    bindBulk();
+  };
+  const pick = (key: string, range: boolean) => {
+    const keys = [...v.querySelectorAll<HTMLElement>('[data-mkey]')].map((el) => el.dataset.mkey!);
+    const a = keys.indexOf(mailState.pickedLast), b = keys.indexOf(key);
+    if (range && a >= 0 && b >= 0) keys.slice(Math.min(a, b), Math.max(a, b) + 1).forEach((k) => mailState.picked.add(k));
+    else if (mailState.picked.has(key)) mailState.picked.delete(key);
+    else mailState.picked.add(key);
+    mailState.pickedLast = key;
+    paintPicked();
+  };
+  const pickedMessages = () => (mailState.found?.list || mailState.messages).filter((m) => mailState.picked.has(msgKey(m)));
+  const pickAll = () => { getFilteredMessages().forEach((m) => mailState.picked.add(msgKey(m))); paintPicked(); };
+  const bindBulk = () => {
+    v.querySelectorAll<HTMLButtonElement>('[data-bulk]').forEach((b) => b.addEventListener('click', async () => {
+      const list = pickedMessages();
+      const what = b.dataset.bulk;
+      if (what === 'all') return pickAll();
+      if (what === 'none') { mailState.picked.clear(); return paintPicked(); }
+      b.disabled = true;
+      if (what === 'delete') await removeMessages(list);
+      else if (what === 'archive') await archiveMessages(list);
+      else await markMessages(list, 'seen', what === 'seen');
+      b.disabled = false;
+    }));
+    v.querySelector('#mBulkMove')?.addEventListener('change', (e) => { const dest = (e.target as HTMLSelectElement).value; if (dest) void moveMessages(pickedMessages(), dest); });
+  };
+  bindBulk();
+  v.querySelector('#mListContainer')?.addEventListener('keydown', (ev) => {
+    const e = ev as KeyboardEvent;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') { e.preventDefault(); pickAll(); }
+    else if (e.key === 'Delete') { e.preventDefault(); const l = pickedMessages(); if (l.length) void removeMessages(l); else if (msg && !msg.isFile) void removeMessages([msg]); }
+    else if (e.key === 'Escape' && mailState.picked.size) { mailState.picked.clear(); paintPicked(); }
+  });
   const bindListHandlers = () => {
     v.querySelectorAll<HTMLElement>('[data-muid]').forEach((el) => {
       const uid = Number(el.dataset.muid);
       const accHint = el.dataset.macc || '';
-      el.addEventListener('dragstart', (e) => {
-        e.dataTransfer?.setData('application/x-t365-uid', el.dataset.muid || '');
-        e.dataTransfer?.setData('application/x-t365-acc', accHint);
+      const key = el.dataset.mkey || '';
+      makeDraggable(el, () => ({ label: mailState.picked.has(key) ? `${mailState.picked.size} message(s)` : el.querySelector('.mail-item-subj')?.textContent || 'Message', target: '[data-mf-drag]' }), (row) => {
+        const dest = row.dataset.mfDrag || '';
+        const list = mailState.picked.has(key) ? pickedMessages() : (mailState.found?.list || mailState.messages).filter((m) => msgKey(m) === key);
+        if (dest && !isUnifiedMode) void moveMessages(list, dest);
       });
-      el.addEventListener('click', () => openMailByUid(uid, accHint, false));
+      el.querySelector('[data-mpick]')?.addEventListener('click', (e) => { e.stopPropagation(); pick(key, (e as MouseEvent).shiftKey); });
+      el.addEventListener('click', (e) => {
+        if (e.ctrlKey || e.metaKey || e.shiftKey) { e.preventDefault(); pick(key, e.shiftKey); return; }
+        if (mailState.picked.size) { mailState.picked.clear(); paintPicked(); }
+        mailState.pickedLast = key;
+        void openMailByUid(uid, accHint, false);
+      });
       el.addEventListener('dblclick', () => openMailByUid(uid, accHint, true));
     });
-    v.querySelector('#mLoadOlderBtn')?.addEventListener('click', async () => {
-      mailPrefs.messageLimit = Math.min(400, (mailPrefs.messageLimit || 40) + 40);
-      await rustApi.storeSet('mail_prefs', mailPrefs);
-      showToast(`Chargement des ${mailPrefs.messageLimit} derniers messages…`);
-      refreshMail(false);
-    });
+    v.querySelector('#mLoadOlderBtn')?.addEventListener('click', (e) => { (e.target as HTMLButtonElement).disabled = true; void loadOlderMessages(); });
+    v.querySelector('#mFindAll')?.addEventListener('click', () => void searchOnServer());
+    v.querySelector('#mStopFind')?.addEventListener('click', () => { mailState.found = null; mailState.search = ''; mailState.picked.clear(); renderMailView(); });
   };
   bindListHandlers();
 
@@ -1926,39 +2085,16 @@ function renderMailView() {
     renderMailView();
   }));
   v.querySelectorAll<HTMLElement>('[data-mf-drag]').forEach((row) => {
-    row.addEventListener('dragstart', (e) => {
-      e.dataTransfer?.setData('application/x-t365-folder', row.dataset.mfDrag || '');
-    });
-    row.addEventListener('dragover', (e) => {
-      e.preventDefault();
-      row.style.outline = '2px dashed var(--t-accent)';
-      row.style.borderRadius = '8px';
-    });
-    row.addEventListener('dragleave', () => { row.style.outline = ''; });
-    row.addEventListener('drop', async (e) => {
-      e.preventDefault();
-      row.style.outline = '';
-      const targetPath = row.dataset.mfDrag || '';
-      const droppedUid = Number(e.dataTransfer?.getData('application/x-t365-uid') || 0);
-      const droppedAcc = e.dataTransfer?.getData('application/x-t365-acc') || mailState.activeAccountId;
-      const droppedFolder = e.dataTransfer?.getData('application/x-t365-folder') || '';
-      if (droppedUid > 0 && targetPath && targetPath !== mailState.activeFolder) {
-        try {
-          await rustApi.mailMove(droppedAcc, mailState.activeFolder, targetPath, droppedUid);
-          mailState.messages = mailState.messages.filter((m) => !(m.uid === droppedUid && (m.accountId || droppedAcc) === droppedAcc));
-          if (mailState.selectedMsg?.uid === droppedUid) mailState.selectedMsg = null;
-          showToast(`Message déplacé vers ${orderedFolders.find((f) => f.path === targetPath)?.name || targetPath}`);
-          renderMailView();
-        } catch (err) { showToast('Erreur de déplacement : ' + String(err)); }
-      } else if (droppedFolder && targetPath && droppedFolder !== targetPath) {
-        const order = orderedFolders.map((f) => f.path).filter((p) => p !== droppedFolder);
-        const idx = order.indexOf(targetPath);
-        order.splice(idx >= 0 ? idx : order.length, 0, droppedFolder);
-        if (!mailPrefs.folderOrder) mailPrefs.folderOrder = {};
-        mailPrefs.folderOrder[mailState.activeAccountId] = order;
-        await rustApi.storeSet('mail_prefs', mailPrefs);
-        renderMailView();
-      }
+    const moved = row.dataset.mfDrag || '';
+    makeDraggable(row, () => ({ label: row.textContent?.trim() || moved, target: '[data-mf-drag]' }), async (to) => {
+      const targetPath = to.dataset.mfDrag || '';
+      if (!targetPath || targetPath === moved) return;
+      const order = orderedFolders.map((f) => f.path).filter((p) => p !== moved);
+      const idx = order.indexOf(targetPath);
+      order.splice(idx >= 0 ? idx : order.length, 0, moved);
+      (mailPrefs.folderOrder ||= {})[mailState.activeAccountId] = order;
+      await saveMailPrefs();
+      renderMailView();
     });
   });
   v.querySelector('#mPrefsBtn')?.addEventListener('click', () => openMailSettingsModal());
@@ -1981,11 +2117,11 @@ function renderMailView() {
     const d = (mailPrefs.delegates || []).find((x) => x.id === b.dataset.mdelegSend);
     if (!d) return;
     if (d.permission === 'read_only') {
-      showToast(`Boîte déléguée ${d.email} en lecture seule.`);
+      showToast(`${d.email} est seulement notée ici. Pour lire cette boîte, ajoutez-la avec « + Boîte ».`);
       return;
     }
     const fromVal = d.name ? `${d.name} <${d.email}>` : d.email;
-    openComposeModal({ fromOverride: fromVal });
+    openComposeModal({ fromOverride: fromVal, accountId: d.accountId });
   }));
   v.querySelector('#mAccSel')?.addEventListener('change', (e) => {
     mailState.activeAccountId = (e.target as HTMLSelectElement).value;
@@ -1994,10 +2130,11 @@ function renderMailView() {
   });
   v.querySelector('#mEml')?.addEventListener('click', async () => {
     const p = await rustApi.pickFile([{ name: 'E-mail (.eml)', extensions: ['eml'] }]);
-    if (p[0]) { mailState.selectedMsg = await rustApi.mailOpenEml(p[0]); renderMailView(); }
+    if (p[0]) await openEmlFile(p[0]);
   });
   v.querySelector('#mSearch')?.addEventListener('input', (e) => {
     mailState.search = (e.target as HTMLInputElement).value;
+    mailState.found = null;
     const nextList = getFilteredMessages();
     const listBox = v.querySelector('#mListContainer') as HTMLElement | null;
     const countBadge = v.querySelector('#mCountBadge') as HTMLElement | null;
@@ -2009,20 +2146,17 @@ function renderMailView() {
       countBadge.textContent = String(nextList.length);
     }
   });
-  v.querySelectorAll<HTMLButtonElement>('[data-mf]').forEach((b) => b.addEventListener('click', () => { mailState.activeFolder = b.dataset.mf || 'INBOX'; mailState.selectedMsg = null; refreshMail(false); }));
+  v.querySelector('#mSearch')?.addEventListener('keydown', (e) => { if ((e as KeyboardEvent).key === 'Enter' && mailState.search.trim().length > 1) void searchOnServer(); });
+  v.querySelectorAll<HTMLButtonElement>('[data-mf]').forEach((b) => b.addEventListener('click', () => { mailState.activeFolder = b.dataset.mf || 'INBOX'; mailState.selectedMsg = null; mailState.picked.clear(); mailState.messages = []; refreshMail(false); }));
   v.querySelectorAll<HTMLButtonElement>('[data-mflt]').forEach((b) => b.addEventListener('click', () => { mailState.filter = b.dataset.mflt || 'all'; renderMailView(); }));
-  v.querySelector('#mRep')?.addEventListener('click', () => msg && openComposeModal({ to: msg.from, subject: msg.subject.startsWith('Re:') ? msg.subject : `Re: ${msg.subject}`, isReply: true, quote: msg.text }));
-  v.querySelector('#mRepAll')?.addEventListener('click', () => {
-    if (!msg) return;
-    const ccOthers = (msg.to || '').split(/[,;]/).map((s) => s.trim()).filter((s) => s && (!activeAcc || !s.toLowerCase().includes(activeAcc.email.toLowerCase()))).join(', ');
-    openComposeModal({ to: msg.from, cc: ccOthers, subject: msg.subject.startsWith('Re:') ? msg.subject : `Re: ${msg.subject}`, isReply: true, quote: msg.text });
-  });
-  v.querySelector('#mFwd')?.addEventListener('click', () => msg && openComposeModal({ to: '', subject: `Tr: ${msg.subject}`, isReply: true, quote: msg.text }));
+  v.querySelector('#mRep')?.addEventListener('click', () => msg && void answerMail(msg, 'reply'));
+  v.querySelector('#mRepAll')?.addEventListener('click', () => msg && void answerMail(msg, 'all'));
+  v.querySelector('#mFwd')?.addEventListener('click', () => msg && void answerMail(msg, 'forward'));
   v.querySelector('#mOpenDraftsBtn')?.addEventListener('click', () => openDraftsModal());
-  v.querySelector('#mOpenOutboxBtn')?.addEventListener('click', () => openOutboxModal());
+  v.querySelector('#mOpenOutboxBtn')?.addEventListener('click', () => openOutbox());
   v.querySelector('#mShowRemoteImgs')?.addEventListener('click', () => {
     if (!msg) return;
-    allowRemoteImagesUids.add(`${msgAccountId}:${msg.uid}`);
+    allowRemoteImagesUids.add(buildSanitizedMailHtml(msg).imgKey);
     renderMailView();
   });
   v.querySelector('#mToggleSeenBtn')?.addEventListener('click', async () => {
@@ -2037,35 +2171,13 @@ function renderMailView() {
       renderMailView();
     } catch (e) { showToast('Impossible de modifier le statut Lu/Non lu : ' + String(e)); }
   });
-  v.querySelector('#mArchiveBtn')?.addEventListener('click', async () => {
-    if (!msg) return;
-    const arch = mailState.folders.find((f) => f.specialUse === '\\Archive' || /^archives?$/i.test(f.name));
-    const dest = arch?.path || 'Archives';
-    try {
-      if (!arch) await rustApi.mailCreateFolder(msgAccountId, dest).catch(() => {});
-      await rustApi.mailMove(msgAccountId, msg.folder || mailState.activeFolder, dest, msg.uid);
-      mailState.messages = mailState.messages.filter((m) => !(m.uid === msg.uid && (!m.accountId || m.accountId === msgAccountId)));
-      mailState.selectedMsg = null;
-      showToast('📦 Message archivé !');
-      renderMailView();
-    } catch (e) { showToast('Impossible d’archiver : ' + String(e)); }
-  });
-  v.querySelector('#mMoveSel')?.addEventListener('change', async (e) => {
-    const dest = (e.target as HTMLSelectElement).value;
-    if (!msg || !dest) return;
-    try {
-      await rustApi.mailMove(msgAccountId, msg.folder || mailState.activeFolder, dest, msg.uid);
-      mailState.messages = mailState.messages.filter((m) => !(m.uid === msg.uid && (!m.accountId || m.accountId === msgAccountId)));
-      mailState.selectedMsg = null;
-      showToast(`📁 Message déplacé vers ${orderedFolders.find((f) => f.path === dest)?.name || dest}`);
-      renderMailView();
-    } catch (err) { showToast('Impossible de déplacer : ' + String(err)); }
-  });
+  v.querySelector('#mArchiveBtn')?.addEventListener('click', () => msg && void archiveMessages([msg]));
+  v.querySelector('#mMoveSel')?.addEventListener('change', (e) => { const dest = (e.target as HTMLSelectElement).value; if (msg && dest) void moveMessages([msg], dest); });
   v.querySelector('#mCatSel')?.addEventListener('change', async (e) => {
     if (!msg) return;
     const val = (e.target as HTMLSelectElement).value;
     if (!mailPrefs.categories) mailPrefs.categories = {};
-    const key = `${msgAccountId}:${msg.uid}`;
+    const key = msgKey(msg);
     if (val) mailPrefs.categories[key] = val;
     else delete mailPrefs.categories[key];
     await rustApi.storeSet('mail_prefs', mailPrefs);
@@ -2073,7 +2185,7 @@ function renderMailView() {
   });
   v.querySelector('#mPrintBtn')?.addEventListener('click', () => {
     const fr = v.querySelector('#mFrame') as HTMLIFrameElement | null;
-    fr?.contentWindow?.print();
+    if (fr && msg) printMail(fr, msg);
   });
   v.querySelector('#mSaveAllAtt')?.addEventListener('click', async () => {
     if (!msg?.attachments?.length) return;
@@ -2093,22 +2205,235 @@ function renderMailView() {
     if (item) item.flagged = nxt;
     renderMailView();
   });
-  v.querySelector('#mDel')?.addEventListener('click', async () => {
-    if (!msg) return;
-    const folder = msg.folder || mailState.activeFolder;
-    if (mailPrefs.confirmDelete && !await confirm('Supprimer ce message ?')) return;
-    await rustApi.mailDelete(msgAccountId, folder, msg.uid);
-    mailState.messages = mailState.messages.filter((m) => !(m.uid === msg.uid && (!m.accountId || m.accountId === msgAccountId)));
-    // Another message may have been opened in the meantime.
-    if (mailState.selectedMsg === msg) mailState.selectedMsg = null;
-    renderMailView();
-  });
+  v.querySelector('#mDel')?.addEventListener('click', () => msg && void removeMessages([msg]));
   v.querySelectorAll<HTMLButtonElement>('[data-matt]').forEach((b) => b.addEventListener('click', async () => {
     const att = msg?.attachments?.[Number(b.dataset.matt)];
     if (!att) return;
     const out = await rustApi.saveFilePath(att.filename);
     if (out) { await rustApi.writeBase64File(out, att.contentBase64); showToast('Pièce jointe enregistrée !'); }
   }));
+}
+
+let openMailReader: ((m: MailMessage) => void) | null = null;
+let openMailNow: ((uid: number, acc: string) => Promise<void>) | null = null;
+const inviteDeps = (accountId: string) => ({ accounts: mailState.accounts, accountId, showToast, openCalendar: () => { closeModal(); void switchApp('calendar'); } });
+
+async function openEmlFile(path: string) {
+  try {
+    mailState.selectedMsg = { ...await rustApi.mailOpenEml(path), isFile: true };
+  } catch (e) { return showToast('Ce message est illisible : ' + String(e)); }
+  renderMailView();
+  // The « list only » layout has no place to read it.
+  if (mailPrefs.readingPane === 'off' && mailState.accounts.length) openMailReader?.(mailState.selectedMsg);
+}
+
+/** Scripts stay forbidden in the message: this page listens to its links. */
+function watchMailLinks(fr: HTMLIFrameElement) {
+  const handle = async (e: MouseEvent) => {
+    const a = (e.target as Element | null)?.closest?.('a[href],area[href]');
+    if (!a) return;
+    e.preventDefault();
+    const href = (a.getAttribute('href') || '').trim();
+    const mail = href.match(/^mailto:([^?]*)/i);
+    if (mail) { let to = mail[1]; try { to = decodeURIComponent(to); } catch { /* as it is */ } void openComposeModal({ to }); return; }
+    let url: URL;
+    try { url = new URL(href); } catch { return; }
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return showToast('Ce lien n’est pas une adresse web : il n’a pas été ouvert.');
+    const said = (a.textContent || '').trim().match(/^(?:https?:\/\/)?((?:[\w-]+\.)+[a-z]{2,})(?:[/?#:]|$)/i)?.[1]?.toLowerCase().replace(/^www\./, '');
+    const real = url.hostname.toLowerCase().replace(/^www\./, '');
+    const trap = said && said !== real && !real.endsWith('.' + said) ? `\n\nAttention : le texte du lien indique « ${said} », mais il mène à « ${real} ».` : '';
+    const shown = url.href.length > 300 ? url.href.slice(0, 300) + '…' : url.href;
+    if (await confirm(`Ouvrir cette page dans votre navigateur ?\n\n${shown}${trap}`)) await rustApi.openExternal(url.href);
+  };
+  fr.addEventListener('load', () => {
+    fr.contentDocument?.addEventListener('click', (e) => void handle(e));
+    fr.contentDocument?.addEventListener('auxclick', (e) => e.preventDefault());
+  });
+}
+
+function printMail(fr: HTMLIFrameElement, m: MailMessage) {
+  const d = fr.contentDocument;
+  if (!d?.body) return;
+  const head = d.createElement('div');
+  head.style.cssText = 'border-bottom:1px solid #999;margin-bottom:14px;padding-bottom:10px;';
+  for (const [i, line] of [m.subject || '(Sans objet)', `De : ${m.from}`, `À : ${m.to}`, ...(m.cc ? [`Cc : ${m.cc}`] : []), new Date(m.date).toLocaleString('fr-FR')].entries()) {
+    const el = d.createElement(i ? 'div' : 'h2');
+    el.textContent = line;
+    head.appendChild(el);
+  }
+  d.body.prepend(head);
+  try { fr.contentWindow?.print(); } finally { head.remove(); }
+}
+
+/** Addresses of a header; a comma inside a quoted name does not separate. */
+function splitAddresses(s: string): string[] {
+  return (s.match(/(?:"(?:\\.|[^"\\])*"|[^,;"])+/g) || []).map((x) => x.trim()).filter(Boolean);
+}
+const addressOf = (s: string) => (s.match(/<([^<>]+)>\s*$/)?.[1] ?? s).trim().toLowerCase();
+
+async function answerMail(m: MailMessage, how: 'reply' | 'all' | 'forward') {
+  const subject = m.subject || '';
+  const quote = m.text || '';
+  const thread = { references: [m.references, m.messageId].filter(Boolean).join(' ') };
+  if (how === 'forward') {
+    let attachmentPaths: string[] = [];
+    if (m.attachments?.length) {
+      try { attachmentPaths = await rustApi.mailAttachmentsToFiles(m.attachments.map((a) => [a.filename, a.contentBase64])); }
+      catch (e) { return showToast('Les pièces jointes n’ont pas pu être reprises, le transfert est annulé : ' + String(e)); }
+    }
+    return openComposeModal({
+      accountId: m.accountId, subject: /^(tr|fwd?)\s*:/i.test(subject) ? subject : `Tr: ${subject}`, isReply: true, attachmentPaths, ...thread,
+      quote, quoteHtml: m.html,
+      quoteHeader: `Message transféré — De : ${m.from} • Date : ${new Date(m.date).toLocaleString('fr-FR')} • À : ${m.to} • Objet : ${subject}`
+    });
+  }
+  const mine = new Set(mailState.accounts.map((a) => a.email.toLowerCase()));
+  // Answering one's own message goes on with the same people.
+  const own = mine.has(addressOf(m.from));
+  const to = own ? splitAddresses(m.to) : splitAddresses(m.replyTo || m.from);
+  const seen = new Set([...mine, ...to.map(addressOf)]);
+  const cc = how === 'all' ? [...(own ? [] : splitAddresses(m.to)), ...splitAddresses(m.cc || '')].filter((a) => { const k = addressOf(a); if (seen.has(k)) return false; seen.add(k); return true; }) : [];
+  return openComposeModal({
+    accountId: m.accountId, to: to.join(', '), cc: cc.join(', '), subject: /^re\s*:/i.test(subject) ? subject : `Re: ${subject}`,
+    isReply: true, quote, quoteHtml: m.html, quoteHeader: `Le ${new Date(m.date).toLocaleString('fr-FR')}, ${m.from} a écrit :`, inReplyTo: m.messageId, ...thread
+  });
+}
+
+const byFolder = (list: MailMessage[]) => {
+  const out = new Map<string, { acc: string; folder: string; list: MailMessage[] }>();
+  for (const m of list) {
+    const acc = m.accountId || realAccount()?.id || '', folder = m.folder || mailState.activeFolder;
+    const k = `${acc}|${folder}`;
+    if (!out.has(k)) out.set(k, { acc, folder, list: [] });
+    out.get(k)!.list.push(m);
+  }
+  return [...out.values()];
+};
+function dropMessages(list: MailMessage[]) {
+  const keys = new Set(list.map(msgKey));
+  const keep = (m: MailMessage) => !keys.has(msgKey(m));
+  mailState.messages = mailState.messages.filter(keep);
+  if (mailState.found) mailState.found.list = mailState.found.list.filter(keep);
+  keys.forEach((k) => mailState.picked.delete(k));
+  if (mailState.selectedMsg && !mailState.selectedMsg.isFile && !keep(mailState.selectedMsg)) mailState.selectedMsg = null;
+}
+/** `act` moves the messages of one folder; they can be brought back when the server gives their new numbers. */
+async function relocate(list: MailMessage[], act: (acc: string, folder: string, uids: number[]) => Promise<import('./api/tauriBridge').MailMoveResult>, done: string): Promise<boolean> {
+  const back: (() => Promise<unknown>)[] = [];
+  let ok = 0, sure = true;
+  for (const g of byFolder(list)) {
+    try {
+      const r = await act(g.acc, g.folder, g.list.map((m) => m.uid));
+      moveCategories(mailPrefs.categories, g.acc, g.folder, r.folder, r.uids);
+      dropMessages(g.list);
+      ok += g.list.length;
+      const news = r.uids.filter(([, b]) => b > 0);
+      if (r.permanent || news.length < g.list.length) sure = false;
+      else back.push(async () => {
+        const u = await rustApi.mailMoveMany(g.acc, r.folder, g.folder, news.map(([, b]) => b));
+        moveCategories(mailPrefs.categories, g.acc, r.folder, g.folder, u.uids);
+      });
+    } catch (e) { showToast(String(e)); }
+  }
+  renderMailView();
+  if (!ok) return false;
+  await saveMailPrefs();
+  const text = `${ok} message${ok > 1 ? 's' : ''} ${done.replace(/\(s\)/g, ok > 1 ? 's' : '')}`;
+  if (!sure) showToast(text);
+  else showUndoBar(() => text, 'Annuler', async () => {
+    try { for (const b of back) await b(); await saveMailPrefs(); } catch (e) { showToast('Impossible d’annuler : ' + String(e)); }
+    void refreshMail(false);
+  });
+  return true;
+}
+async function removeMessages(list: MailMessage[]): Promise<boolean> {
+  if (!list.length) return false;
+  if (mailPrefs.confirmDelete && !await confirm(list.length > 1 ? `Mettre ${list.length} messages à la corbeille ?` : 'Mettre ce message à la corbeille ?')) return false;
+  const inTrash: MailMessage[] = [];
+  let done = false;
+  for (const g of byFolder(list)) {
+    done = await relocate(g.list, async (acc, folder, uids) => {
+      try { return await rustApi.mailDeleteMany(acc, folder, uids, false); } catch (e) {
+        if (String(e) !== 'PERMANENT') throw e;
+        inTrash.push(...g.list);
+        throw 'Déjà dans la corbeille.';
+      }
+    }, 'à la corbeille') || done;
+  }
+  if (!inTrash.length || !await confirm(`Supprimer définitivement ${inTrash.length} message${inTrash.length > 1 ? 's' : ''} de la corbeille ?\n\nCette action ne peut pas être annulée.`)) return done;
+  return await relocate(inTrash, (acc, folder, uids) => rustApi.mailDeleteMany(acc, folder, uids, true), 'effacé(s) pour toujours') || done;
+}
+const moveMessages = (list: MailMessage[], dest: string) => relocate(list.filter((m) => (m.folder || mailState.activeFolder) !== dest), (acc, folder, uids) => rustApi.mailMoveMany(acc, folder, dest, uids),
+  `vers « ${mailState.folders.find((f) => f.path === dest)?.name || dest} »`);
+const archiveMessages = (list: MailMessage[]) => relocate(list, async (acc, folder, uids) => {
+  const arch = (await foldersOf(acc)).find((f) => f.specialUse === '\\Archive' || /^archives?$/i.test(f.name));
+  if (!arch) { await rustApi.mailCreateFolder(acc, 'Archives'); folderCache.delete(acc); }
+  return rustApi.mailMoveMany(acc, folder, arch?.path || 'Archives', uids);
+}, 'archivé(s)');
+async function markMessages(list: MailMessage[], flag: 'seen' | 'flagged', on: boolean) {
+  for (const g of byFolder(list)) {
+    try {
+      await rustApi.mailFlagMany(g.acc, g.folder, g.list.map((m) => m.uid), flag, on);
+      g.list.forEach((m) => { m[flag] = on; });
+      if (mailState.selectedMsg && g.list.some((m) => msgKey(m) === msgKey(mailState.selectedMsg!))) mailState.selectedMsg[flag] = on;
+    } catch (e) { showToast(String(e)); }
+  }
+  renderMailView();
+}
+
+/** Accounts and folder on screen. */
+const shownBoxes = () => (mailState.activeAccountId === '__ALL__' ? mailState.accounts.map((a) => ({ a, folder: 'INBOX' })) : mailState.accounts.filter((a) => a.id === mailState.activeAccountId).map((a) => ({ a, folder: mailState.activeFolder })));
+const owned = (a: MailAccount, l: MailMessage[]) => l.map((m) => ({ ...m, accountId: a.id, accountEmail: a.email }));
+
+async function loadOlderMessages() {
+  let got = 0;
+  for (const { a, folder } of shownBoxes()) {
+    const mine = mailState.messages.filter((m) => m.accountId === a.id).map((m) => m.uid);
+    if (!mine.length) continue;
+    try {
+      const l = owned(a, await rustApi.mailFetchOlder(a.id!, folder, Math.min(...mine), 40));
+      if (folder !== mailState.activeFolder) return;
+      got += l.length;
+      mailState.messages.push(...l);
+    } catch (e) { showToast(String(e)); got++; }
+  }
+  mailState.noOlder = !got;
+  if (!got) showToast('Il n’y a pas de message plus ancien.');
+  renderMailView();
+}
+
+async function searchOnServer() {
+  const q = mailState.search.trim();
+  showToast('Recherche sur le serveur…');
+  const list: MailMessage[] = [];
+  let failed = '';
+  for (const { a, folder } of shownBoxes()) {
+    try { list.push(...owned(a, await rustApi.mailSearch(a.id!, folder, q, 200))); } catch (e) { failed = String(e); }
+  }
+  if (q !== mailState.search.trim()) return;
+  if (failed && !list.length) return showToast('Recherche impossible : ' + failed);
+  mailState.found = { q, list };
+  mailState.picked.clear();
+  renderMailView();
+  showToast(list.length >= 200 ? 'Les 200 messages les plus récents sont affichés.' : `${list.length} message(s) trouvé(s).`);
+}
+
+/** Click on a notification of the system. */
+async function openNotified(target: string) {
+  const [what, a, b] = target.split('|');
+  if (what === 'outbox') { await switchApp('mail'); return openOutbox(); }
+  if (what === 'notes') { await switchApp('notes'); return (await openNotes()).openTask(a); }
+  if (what === 'calendar') { await switchApp('calendar'); return showDay(a || localIso()); }
+  if (what !== 'mail') return;
+  await switchApp('mail');
+  if (!mailState.accounts.some((x) => x.id === a)) return;
+  if (mailState.activeAccountId !== a) { mailState.activeAccountId = a; mailState.folders = []; }
+  mailState.activeFolder = 'INBOX';
+  mailState.selectedMsg = null;
+  mailState.search = '';
+  mailState.filter = 'all';
+  await refreshMail(!mailState.folders.length);
+  if (b) await openMailNow?.(Number(b), a);
 }
 
 async function openAccountModal(existing?: MailAccount, focusPassword = false) {
@@ -2353,7 +2678,7 @@ async function openAccountModal(existing?: MailAccount, focusPassword = false) {
   });
 }
 
-function openMailSettingsModal(tab: 'accounts' | 'reading' | 'sending' | 'rules' = 'accounts') {
+function openMailSettingsModal(tab: 'accounts' | 'reading' | 'sending' = 'accounts') {
   const box = openModal(`
     <div class="t-between" style="margin-bottom:12px;">
       <h3 style="margin:0;">⚙️ Paramètres de messagerie</h3>
@@ -2363,13 +2688,13 @@ function openMailSettingsModal(tab: 'accounts' | 'reading' | 'sending' | 'rules'
       <button type="button" class="tb-tab ${tab === 'accounts' ? 'active' : ''}" data-mpt="accounts">✉️ Mes comptes</button>
       <button type="button" class="tb-tab ${tab === 'sending' ? 'active' : ''}" data-mpt="sending">✍️ Signatures &amp; Envoi</button>
       <button type="button" class="tb-tab ${tab === 'reading' ? 'active' : ''}" data-mpt="reading">👁 Relevé &amp; Lecture</button>
-      <button type="button" class="tb-tab ${tab === 'rules' ? 'active' : ''}" data-mpt="rules">⭐ Règles de tri</button>
+      <button type="button" class="tb-tab" data-mpt="rules">⭐ Règles de tri</button>
     </div>
     <div id="mpBody"></div>
   `);
 
   box.querySelector('#mpCl')!.addEventListener('click', closeModal);
-  box.querySelectorAll<HTMLButtonElement>('[data-mpt]').forEach((b) => b.addEventListener('click', () => openMailSettingsModal(b.dataset.mpt as any)));
+  box.querySelectorAll<HTMLButtonElement>('[data-mpt]').forEach((b) => b.addEventListener('click', () => (b.dataset.mpt === 'rules' ? openMailRulesModal() : openMailSettingsModal(b.dataset.mpt as any))));
   const body = box.querySelector('#mpBody')!;
 
   if (tab === 'accounts') {
@@ -2396,6 +2721,8 @@ function openMailSettingsModal(tab: 'accounts' | 'reading' | 'sending' | 'rules'
         <label style="display:flex;gap:8px;align-items:center;"><input type="checkbox" id="psSigNew" ${mailPrefs.addSigNew ? 'checked' : ''} /> Ajouter automatiquement ma signature aux nouveaux messages</label>
         <label style="display:flex;gap:8px;align-items:center;"><input type="checkbox" id="psSigRep" ${mailPrefs.addSigReply ? 'checked' : ''} /> Ajouter ma signature lors d’une réponse ou d’un transfert</label>
         <label style="display:flex;gap:8px;align-items:center;"><input type="checkbox" id="psConfDel" ${mailPrefs.confirmDelete ? 'checked' : ''} /> Demander une confirmation avant de supprimer un message</label>
+        <div><label class="t-label" for="psUndo">Délai pour annuler un envoi</label>
+          <select class="t-select" id="psUndo">${[0, 5, 10, 20, 30].map((n) => `<option value="${n}" ${(mailPrefs.undoSendSec ?? 10) === n ? 'selected' : ''}>${n ? `${n} secondes` : 'Aucun, envoyer tout de suite'}</option>`).join('')}</select></div>
         ${curAcc ? `
           <div style="padding:10px 12px;border-radius:10px;background:var(--t-surface-2);border:1px solid var(--t-border);">
             <div class="t-between" style="margin-bottom:6px;">
@@ -2427,6 +2754,7 @@ function openMailSettingsModal(tab: 'accounts' | 'reading' | 'sending' | 'rules'
       mailPrefs.addSigNew = (body.querySelector('#psSigNew') as HTMLInputElement).checked;
       mailPrefs.addSigReply = (body.querySelector('#psSigRep') as HTMLInputElement).checked;
       mailPrefs.confirmDelete = (body.querySelector('#psConfDel') as HTMLInputElement).checked;
+      mailPrefs.undoSendSec = Number((body.querySelector('#psUndo') as HTMLSelectElement).value);
       await rustApi.storeSet('mail_prefs', mailPrefs);
       showToast('Préférences d’envoi enregistrées !');
     });
@@ -2461,6 +2789,8 @@ function openMailSettingsModal(tab: 'accounts' | 'reading' | 'sending' | 'rules'
           </select>
         </div>
         <label style="display:flex;gap:8px;align-items:center;"><input type="checkbox" id="psBlkImg" ${mailPrefs.blockRemoteImages ? 'checked' : ''} /> Bloquer les images distantes (protège contre le suivi publicitaire)</label>
+        <label style="display:flex;gap:8px;align-items:center;"><input type="checkbox" id="psNotif" ${mailPrefs.notifyMail !== false ? 'checked' : ''} /> Afficher une notification pour chaque nouveau message (si l’actualisation est automatique)</label>
+        <label style="display:flex;gap:8px;align-items:center;"><input type="checkbox" id="psNotifHide" ${mailPrefs.notifyHide ? 'checked' : ''} /> Cacher l’expéditeur et l’objet dans les notifications</label>
         <button type="button" class="t-btn t-btn-primary" id="psSaveRead">✓ Enregistrer</button>
       </div>
     `;
@@ -2471,75 +2801,27 @@ function openMailSettingsModal(tab: 'accounts' | 'reading' | 'sending' | 'rules'
       mailPrefs.messageLimit = Number((body.querySelector('#psLim') as HTMLSelectElement).value);
       mailPrefs.readerTextSize = (body.querySelector('#psSz') as HTMLSelectElement).value as any;
       mailPrefs.blockRemoteImages = (body.querySelector('#psBlkImg') as HTMLInputElement).checked;
+      mailPrefs.notifyMail = (body.querySelector('#psNotif') as HTMLInputElement).checked;
+      mailPrefs.notifyHide = (body.querySelector('#psNotifHide') as HTMLInputElement).checked;
       await rustApi.storeSet('mail_prefs', mailPrefs);
       restartMailAutoCheck();
       renderMailView();
       showToast('Paramètres de lecture enregistrés !');
     });
-  } else if (tab === 'rules') {
-    body.innerHTML = `
-      <p class="t-muted" style="margin:0 0 10px;">Marquez automatiquement d’une étoile ⭐ les e-mails importants contenant un mot-clé (ex : « facture », « impôts », « rendez-vous »).</p>
-      <div class="t-row" style="margin-bottom:10px;">
-        <input class="t-input" id="prKw" placeholder="Mot-clé (ex : facture, banque, docteur…)" style="flex:1;" />
-        <button type="button" class="t-btn t-btn-primary" id="prAdd">+ Ajouter règle</button>
-      </div>
-      <div style="display:flex;flex-direction:column;gap:6px;">
-        ${!mailPrefs.rules.length ? '<p class="t-muted">Aucune règle définie.</p>' : mailPrefs.rules.map((r) => `
-          <div class="t-between" style="padding:8px 10px;border-radius:8px;background:var(--t-surface-2);border:1px solid var(--t-border);">
-            <span>Si expéditeur ou objet contient <strong>« ${esc(r.keyword)} »</strong> → ⭐ Important</span>
-            <button type="button" class="t-btn t-btn-sm t-btn-danger" data-pr-d="${esc(r.id)}">✕</button>
-          </div>
-        `).join('')}
-      </div>
-    `;
-    body.querySelector('#prAdd')!.addEventListener('click', async () => {
-      const kw = (body.querySelector('#prKw') as HTMLInputElement).value.trim();
-      if (!kw) return;
-      mailPrefs.rules.push({ id: 'r_' + Date.now(), keyword: kw, action: 'star' });
-      await rustApi.storeSet('mail_prefs', mailPrefs);
-      openMailSettingsModal('rules');
-    });
-    body.querySelectorAll<HTMLButtonElement>('[data-pr-d]').forEach((b) => b.addEventListener('click', async () => {
-      mailPrefs.rules = mailPrefs.rules.filter((x) => x.id !== b.dataset.prD);
-      await rustApi.storeSet('mail_prefs', mailPrefs);
-      openMailSettingsModal('rules');
-    }));
   }
 }
 
 async function executeMailRulesOnCurrentFolder(): Promise<number> {
-  const rules = (mailPrefs.rules || []).filter((r) => r.enabled !== false && r.keyword.trim());
-  if (!rules.length) return 0;
+  const rules = (mailPrefs.rules || []).filter((r) => r.enabled !== false);
   let affected = 0;
-  for (const m of [...mailState.messages]) {
-    for (const r of rules) {
-      const kw = r.keyword.trim().toLowerCase();
-      const hay = r.field === 'from' ? m.from : r.field === 'subject' ? m.subject : `${m.from} ${m.subject} ${m.snippet || ''}`;
-      if (!hay.toLowerCase().includes(kw)) continue;
-      try {
-        if (r.action === 'move' && r.targetFolder && r.targetFolder !== mailState.activeFolder) {
-          await rustApi.mailMove(mailState.activeAccountId, mailState.activeFolder, r.targetFolder, m.uid);
-          mailState.messages = mailState.messages.filter((x) => x.uid !== m.uid);
-          affected++;
-          break;
-        } else if (r.action === 'star' && !m.flagged) {
-          await rustApi.mailToggleFlag(mailState.activeAccountId, mailState.activeFolder, m.uid, true);
-          m.flagged = true;
-          affected++;
-        } else if (r.action === 'category' && r.targetCategory) {
-          if (!mailPrefs.categories) mailPrefs.categories = {};
-          mailPrefs.categories[`${mailState.activeAccountId}:${m.uid}`] = r.targetCategory;
-          affected++;
-        } else if (r.action === 'delete') {
-          await rustApi.mailDelete(mailState.activeAccountId, mailState.activeFolder, m.uid);
-          mailState.messages = mailState.messages.filter((x) => x.uid !== m.uid);
-          affected++;
-          break;
-        }
-      } catch {}
-    }
+  for (const { a, folder } of shownBoxes()) {
+    const list = mailState.messages.filter((m) => m.accountId === a.id);
+    const r = await applyRules(rules, a.id!, folder, list, mailPrefs);
+    dropMessages(list.filter((m) => r.gone.includes(m.uid)));
+    affected += r.done;
+    if (r.errors.length) showToast(r.errors[0]);
   }
-  await rustApi.storeSet('mail_prefs', mailPrefs);
+  await saveMailPrefs();
   return affected;
 }
 
@@ -2551,7 +2833,7 @@ function openMailRulesModal() {
       <button type="button" class="t-btn t-btn-sm" id="mrCl">✕</button>
     </div>
     <p class="t-muted" style="font-size:0.8rem;margin:0 0 12px;">
-      Classez automatiquement vos messages : déplacez les factures, newsletters ou notifications dans vos dossiers en 1 clic.
+      Les règles cochées « nouveaux messages » s’appliquent à l’arrivée dans la boîte de réception, quand Toolityy est ouvert. « Supprimer » met à la corbeille.
     </p>
     <div style="display:flex;flex-direction:column;gap:8px;max-height:38vh;overflow-y:auto;margin-bottom:12px;">
       ${rules.length ? rules.map((r) => `
@@ -2560,6 +2842,7 @@ function openMailRulesModal() {
             Si <strong>${r.field === 'from' ? 'Expéditeur' : r.field === 'subject' ? 'Objet' : 'Message'}</strong> contient <code>${esc(r.keyword)}</code>
             → <strong>${r.action === 'move' ? `📁 Déplacer vers ${esc(r.targetFolder || '')}` : r.action === 'category' ? `🏷️ Catégorie ${esc(r.targetCategory || '')}` : r.action === 'delete' ? '🗑 Supprimer' : '⭐ Marquer Important'}</strong>
           </div>
+          <label style="display:flex;gap:5px;align-items:center;font-size:.76rem;white-space:nowrap;"><input type="checkbox" data-auto-rule="${esc(r.id)}" ${isAuto(r) ? 'checked' : ''}/> nouveaux messages</label>
           <button type="button" class="t-btn t-btn-sm t-btn-danger" data-del-rule="${esc(r.id)}">✕</button>
         </div>
       `).join('') : '<div class="t-muted" style="font-size:0.82rem;">Aucune règle créée pour le moment.</div>'}
@@ -2591,6 +2874,7 @@ function openMailRulesModal() {
         <option value="personal">🟢 Personnel</option>
         <option value="bills">🟡 Factures</option>
       </select>
+      <label style="display:flex;gap:6px;align-items:center;font-size:.8rem;margin-bottom:8px;"><input type="checkbox" id="mrAuto" checked/> L’appliquer automatiquement aux nouveaux messages</label>
       <button type="button" class="t-btn t-btn-primary t-btn-sm" id="mrAddBtn">+ Ajouter cette règle</button>
     </div>
     <div class="t-between">
@@ -2601,6 +2885,11 @@ function openMailRulesModal() {
   const actSel = box.querySelector('#mrAct') as HTMLSelectElement;
   const fSel = box.querySelector('#mrDestFolder') as HTMLSelectElement;
   const cSel = box.querySelector('#mrDestCat') as HTMLSelectElement;
+  actSel.addEventListener('change', () => { (box.querySelector('#mrAuto') as HTMLInputElement).checked = actSel.value !== 'delete'; });
+  box.querySelectorAll<HTMLInputElement>('[data-auto-rule]').forEach((c) => c.addEventListener('change', async () => {
+    const r = mailPrefs.rules.find((x) => x.id === c.dataset.autoRule);
+    if (r) { r.auto = c.checked; await saveMailPrefs(); }
+  }));
   const syncDest = () => {
     fSel.style.display = actSel.value === 'move' ? 'block' : 'none';
     cSel.style.display = actSel.value === 'category' ? 'block' : 'none';
@@ -2611,7 +2900,8 @@ function openMailRulesModal() {
   box.querySelector('#mrClose2')!.addEventListener('click', closeModal);
   box.querySelector('#mrAddBtn')!.addEventListener('click', async () => {
     const keyword = (box.querySelector('#mrKw') as HTMLInputElement).value.trim();
-    if (!keyword) return showToast('Indiquez un mot-clé pour la règle.');
+    if (keyword.length < 2) return showToast('Indiquez un mot-clé d’au moins 2 lettres.');
+    if (actSel.value === 'move' && mailState.activeAccountId === '__ALL__') return showToast('Choisissez d’abord un compte : un dossier n’existe que dans une boîte.');
     if (!mailPrefs.rules) mailPrefs.rules = [];
     mailPrefs.rules.push({
       id: 'rule_' + Date.now(),
@@ -2620,7 +2910,9 @@ function openMailRulesModal() {
       action: actSel.value as MailRule['action'],
       targetFolder: actSel.value === 'move' ? fSel.value : undefined,
       targetCategory: actSel.value === 'category' ? cSel.value : undefined,
-      enabled: true
+      enabled: true,
+      auto: (box.querySelector('#mrAuto') as HTMLInputElement).checked,
+      accountId: actSel.value === 'move' && mailState.activeAccountId !== '__ALL__' ? mailState.activeAccountId : undefined
     });
     await rustApi.storeSet('mail_prefs', mailPrefs);
     showToast('⚡ Règle ajoutée !');
@@ -2662,7 +2954,7 @@ function openDelegationModal() {
             <div class="t-between" style="padding:7px 10px;border:1px solid var(--t-border);border-radius:8px;">
               <div>
                 <strong>${esc(d.name || d.email)}</strong> <span class="t-muted" style="font-size:0.78rem;">&lt;${esc(d.email)}&gt;</span>
-                <div class="t-muted" style="font-size:0.72rem;">Droit : ${d.permission === 'send_as' ? 'Envoyer en tant que' : d.permission === 'send_on_behalf' ? 'Envoyer de la part de' : 'Lecture seule'}</div>
+                <div class="t-muted" style="font-size:0.72rem;">Droit : ${d.permission === 'send_as' ? 'Envoyer en tant que' : d.permission === 'send_on_behalf' ? 'Envoyer de la part de' : 'Adresse notée seulement (ne donne pas accès à la boîte)'}</div>
               </div>
               <button type="button" class="t-btn t-btn-sm t-btn-danger" data-del-deleg="${esc(d.id)}">✕</button>
             </div>
@@ -2676,7 +2968,6 @@ function openDelegationModal() {
           <select class="t-select" id="mdPerm" style="flex:1;">
             <option value="send_as">Envoyer en tant que (Send As)</option>
             <option value="send_on_behalf">Envoyer de la part de (Send on Behalf)</option>
-            <option value="read_only">Lecture seule</option>
           </select>
           <button type="button" class="t-btn t-btn-primary t-btn-sm" id="mdAddBtn">+ Ajouter cette délégation</button>
           <button type="button" class="t-btn t-btn-sm" id="mdAddSharedBox">📬 Connecter une boîte partagée (IMAP)</button>
@@ -2711,7 +3002,7 @@ function openDelegationModal() {
     const permission = (box.querySelector('#mdPerm') as HTMLSelectElement).value as MailDelegate['permission'];
     if (!email || !email.includes('@')) return showToast('Indiquez une adresse e-mail valide.');
     if (!mailPrefs.delegates) mailPrefs.delegates = [];
-    mailPrefs.delegates.push({ id: 'del_' + Date.now(), name: name || email, email, accountId: mailState.activeAccountId, permission });
+    mailPrefs.delegates.push({ id: 'del_' + Date.now(), name: name || email, email, accountId: realAccount()?.id || '', permission });
     await rustApi.storeSet('mail_prefs', mailPrefs);
     showToast(`👥 Délégation ajoutée : ${email}`);
     openDelegationModal();
@@ -2740,12 +3031,12 @@ function openDelegationModal() {
 function openDraftsModal() {
   const box = openModal(`
     <div class="t-between" style="margin-bottom:12px;">
-      <h3 style="margin:0;">📝 Brouillons locaux (${mailDrafts.length})</h3>
+      <h3 style="margin:0;">📝 Brouillons locaux (${drafts.items().length})</h3>
       <button type="button" class="t-btn t-btn-sm" id="mdrCl">✕</button>
     </div>
     <p class="t-muted" style="font-size:0.78rem;margin:0 0 10px;">Sauvegardés automatiquement pendant votre rédaction pour ne jamais perdre un message.</p>
     <div style="display:flex;flex-direction:column;gap:8px;max-height:55vh;overflow-y:auto;">
-      ${mailDrafts.length ? mailDrafts.map((d) => `
+      ${drafts.items().length ? drafts.items().map((d) => `
         <div class="t-between" style="padding:9px 12px;border:1px solid var(--t-border);border-radius:8px;gap:8px;">
           <div style="min-width:0;flex:1;">
             <div style="font-weight:700;font-size:0.86rem;">${esc(d.subject || '(Sans objet)')}</div>
@@ -2761,134 +3052,54 @@ function openDraftsModal() {
   `);
   box.querySelector('#mdrCl')!.addEventListener('click', closeModal);
   box.querySelectorAll<HTMLButtonElement>('[data-open-draft]').forEach((b) => b.addEventListener('click', () => {
-    const d = mailDrafts.find((x) => x.id === b.dataset.openDraft);
+    const d = drafts.items().find((x) => x.id === b.dataset.openDraft);
     if (!d) return;
     closeModal();
-    openComposeModal({
-      draftId: d.id,
-      to: d.to,
-      cc: d.cc,
-      bcc: d.bcc,
-      fromOverride: d.fromOverride,
-      subject: d.subject,
-      initialText: d.body,
-      attachmentPaths: [...(d.attachmentPaths || [])]
-    });
+    openDraft(d);
   }));
   box.querySelectorAll<HTMLButtonElement>('[data-del-draft]').forEach((b) => b.addEventListener('click', async () => {
-    mailDrafts = mailDrafts.filter((x) => x.id !== b.dataset.delDraft);
-    await rustApi.storeSet('mail_drafts', mailDrafts);
+    const d = drafts.items().find((x) => x.id === b.dataset.delDraft);
+    await drafts.commit((l) => l.filter((x) => x.id !== b.dataset.delDraft));
+    if (d) showUndoBar(() => 'Brouillon supprimé', 'Annuler', () => void drafts.commit((l) => (l.some((x) => x.id === d.id) ? l : [d, ...l])));
     openDraftsModal();
     renderMailView();
   }));
 }
 
-async function retryOutboxItem(item: MailOutboxItem): Promise<boolean> {
-  try {
-    await rustApi.mailSend(item.accountId, {
-      to: item.to,
-      cc: item.cc,
-      bcc: item.bcc,
-      fromOverride: item.fromOverride,
-      priority: item.priority,
-      requestReadReceipt: item.requestReadReceipt,
-      subject: item.subject,
-      text: item.text,
-      html: item.html,
-      attachmentPaths: item.attachmentPaths
-    });
-    mailOutbox = mailOutbox.filter((x) => x.id !== item.id);
-    await rustApi.storeSet('mail_outbox', mailOutbox);
-    return true;
-  } catch (e) {
-    item.status = 'failed';
-    item.lastError = String(e);
-    await rustApi.storeSet('mail_outbox', mailOutbox);
-    return false;
-  }
-}
+const openDraft = (d: MailDraft) => openComposeModal({
+  draftId: d.id, accountId: d.accountId, to: d.to, cc: d.cc, bcc: d.bcc, fromOverride: d.fromOverride, subject: d.subject, initialText: d.body, initialHtml: d.html, plain: d.plain,
+  attachmentPaths: [...(d.attachmentPaths || [])], priority: d.priority, requestReadReceipt: d.requestReadReceipt, inReplyTo: d.inReplyTo, references: d.references
+});
 
-function openOutboxModal() {
-  const box = openModal(`
-    <div class="t-between" style="margin-bottom:12px;">
-      <h3 style="margin:0;">📤 Boîte d’envoi hors-ligne (${mailOutbox.length})</h3>
-      <button type="button" class="t-btn t-btn-sm" id="mobCl">✕</button>
-    </div>
-    <p class="t-muted" style="font-size:0.78rem;margin:0 0 10px;">Messages en attente ou en échec SMTP : ils sont conservés ici jusqu’à leur envoi réussi.</p>
-    <div style="display:flex;flex-direction:column;gap:8px;max-height:55vh;overflow-y:auto;margin-bottom:12px;">
-      ${mailOutbox.length ? mailOutbox.map((o) => `
-        <div class="t-between" style="padding:9px 12px;border:1px solid var(--t-border);border-radius:8px;gap:8px;">
-          <div style="min-width:0;flex:1;">
-            <div style="font-weight:700;font-size:0.86rem;">${o.status === 'failed' ? '⚠️ Échec' : '⏳ En attente'} — ${esc(o.subject)}</div>
-            <div class="t-muted" style="font-size:0.76rem;">À : ${esc(o.to)} • ${new Date(o.createdAt).toLocaleString('fr-FR')}</div>
-            ${o.lastError ? `<div style="font-size:0.72rem;color:#ef4444;margin-top:2px;">${esc(o.lastError)}</div>` : ''}
-          </div>
-          <div class="t-row">
-            <button type="button" class="t-btn t-btn-primary t-btn-sm" data-retry-out="${esc(o.id)}">🔄 Réessayer</button>
-            <button type="button" class="t-btn t-btn-sm t-btn-danger" data-del-out="${esc(o.id)}">🗑</button>
-          </div>
-        </div>
-      `).join('') : '<div class="t-muted" style="text-align:center;padding:24px;">Boîte d’envoi vide — tous vos messages sont partis.</div>'}
-    </div>
-    ${mailOutbox.length ? `<div class="t-row" style="justify-content:flex-end;"><button type="button" class="t-btn t-btn-primary" id="mobRetryAll">🔄 Tout renvoyer maintenant</button></div>` : ''}
-  `);
-  box.querySelector('#mobCl')!.addEventListener('click', closeModal);
-  box.querySelectorAll<HTMLButtonElement>('[data-retry-out]').forEach((b) => b.addEventListener('click', async () => {
-    const item = mailOutbox.find((x) => x.id === b.dataset.retryOut);
-    if (!item) return;
-    const ok = await retryOutboxItem(item);
-    showToast(ok ? '📤 Message envoyé avec succès !' : 'Échec : vérifiez votre connexion Internet.');
-    openOutboxModal();
-    renderMailView();
-  }));
-  box.querySelectorAll<HTMLButtonElement>('[data-del-out]').forEach((b) => b.addEventListener('click', async () => {
-    mailOutbox = mailOutbox.filter((x) => x.id !== b.dataset.delOut);
-    await rustApi.storeSet('mail_outbox', mailOutbox);
-    openOutboxModal();
-    renderMailView();
-  }));
-  box.querySelector('#mobRetryAll')?.addEventListener('click', async () => {
-    let sent = 0;
-    for (const item of [...mailOutbox]) {
-      if (await retryOutboxItem(item)) sent++;
-    }
-    showToast(sent ? `📤 ${sent} message(s) envoyé(s) !` : 'Aucun message n’a pu être envoyé pour le moment.');
-    openOutboxModal();
-    renderMailView();
-  });
-}
-
-function openComposeModal(prefill: { draftId?: string; to?: string; cc?: string; bcc?: string; subject?: string; isReply?: boolean; quote?: string; fromOverride?: string; initialText?: string; attachmentPaths?: string[] } = {}) {
-  const activeAcc = mailState.accounts.find((a) => a.id === mailState.activeAccountId);
-  const sig = activeAcc?.signature?.trim() || '';
-  const sigHtml = activeAcc?.signatureHtml?.trim() || '';
-  const wantSig = Boolean((sig || sigHtml) && (prefill.isReply ? mailPrefs.addSigReply : mailPrefs.addSigNew));
-  let initialBody = prefill.initialText ?? '';
-  if (!prefill.initialText) {
-    if (wantSig && sig && !sigHtml) initialBody += `\n\n--\n${sig}`;
-    if (prefill.quote) initialBody += `\n\n--- Message précédent ---\n${prefill.quote}`;
-  }
+async function openComposeModal(prefill: { accountId?: string; priority?: string; requestReadReceipt?: boolean; inReplyTo?: string; references?: string; draftId?: string; to?: string; cc?: string; bcc?: string; subject?: string; isReply?: boolean; quote?: string; quoteHtml?: string; quoteHeader?: string; fromOverride?: string; initialText?: string; initialHtml?: string; plain?: boolean; attachmentPaths?: string[] } = {}) {
+  if (!mailState.accounts.length) mailState.accounts = await rustApi.mailGetAccounts().catch(() => []);
+  let activeAcc = realAccount(prefill.accountId);
+  if (!activeAcc) { showToast('Ajoutez d’abord votre adresse e-mail.'); return openAccountModal(); }
+  const autoSig = prefill.isReply ? mailPrefs.addSigReply : mailPrefs.addSigNew;
 
   const draftId = prefill.draftId || ('draft_' + Date.now());
   const sendableDelegates = (mailPrefs.delegates || []).filter((d) => d.permission !== 'read_only');
   const attPaths: string[] = [...(prefill.attachmentPaths || [])];
+  // « account|address shown »: the account always exists.
+  const fromOptions = [
+    ...mailState.accounts.map((a) => ({ v: `${a.id}|`, l: formatAccountLabel(a) })),
+    ...sendableDelegates.map((d) => { const val = d.name ? `${d.name} <${d.email}>` : d.email; return { v: `${realAccount(d.accountId)!.id}|${val}`, l: `${val} (${d.permission === 'send_as' ? 'en tant que' : 'de la part de'})` }; })
+  ];
+  if (prefill.fromOverride && !fromOptions.some((o) => o.v.endsWith(`|${prefill.fromOverride}`))) fromOptions.push({ v: `${activeAcc.id}|${prefill.fromOverride}`, l: prefill.fromOverride });
+  const fromNow = (prefill.fromOverride && fromOptions.find((o) => o.v.endsWith(`|${prefill.fromOverride}`))?.v) || `${activeAcc.id}|`;
   const box = openModal(`
     <div class="t-between" style="margin-bottom:10px;"><h3 style="margin:0;">✏️ Nouveau message <span id="mcDraftStatus" class="t-muted" style="font-size:0.72rem;font-weight:500;"></span></h3><button type="button" class="t-btn t-btn-sm" id="mcCl">✕</button></div>
-    <datalist id="mcCts">${contactsList.map((c) => `<option value="${esc(c.email)}">${esc(c.name)}</option>`).join('')}</datalist>
+    <datalist id="mcCts">${contactsList.flatMap((c) => emailsOf(c).map((e) => `<option value="${esc(e.value)}">${esc(c.name)}</option>`)).join('')}</datalist>
     <div style="display:flex;flex-direction:column;gap:8px;">
       <div class="t-row" style="gap:8px;align-items:center;">
         <span class="t-muted" style="font-size:0.8rem;min-width:34px;">De :</span>
         <select class="t-select" id="mcFrom" style="flex:1;">
-          <option value="">✉️ ${esc(activeAcc ? formatAccountLabel(activeAcc) : 'Compte actif')}</option>
-          ${sendableDelegates.map((d) => {
-            const val = d.name ? `${d.name} <${d.email}>` : d.email;
-            return `<option value="${esc(val)}" ${prefill.fromOverride === val ? 'selected' : ''}>👥 ${esc(val)} (${d.permission === 'send_as' ? 'En tant que' : 'De la part de'})</option>`;
-          }).join('')}
+          ${fromOptions.map((o) => `<option value="${esc(o.v)}" ${o.v === fromNow ? 'selected' : ''}>${esc(o.l)}</option>`).join('')}
         </select>
         <select class="t-select" id="mcPrio" style="width:auto;" title="Importance du message">
           <option value="normal">Priorité : Normale</option>
-          <option value="high">🔴 Haute importance</option>
-          <option value="low">🔽 Basse importance</option>
+          <option value="high" ${prefill.priority === 'high' ? 'selected' : ''}>🔴 Haute importance</option>
+          <option value="low" ${prefill.priority === 'low' ? 'selected' : ''}>🔽 Basse importance</option>
         </select>
       </div>
       <input class="t-input" id="mcTo" list="mcCts" value="${esc(prefill.to || '')}" placeholder="À (destinataire1@exemple.fr, destinataire2@…)" />
@@ -2897,21 +3108,41 @@ function openComposeModal(prefill: { draftId?: string; to?: string; cc?: string;
         <input class="t-input" id="mcBcc" list="mcCts" value="${esc(prefill.bcc || '')}" placeholder="Copie cachée (Cci — facultatif)" />
       </div>
       <input class="t-input" id="mcSub" value="${esc(prefill.subject || '')}" placeholder="Objet de votre message" />
-      <textarea class="t-textarea" id="mcBody" rows="9" spellcheck="true" placeholder="Écrivez votre message ici…">${esc(initialBody)}</textarea>
-      ${wantSig && sigHtml ? `<div style="padding:8px 10px;border-radius:8px;background:#ffffff;color:#0f172a;border:1px dashed var(--t-border);max-height:110px;overflow:auto;"><div style="font-size:0.72rem;color:#64748b;margin-bottom:4px;">✍️ Signature visuelle incluse automatiquement :</div>${sigHtml}</div>` : ''}
+      <div id="mcBody"></div>
       <div class="t-row" style="justify-content:space-between;flex-wrap:wrap;gap:8px;">
         <div class="t-row" style="flex-wrap:wrap;gap:6px;">
           <button type="button" class="t-btn t-btn-sm" id="mcAtt">📎 Joindre des fichiers</button>
           <label style="display:flex;align-items:center;gap:5px;font-size:0.78rem;cursor:pointer;">
-            <input type="checkbox" id="mcReceipt" /> 📩 Accusé de réception
+            <input type="checkbox" id="mcReceipt" ${prefill.requestReadReceipt ? 'checked' : ''} /> 📩 Accusé de réception
           </label>
         </div>
         <span id="mcAttInfo" class="t-muted" style="font-size:0.78rem;"></span>
       </div>
       <div id="mcAttChips" style="display:flex;flex-wrap:wrap;gap:6px;"></div>
-      <div class="t-row" style="justify-content:flex-end;"><button type="button" class="t-btn" id="mcCan">Fermer (garde brouillon)</button><button type="button" class="t-btn t-btn-primary" id="mcSend">📤 Envoyer</button></div>
+      <div class="t-row" style="justify-content:flex-end;"><button type="button" class="t-btn" id="mcCan">Fermer (garde brouillon)</button><button type="button" class="t-btn" id="mcLater">Envoyer plus tard…</button><button type="button" class="t-btn t-btn-primary" id="mcSend">📤 Envoyer</button></div>
     </div>
   `);
+  const from = () => { const v = (box.querySelector('#mcFrom') as HTMLSelectElement).value; const i = v.indexOf('|'); return { accountId: v.slice(0, i), fromOverride: v.slice(i + 1) }; };
+  const signature = (a: MailAccount) => (autoSig ? { signatureHtml: a.signatureHtml?.trim() || '', signatureText: a.signature?.trim() || '' } : {});
+  const editor = createRichMailEditor(box.querySelector<HTMLElement>('#mcBody')!, {
+    html: prefill.initialHtml, text: prefill.initialText, plain: prefill.plain, toast: showToast,
+    ...(prefill.draftId ? {} : {
+      ...signature(activeAcc),
+      quote: prefill.quote || prefill.quoteHtml ? { header: prefill.quoteHeader, html: prefill.quoteHtml, text: prefill.quote } : undefined
+    })
+  });
+  box.querySelector('#mcFrom')!.addEventListener('change', () => {
+    const next = realAccount(from().accountId)!;
+    if (next.id === activeAcc!.id) return;
+    activeAcc = next;
+    // The signature belongs to the account.
+    const shown = box.querySelector<HTMLElement>('#mcBody [data-sig]');
+    if (!shown || editor.isPlain()) { if (autoSig) showToast('Vérifiez la signature : le compte d’envoi a changé.'); return; }
+    const s = signature(next);
+    shown.innerHTML = s.signatureHtml ? sanitizeRichHtml(s.signatureHtml) : esc(s.signatureText || '').replace(/\n/g, '<br>');
+    shown.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  composeAttach = (paths) => { attPaths.push(...paths); renderAttChips(); };
   const renderAttChips = () => {
     const chips = box.querySelector('#mcAttChips');
     if (!chips) return;
@@ -2927,36 +3158,47 @@ function openComposeModal(prefill: { draftId?: string; to?: string; cc?: string;
   };
   renderAttChips();
 
+  let savedDraft = '';
+  let gone = false; // the editor no longer exists
   const saveDraftNow = async () => {
-    if (!box.querySelector('#mcBody')) return;
+    if (gone || !box.querySelector('#mcBody')) return;
     const to = (box.querySelector('#mcTo') as HTMLInputElement)?.value.trim() || '';
     const sub = (box.querySelector('#mcSub') as HTMLInputElement)?.value.trim() || '';
-    const body = (box.querySelector('#mcBody') as HTMLTextAreaElement)?.value || '';
-    if (!to && !sub && !body.trim() && !attPaths.length) return;
+    const own = editor.ownText();
+    if (!to && !sub && !own.trim() && !attPaths.length && !box.querySelector('#mcBody img')) return;
     const draft: MailDraft = {
       id: draftId,
-      accountId: mailState.activeAccountId,
+      accountId: from().accountId,
       to,
       cc: (box.querySelector('#mcCc') as HTMLInputElement)?.value.trim() || '',
       bcc: (box.querySelector('#mcBcc') as HTMLInputElement)?.value.trim() || '',
-      fromOverride: (box.querySelector('#mcFrom') as HTMLSelectElement)?.value.trim() || '',
+      fromOverride: from().fromOverride,
+      inReplyTo: prefill.inReplyTo,
+      references: prefill.references,
       priority: (box.querySelector('#mcPrio') as HTMLSelectElement)?.value || 'normal',
       requestReadReceipt: Boolean((box.querySelector('#mcReceipt') as HTMLInputElement)?.checked),
       subject: sub,
-      body,
+      body: '',
       attachmentPaths: [...attPaths],
       updatedAt: new Date().toISOString()
     };
-    mailDrafts = [draft, ...mailDrafts.filter((x) => x.id !== draftId)].slice(0, 30);
-    await rustApi.storeSet('mail_drafts', mailDrafts);
+    const print = JSON.stringify({ ...draft, updatedAt: '', body: editor.revision() });
+    if (print === savedDraft) return;
+    const content = editor.getDraft();
+    Object.assign(draft, { body: content.text, html: content.html, plain: content.plain });
+    if (await drafts.commit((l) => [draft, ...l.filter((x) => x.id !== draftId)]) === null) throw new Error('draft');
+    savedDraft = print;
     const st = box.querySelector('#mcDraftStatus');
     if (st) st.textContent = '• Brouillon enregistré';
   };
-  const draftTimer = window.setInterval(saveDraftNow, 2500);
+  const draftTimer = window.setInterval(() => void saveDraftNow().catch(() => {}), 2500);
   // Also with Escape or a click outside. The fields are read before the first await.
   onModalClose = () => {
     window.clearInterval(draftTimer);
+    composeAttach = null;
     void saveDraftNow().catch(() => showToast('Le brouillon n’a pas pu être enregistré.'));
+    gone = true;
+    editor.destroy();
   };
   const stopAndClose = () => {
     closeModal();
@@ -2974,408 +3216,96 @@ function openComposeModal(prefill: { draftId?: string; to?: string; cc?: string;
   const closeSent = () => {
     if (!sendBtn.isConnected) return;
     onModalClose = null;
+    composeAttach = null;
+    window.clearInterval(draftTimer);
+    gone = true;
+    editor.destroy();
     closeModal();
   };
-  sendBtn.addEventListener('click', async () => {
+  box.querySelector('#mcLater')!.addEventListener('click', async () => {
+    const at = await askTime();
+    if (at && sendBtn.isConnected) void send(at);
+  });
+  sendBtn.addEventListener('click', () => void send());
+  const send = async (at?: number) => {
+    if (sendBtn.disabled) return;
     const field = (id: string) => (box.querySelector(id) as HTMLInputElement).value;
     if (!field('#mcTo').trim()) return showToast('Indiquez au moins un destinataire.');
     // One click, one message: also while the question below is on screen.
     sendBtn.disabled = true;
-    if (!attPaths.length && /(pi[eè]ce\s*jointe|ci-?joint|fichier\s*joint|attach(ed|ment))/i.test(`${field('#mcSub')} ${field('#mcBody')}`)) {
+    if (!attPaths.length && /(pi[eè]ce\s*jointe|ci-?joint|fichier\s*joint|attach(ed|ment))/i.test(`${field('#mcSub')} ${editor.ownText()}`)) {
       const go = await confirm('Vous mentionnez une pièce jointe mais aucun fichier n’est attaché. Envoyer quand même ?');
       if (!sendBtn.isConnected) return;
       if (!go) { sendBtn.disabled = false; return; }
     }
     const to = field('#mcTo').trim();
-    const bodyText = field('#mcBody');
-    const subject = field('#mcSub').trim() || '(Sans objet)';    const htmlPayload = wantSig && sigHtml
-      ? `<div style="font-family:Segoe UI,Arial,sans-serif;font-size:14.5px;line-height:1.6;color:#0f172a;">${esc(bodyText).replace(/\n/g, '<br>')}<br><br>${sigHtml}</div>`
-      : '';
+    const content = editor.getValue();
+    const subject = field('#mcSub').trim() || '(Sans objet)';
+    // The images go inside the HTML up to the engine, which makes parts of them.
+    const html = content.inlineImages.reduce((h, i) => h.split(`cid:${i.cid}`).join(`data:${i.mime};base64,${i.base64}`), content.html);
     const payload = {
       to,
       cc: (box.querySelector('#mcCc') as HTMLInputElement).value.trim(),
       bcc: (box.querySelector('#mcBcc') as HTMLInputElement).value.trim(),
-      fromOverride: (box.querySelector('#mcFrom') as HTMLSelectElement).value.trim(),
+      fromOverride: from().fromOverride,
+      inReplyTo: prefill.inReplyTo,
+      references: prefill.references,
       priority: (box.querySelector('#mcPrio') as HTMLSelectElement).value,
       requestReadReceipt: (box.querySelector('#mcReceipt') as HTMLInputElement).checked,
       subject,
-      text: wantSig && sig && sigHtml ? `${bodyText}\n\n--\n${sig}` : bodyText,
-      html: htmlPayload,
-      attachmentPaths: attPaths
+      text: content.text,
+      html,
+      attachmentPaths: [...attPaths]
     };
-    window.clearInterval(draftTimer);
     try {
-      await rustApi.mailSend(mailState.activeAccountId, payload);
-      mailDrafts = mailDrafts.filter((x) => x.id !== draftId);
-      // The message is gone: a failure here must not queue it a second time.
-      await rustApi.storeSet('mail_drafts', mailDrafts).catch(() => false);
+      // Kept on the disk before anything is said: the draft can go.
+      await sendMail(from().accountId, payload, { at });
       closeSent();
-      showToast('✅ Votre message a bien été envoyé !');
-      refreshMail(false);
-    } catch (e) {
-      // Never lose a message on SMTP / offline failure: queue in Outbox!
-      mailOutbox.unshift({
-        id: 'out_' + Date.now(),
-        accountId: mailState.activeAccountId,
-        ...payload,
-        status: 'failed',
-        lastError: String(e),
-        createdAt: new Date().toISOString()
-      });
-      await rustApi.storeSet('mail_outbox', mailOutbox);
-      mailDrafts = mailDrafts.filter((x) => x.id !== draftId);
-      await rustApi.storeSet('mail_drafts', mailDrafts);
-      closeSent();
-      showToast('📤 Envoi échoué : message sauvegardé dans la Boîte d’envoi pour réessai !');
+      await drafts.commit((l) => l.filter((x) => x.id !== draftId));
       renderMailView();
+    } catch (e) {
+      showToast(String(e));
+      if (sendBtn.isConnected) sendBtn.disabled = false;
     }
-  });
+  };
 }
+let composeAttach: ((paths: string[]) => void) | null = null;
 
 // =========================================================================
-// 3. CALENDRIER
+// 4. CONTACTS, NOTES & TÂCHES
 // =========================================================================
-const cal = { year: new Date().getFullYear(), month: new Date().getMonth(), selected: new Date().toISOString().slice(0, 10) };
-
-async function importIcsText(txt: string) {
-  let count = 0;
-  for (const blk of txt.split('BEGIN:VEVENT').slice(1)) {
-    const sum = (blk.match(/SUMMARY:(.*)/) || [])[1]?.trim() || 'Rendez-vous';
-    const d = blk.match(/DTSTART[^:]*:(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2}))?/);
-    if (d) {
-      calendarEvents.push({ id: 'ev_' + Date.now() + Math.random(), title: sum, date: `${d[1]}-${d[2]}-${d[3]}`, time: d[4] ? `${d[4]}:${d[5]}` : '09:00', color: '#2563eb' });
-      count++;
-    }
-  }
-  await rustApi.storeSet('calendar', calendarEvents);
-  showToast(`${count} rendez-vous importé(s) !`);
+function openContacts(): Promise<ContactsController> {
+  return contactsPage ||= mountContacts(document.getElementById('view-contacts')!, {
+    io: contactsIo,
+    toast: showToast,
+    pickFile: async () => {
+      const p = await rustApi.pickFile([{ name: 'Contacts (.csv, .vcf)', extensions: ['csv', 'vcf'] }]);
+      if (!p[0]) return null;
+      const f = await rustApi.readFileDirect(p[0]);
+      return { name: f.name, bytes: base64ToUint8(f.base64) };
+    },
+    saveFile: desktopDownloadBlob,
+    composeMail: (to) => { void switchApp('mail').then(() => openComposeModal({ to })); },
+    offerBirthdays: async (list) => {
+      const known = new Set(calendarEvents().map((e) => e.id));
+      const add = list.filter((b) => !known.has(`bday_${b.contactId}`)).map((b) => ({ id: `bday_${b.contactId}`, title: `Anniversaire de ${b.name}`, date: b.date, time: '', allDay: true, color: b.color, rrule: 'FREQ=YEARLY' }));
+      if (!add.length) return showToast('Les anniversaires sont déjà dans l’agenda.');
+      if (!await confirm(`Ajouter ${add.length} anniversaire${add.length > 1 ? 's' : ''} à l’agenda, chaque année ?`)) return;
+      if (await changeEvents((l) => [...l, ...add.filter((a) => !l.some((e) => e.id === a.id))])) showToast('Anniversaires ajoutés à l’agenda.');
+    },
+    onChange: (l) => { contactsList = l; }
+  }).then((c) => (contactsCtrl = c));
 }
-
-function renderCalendarView() {
-  const v = document.getElementById('view-calendar')!;
-  const first = new Date(cal.year, cal.month, 1);
-  const off = (first.getDay() + 6) % 7;
-  const dim = new Date(cal.year, cal.month + 1, 0).getDate();
-  const todayIso = new Date().toISOString().slice(0, 10);
-  const cells = Array.from({ length: 42 }, (_, i) => {
-    const dn = i - off + 1;
-    const dt = new Date(cal.year, cal.month, dn);
-    const iso = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
-    return { iso, day: dt.getDate(), inM: dn >= 1 && dn <= dim, evs: calendarEvents.filter((e) => e.date === iso) };
-  });
-  const dayEvs = calendarEvents.filter((e) => e.date === cal.selected);
-
-  v.innerHTML = `
-    <div style="display:grid;grid-template-columns:minmax(0,1fr) 310px;gap:16px;">
-      <div class="t-card">
-        <div class="t-between" style="margin-bottom:12px;">
-          <div class="t-row">
-            <button type="button" class="t-btn t-btn-sm" id="cPrev">◀</button>
-            <strong style="text-transform:capitalize;min-width:165px;text-align:center;">${esc(first.toLocaleDateString('fr-FR', { month: 'long', year: 'numeric' }))}</strong>
-            <button type="button" class="t-btn t-btn-sm" id="cNext">▶</button>
-          </div>
-          <div class="t-row">
-            <button type="button" class="t-btn t-btn-sm" id="cImp">⬆ Importer (.ics)</button>
-            <button type="button" class="t-btn t-btn-sm" id="cExp">⬇ Exporter (.ics)</button>
-          </div>
-        </div>
-        <div class="cal-grid">${['Lun', 'Mar', 'Mer', 'Jeu', 'Ven', 'Sam', 'Dim'].map((d) => `<div class="cal-head-cell">${d}</div>`).join('')}</div>
-        <div class="cal-grid">${cells.map((c) => `
-          <div class="cal-cell ${c.inM ? '' : 'dim'} ${c.iso === todayIso ? 'today' : ''} ${c.iso === cal.selected ? 'selected' : ''}" data-cd="${c.iso}">
-            <div style="font-size:0.78rem;font-weight:700;">${c.day}</div>
-            ${c.evs.slice(0, 3).map((e) => `<div class="cal-ev-pill" style="background:${esc(e.color)};">${esc(e.time)} ${esc(e.title)}</div>`).join('')}
-          </div>`).join('')}</div>
-      </div>
-      <div class="t-card">
-        <h3 style="margin:0 0 10px;">📅 ${esc(cal.selected)}</h3>
-        <input class="t-input" id="evT" placeholder="Nouveau rendez-vous…" style="margin-bottom:8px;" />
-        <div class="t-row" style="margin-bottom:8px;"><input class="t-input" id="evH" type="time" value="10:00" style="flex:1;" /><select class="t-select" id="evC" style="flex:1;"><option value="#2563eb">Général</option><option value="#059669">Famille / Perso</option><option value="#dc2626">Important</option></select></div>
-        <button type="button" class="t-btn t-btn-primary" id="evAdd" style="width:100%;margin-bottom:14px;">+ Ajouter</button>
-        ${!dayEvs.length ? '<p class="t-muted">Aucun rendez-vous ce jour.</p>' : dayEvs.map((e) => `<div class="t-between" style="padding:8px 10px;border-left:4px solid ${esc(e.color)};background:var(--t-surface-2);border-radius:8px;margin-bottom:6px;"><strong>${esc(e.time)} ${esc(e.title)}</strong><button type="button" class="t-btn t-btn-sm t-btn-danger" data-dev="${esc(e.id)}">✕</button></div>`).join('')}
-      </div>
-    </div>
-  `;
-  v.querySelector('#cPrev')!.addEventListener('click', () => { cal.month--; if (cal.month < 0) { cal.month = 11; cal.year--; } renderCalendarView(); });
-  v.querySelector('#cNext')!.addEventListener('click', () => { cal.month++; if (cal.month > 11) { cal.month = 0; cal.year++; } renderCalendarView(); });
-  v.querySelectorAll<HTMLElement>('[data-cd]').forEach((el) => el.addEventListener('click', () => { cal.selected = el.dataset.cd || cal.selected; renderCalendarView(); }));
-  v.querySelector('#evAdd')!.addEventListener('click', async () => {
-    const title = (v.querySelector('#evT') as HTMLInputElement).value.trim();
-    if (!title) return;
-    calendarEvents.push({ id: 'ev_' + Date.now(), title, date: cal.selected, time: (v.querySelector('#evH') as HTMLInputElement).value, color: (v.querySelector('#evC') as HTMLSelectElement).value });
-    await rustApi.storeSet('calendar', calendarEvents);
-    renderCalendarView();
-  });
-  v.querySelectorAll<HTMLButtonElement>('[data-dev]').forEach((b) => b.addEventListener('click', async () => {
-    calendarEvents = calendarEvents.filter((e) => e.id !== b.dataset.dev);
-    await rustApi.storeSet('calendar', calendarEvents);
-    renderCalendarView();
-  }));
-  v.querySelector('#cImp')!.addEventListener('click', async () => {
-    const p = await rustApi.pickFile([{ name: 'Calendrier (.ics)', extensions: ['ics'] }]);
-    if (p[0]) { await importIcsText(await rustApi.readTextFile(p[0])); renderCalendarView(); }
-  });
-  v.querySelector('#cExp')!.addEventListener('click', () => {
-    const ics = ['BEGIN:VCALENDAR', 'VERSION:2.0', ...calendarEvents.flatMap((e) => ['BEGIN:VEVENT', `DTSTART:${e.date.replace(/-/g, '')}T${e.time.replace(':', '')}00`, `SUMMARY:${e.title}`, 'END:VEVENT']), 'END:VCALENDAR'].join('\r\n');
-    desktopDownloadBlob(new Blob([ics], { type: 'text/calendar' }), 'calendrier-toolityy.ics');
-  });
-}
-
-// =========================================================================
-// 4. CONTACTS — UNIVERSAL IMPORT (GOOGLE CSV, MICROSOFT CSV, APPLE/ANDROID VCF!)
-// =========================================================================
-function decodeQuotedPrintableUtf8(str: string): string {
-  const bytes: number[] = [];
-  for (let i = 0; i < str.length; i++) {
-    if (str[i] === '=' && /^[0-9A-Fa-f]{2}/.test(str.slice(i + 1, i + 3))) {
-      bytes.push(parseInt(str.slice(i + 1, i + 3), 16));
-      i += 2;
-    } else {
-      bytes.push(str.charCodeAt(i));
-    }
-  }
-  try { return new TextDecoder('utf-8').decode(new Uint8Array(bytes)); } catch { return str; }
-}
-
-function parseCsvRows(text: string): string[][] {
-  const firstLine = text.split(/\r?\n/)[0] || '';
-  const delim = (firstLine.split(';').length > firstLine.split(',').length) ? ';' : ',';
-  const rows: string[][] = [];
-  let row: string[] = [];
-  let cur = '';
-  let inQ = false;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (inQ) {
-      if (ch === '"' && text[i + 1] === '"') { cur += '"'; i++; }
-      else if (ch === '"') inQ = false;
-      else cur += ch;
-    } else if (ch === '"') {
-      inQ = true;
-    } else if (ch === delim) {
-      row.push(cur.trim()); cur = '';
-    } else if (ch === '\n' || ch === '\r') {
-      if (ch === '\r' && text[i + 1] === '\n') i++;
-      row.push(cur.trim()); cur = '';
-      if (row.some((c) => c.length > 0)) rows.push(row);
-      row = [];
-    } else {
-      cur += ch;
-    }
-  }
-  if (cur.length || row.length) { row.push(cur.trim()); if (row.some((c) => c.length > 0)) rows.push(row); }
-  return rows;
-}
-
-async function mergeImportedContacts(incoming: Omit<Contact, 'id'>[]): Promise<{ added: number; skipped: number }> {
-  let added = 0, skipped = 0;
-  for (const item of incoming) {
-    if (!item.name && !item.email && !item.phone) continue;
-    const dup = contactsList.some((c) =>
-      (item.email && c.email && c.email.toLowerCase() === item.email.toLowerCase()) ||
-      (!item.email && item.name && c.name.toLowerCase() === item.name.toLowerCase() && c.phone === item.phone)
-    );
-    if (dup) { skipped++; continue; }
-    contactsList.unshift({ id: 'ct_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6), ...item });
-    added++;
-  }
-  await rustApi.storeSet('contacts', contactsList);
-  return { added, skipped };
-}
-
-async function importContactsFromVcf(txt: string) {
-  const unfolded = txt.replace(/\r?\n[ \t]/g, '');
-  const list: Omit<Contact, 'id'>[] = [];
-  for (const card of unfolded.split('BEGIN:VCARD').slice(1)) {
-    const grab = (re: RegExp) => {
-      const m = card.match(re);
-      if (!m) return '';
-      const fullLine = m[0];
-      const val = (m[1] || '').trim();
-      return /QUOTED-PRINTABLE/i.test(fullLine) ? decodeQuotedPrintableUtf8(val) : val;
-    };
-    const fn = grab(/^FN[^:]*:(.*)$/im);
-    const email = grab(/^EMAIL[^:]*:(.*)$/im);
-    const phone = grab(/^TEL[^:]*:(.*)$/im);
-    const org = grab(/^ORG[^:]*:(.*)$/im).replace(/;/g, ' ').trim();
-    const note = grab(/^NOTE[^:]*:(.*)$/im);
-    if (fn || email || phone) list.push({ name: fn || email || 'Contact', email, phone, company: org, notes: note });
-  }
-  const { added, skipped } = await mergeImportedContacts(list);
-  showToast(`✅ ${added} contact(s) importé(s)${skipped ? ` (${skipped} doublon(s) ignoré(s))` : ''} !`);
-}
-
-async function importContactsFromCsv(txt: string) {
-  txt = txt.replace(/^\ufeff/, '');
-  const rows = parseCsvRows(txt);
-  if (rows.length < 2) return showToast('Fichier CSV vide ou invalide.');
-  const headers = rows[0].map((h) => h.toLowerCase().trim());
-  const findCol = (patterns: string[]) => headers.findIndex((h) => patterns.some((p) => h === p || h.includes(p)));
-
-  const iFullName = findCol(['name', 'nom complet', 'display name', 'nom affiché', 'file as']);
-  const iFirst = findCol(['first name', 'prénom', 'prenom', 'given name']);
-  const iLast = findCol(['last name', 'nom de famille', 'family name', 'nom']);
-  const iEmail = findCol(['e-mail 1 - value', 'e-mail address', 'email 1', 'adresse de messagerie', 'adresse e-mail', 'e-mail', 'email', 'courriel']);
-  const iPhone = findCol(['phone 1 - value', 'mobile phone', 'tél. mobile', 'téléphone mobile', 'telephone', 'téléphone', 'phone', 'home phone', 'business phone']);
-  const iOrg = findCol(['organization name', 'organization 1 - name', 'company', 'société', 'societe', 'entreprise']);
-  const iNotes = findCol(['notes', 'remarques']);
-
-  const list: Omit<Contact, 'id'>[] = [];
-  for (const r of rows.slice(1)) {
-    const first = iFirst >= 0 ? (r[iFirst] || '') : '';
-    const last = iLast >= 0 && iLast !== iFirst ? (r[iLast] || '') : '';
-    const combined = `${first} ${last}`.trim();
-    const full = (iFullName >= 0 && iFullName !== iLast ? r[iFullName] : '') || combined;
-    const email = iEmail >= 0 ? (r[iEmail] || '').split(':::')[0].trim() : '';
-    const phone = iPhone >= 0 ? (r[iPhone] || '').split(':::')[0].trim() : '';
-    const company = iOrg >= 0 ? (r[iOrg] || '') : '';
-    const notes = iNotes >= 0 ? (r[iNotes] || '') : '';
-    const name = full || email || phone;
-    if (name) list.push({ name, email, phone, company, notes });
-  }
-  const { added, skipped } = await mergeImportedContacts(list);
-  showToast(`✅ ${added} contact(s) importé(s)${skipped ? ` (${skipped} doublon(s) ignoré(s))` : ''} !`);
-}
-
-function openContactsImportModal() {
-  const box = openModal(`
-    <div class="t-between" style="margin-bottom:10px;">
-      <h3 style="margin:0;">👥 Importer vos contacts (Google, Hotmail, iPhone, Android…)</h3>
-      <button type="button" class="t-btn t-btn-sm" id="ciCl">✕</button>
-    </div>
-    <p class="t-muted" style="margin:0 0 12px;line-height:1.5;">
-      Choisissez le fichier exporté depuis votre téléphone ou votre messagerie : Toolityy Suite reconnaît automatiquement tous les formats (<strong>CSV Google</strong>, <strong>CSV Microsoft/Hotmail</strong>, <strong>CSV Yahoo/Thunderbird</strong> et <strong>vCard .vcf iPhone / iCloud / Android</strong>) et évite les doublons.
-    </p>
-    <div class="t-grid-2" style="margin-bottom:14px;font-size:0.8rem;">
-      <div style="padding:10px;border-radius:9px;background:var(--t-surface-2);border:1px solid var(--t-border);">
-        <strong>Google Contacts</strong><br>Sur <em>contacts.google.com</em> → <strong>Exporter</strong> → <em>CSV Google</em> ou <em>vCard</em>.
-      </div>
-      <div style="padding:10px;border-radius:9px;background:var(--t-surface-2);border:1px solid var(--t-border);">
-        <strong>Microsoft / Hotmail / Live</strong><br>Dans Contacts → <strong>Gérer les contacts</strong> → <strong>Exporter (.csv)</strong>.
-      </div>
-      <div style="padding:10px;border-radius:9px;background:var(--t-surface-2);border:1px solid var(--t-border);">
-        <strong>iPhone / iCloud (Apple)</strong><br>Sur <em>icloud.com/contacts</em> → tout sélectionner → <strong>Exporter vCard (.vcf)</strong>.
-      </div>
-      <div style="padding:10px;border-radius:9px;background:var(--t-surface-2);border:1px solid var(--t-border);">
-        <strong>Android / Orange / Free</strong><br>Application Contacts → <strong>Paramètres</strong> → <strong>Exporter (.vcf)</strong>.
-      </div>
-    </div>
-    <button type="button" class="t-btn t-btn-primary" id="ciPick" style="width:100%;padding:10px;">📂 Choisir un fichier de contacts (.csv ou .vcf)</button>
-  `);
-  box.querySelector('#ciCl')!.addEventListener('click', closeModal);
-  box.querySelector('#ciPick')!.addEventListener('click', async () => {
-    const p = await rustApi.pickFile([{ name: 'Contacts (.csv, .vcf)', extensions: ['csv', 'vcf'] }]);
-    if (!p[0]) return;
-    const txt = await rustApi.readTextFile(p[0]);
-    closeModal();
-    if (p[0].toLowerCase().endsWith('.vcf')) await importContactsFromVcf(txt);
-    else await importContactsFromCsv(txt);
-    renderContactsView('');
-  });
-}
-
-function renderContactsView(q = '') {
-  const v = document.getElementById('view-contacts')!;
-  const flt = q ? contactsList.filter((c) => `${c.name} ${c.email} ${c.phone} ${c.company}`.toLowerCase().includes(q.toLowerCase())) : contactsList;
-  v.innerHTML = `
-    <div class="t-grid-2">
-      <div class="t-card">
-        <div class="t-between" style="margin-bottom:10px;">
-          <h3 style="margin:0;">👤 Ajouter un contact</h3>
-          <button type="button" class="t-btn t-btn-primary t-btn-sm" id="ctImpGuide">⬆ Importer (Google, iPhone, CSV…)</button>
-        </div>
-        <div style="display:flex;flex-direction:column;gap:8px;">
-          <input class="t-input" id="ctN" placeholder="Nom et prénom" />
-          <input class="t-input" id="ctE" placeholder="Adresse e-mail" />
-          <div class="t-row"><input class="t-input" id="ctP" placeholder="Téléphone" style="flex:1;" /><input class="t-input" id="ctC" placeholder="Entreprise / Lien" style="flex:1;" /></div>
-          <textarea class="t-textarea" id="ctNotes" rows="2" placeholder="Notes (adresse postale, anniversaire…)"></textarea>
-          <div class="t-row">
-            <button type="button" class="t-btn t-btn-primary" id="ctAdd">+ Enregistrer</button>
-            <button type="button" class="t-btn t-btn-sm" id="ctExpVcf">⬇ Exporter vCard (.vcf)</button>
-            <button type="button" class="t-btn t-btn-sm" id="ctExpCsv">⬇ Exporter Excel (.csv)</button>
-          </div>
-        </div>
-      </div>
-      <div class="t-card">
-        <div class="t-between" style="margin-bottom:10px;"><h3 style="margin:0;">Carnet d’adresses (${contactsList.length})</h3><input class="t-input" id="ctQ" value="${esc(q)}" placeholder="Rechercher…" style="max-width:190px;" /></div>
-        <div style="max-height:500px;overflow-y:auto;">
-          ${!flt.length ? '<p class="t-muted">Aucun contact trouvé. Cliquez sur « Importer » pour récupérer vos contacts Google, Hotmail, iPhone ou Android.</p>' : flt.map((c) => `
-            <div class="t-between" style="padding:9px 11px;background:var(--t-surface-2);border:1px solid var(--t-border);border-radius:9px;margin-bottom:6px;">
-              <div><strong>${esc(c.name)}</strong> ${c.company ? `<span class="t-muted">• ${esc(c.company)}</span>` : ''}<div class="t-muted" style="font-size:0.8rem;">${esc(c.email)} ${c.phone ? ' • ' + esc(c.phone) : ''}</div></div>
-              <div class="t-row">${c.email ? `<button type="button" class="t-btn t-btn-sm t-btn-primary" data-cm="${esc(c.email)}">✉️ Écrire</button>` : ''}<button type="button" class="t-btn t-btn-sm t-btn-danger" data-cdel="${esc(c.id)}">🗑</button></div>
-            </div>
-          `).join('')}
-        </div>
-      </div>
-    </div>
-  `;
-  v.querySelector('#ctImpGuide')!.addEventListener('click', openContactsImportModal);
-  v.querySelector('#ctQ')!.addEventListener('input', (e) => renderContactsView((e.target as HTMLInputElement).value));
-  v.querySelector('#ctAdd')!.addEventListener('click', async () => {
-    const name = (v.querySelector('#ctN') as HTMLInputElement).value.trim();
-    if (!name) return showToast('Entrez un nom.');
-    contactsList.unshift({
-      id: 'ct_' + Date.now(), name,
-      email: (v.querySelector('#ctE') as HTMLInputElement).value.trim(),
-      phone: (v.querySelector('#ctP') as HTMLInputElement).value.trim(),
-      company: (v.querySelector('#ctC') as HTMLInputElement).value.trim(),
-      notes: (v.querySelector('#ctNotes') as HTMLTextAreaElement).value.trim()
-    });
-    await rustApi.storeSet('contacts', contactsList);
-    renderContactsView('');
-  });
-  v.querySelectorAll<HTMLButtonElement>('[data-cm]').forEach((b) => b.addEventListener('click', () => { void switchApp('mail').then(() => openComposeModal({ to: b.dataset.cm })); }));
-  v.querySelectorAll<HTMLButtonElement>('[data-cdel]').forEach((b) => b.addEventListener('click', async () => { contactsList = contactsList.filter((x) => x.id !== b.dataset.cdel); await rustApi.storeSet('contacts', contactsList); renderContactsView(q); }));
-  v.querySelector('#ctExpVcf')!.addEventListener('click', () => {
-    const vcf = contactsList.map((c) => `BEGIN:VCARD\r\nVERSION:3.0\r\nFN:${c.name}\r\nEMAIL:${c.email}\r\nTEL:${c.phone}\r\nORG:${c.company}\r\nEND:VCARD`).join('\r\n');
-    desktopDownloadBlob(new Blob([vcf], { type: 'text/vcard' }), 'mes-contacts.vcf');
-  });
-  v.querySelector('#ctExpCsv')!.addEventListener('click', () => {
-    const csv = ['Nom;E-mail;Téléphone;Société;Notes', ...contactsList.map((c) => [c.name, c.email, c.phone, c.company, c.notes].map((x) => `"${String(x ?? '').replace(/"/g, '""')}"`).join(';'))].join('\r\n');
-    desktopDownloadBlob(new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8' }), 'mes-contacts.csv');
-  });
-}
-
-// =========================================================================
-// 5. NOTES & TÂCHES
-// =========================================================================
-let activeNoteId = '';
-function renderNotesTasksView() {
-  const v = document.getElementById('view-notes')!;
-  if (!notesList.length) notesList.push({ id: 'n1', title: 'Ma première note', body: 'Écrivez vos idées, recettes, listes de courses ou rappels ici : tout s’enregistre automatiquement.', updatedAt: new Date().toISOString() });
-  if (!activeNoteId || !notesList.some((n) => n.id === activeNoteId)) activeNoteId = notesList[0].id;
-  const cur = notesList.find((n) => n.id === activeNoteId)!;
-  const done = tasksList.filter((t) => t.done).length;
-  const pct = tasksList.length ? Math.round((done / tasksList.length) * 100) : 0;
-
-  v.innerHTML = `
-    <div class="t-grid-2">
-      <div class="t-card">
-        <div class="t-between" style="margin-bottom:10px;"><h3 style="margin:0;">🗒️ Mes notes (${notesList.length})</h3><button type="button" class="t-btn t-btn-primary t-btn-sm" id="nNew">+ Nouvelle note</button></div>
-        <div style="display:grid;grid-template-columns:165px minmax(0,1fr);gap:10px;">
-          <div style="display:flex;flex-direction:column;gap:5px;">${notesList.map((n) => `<button type="button" class="mail-folder-btn ${n.id === activeNoteId ? 'active' : ''}" data-nid="${esc(n.id)}" style="border:1px solid var(--t-border);">${esc(n.title || 'Sans titre')}</button>`).join('')}</div>
-          <div style="display:flex;flex-direction:column;gap:8px;">
-            <div class="t-row"><input class="t-input" id="nTitle" value="${esc(cur.title)}" style="flex:1;font-weight:700;" /><button type="button" class="t-btn t-btn-sm t-btn-danger" id="nDel">🗑</button></div>
-            <textarea class="t-textarea" id="nBody" rows="16">${esc(cur.body)}</textarea>
-          </div>
-        </div>
-      </div>
-      <div class="t-card">
-        <div class="t-between" style="margin-bottom:8px;"><h3 style="margin:0;">✅ Choses à faire (${done}/${tasksList.length})</h3><span class="t-muted">${pct} %</span></div>
-        <div class="t-bar" style="margin-bottom:10px;"><div style="width:${pct}%;"></div></div>
-        <div class="t-row" style="margin-bottom:10px;"><input class="t-input" id="tkT" placeholder="Ajouter une tâche…" style="flex:1;" /><button type="button" class="t-btn t-btn-primary" id="tkA">+</button></div>
-        ${tasksList.map((t) => `<div class="t-between" style="padding:8px 10px;border-radius:8px;background:var(--t-surface-2);border:1px solid var(--t-border);margin-bottom:6px;"><label style="display:flex;gap:8px;align-items:center;flex:1;"><input type="checkbox" data-tkt="${esc(t.id)}" ${t.done ? 'checked' : ''} /><span style="${t.done ? 'text-decoration:line-through;opacity:0.6;' : ''}">${esc(t.title)}</span></label><button type="button" class="t-btn t-btn-sm t-btn-danger" data-tkd="${esc(t.id)}">✕</button></div>`).join('')}
-      </div>
-    </div>
-  `;
-  v.querySelectorAll<HTMLButtonElement>('[data-nid]').forEach((b) => b.addEventListener('click', () => { activeNoteId = b.dataset.nid || ''; renderNotesTasksView(); }));
-  v.querySelector('#nNew')!.addEventListener('click', async () => { const n = { id: 'n_' + Date.now(), title: 'Nouvelle note', body: '', updatedAt: new Date().toISOString() }; notesList.unshift(n); activeNoteId = n.id; await rustApi.storeSet('notes', notesList); renderNotesTasksView(); });
-  const saveN = async () => { cur.title = (v.querySelector('#nTitle') as HTMLInputElement).value; cur.body = (v.querySelector('#nBody') as HTMLTextAreaElement).value; await rustApi.storeSet('notes', notesList); };
-  v.querySelector('#nTitle')!.addEventListener('input', saveN);
-  v.querySelector('#nBody')!.addEventListener('input', saveN);
-  v.querySelector('#nDel')!.addEventListener('click', async () => { notesList = notesList.filter((n) => n.id !== activeNoteId); activeNoteId = notesList[0]?.id || ''; await rustApi.storeSet('notes', notesList); renderNotesTasksView(); });
-  v.querySelector('#tkA')!.addEventListener('click', async () => { const title = (v.querySelector('#tkT') as HTMLInputElement).value.trim(); if (!title) return; tasksList.unshift({ id: 'tk_' + Date.now(), title, prio: 'med', due: '', done: false }); await rustApi.storeSet('tasks', tasksList); renderNotesTasksView(); });
-  v.querySelectorAll<HTMLInputElement>('[data-tkt]').forEach((c) => c.addEventListener('change', async () => { const t = tasksList.find((x) => x.id === c.dataset.tkt); if (t) t.done = c.checked; await rustApi.storeSet('tasks', tasksList); renderNotesTasksView(); }));
-  v.querySelectorAll<HTMLButtonElement>('[data-tkd]').forEach((b) => b.addEventListener('click', async () => { tasksList = tasksList.filter((x) => x.id !== b.dataset.tkd); await rustApi.storeSet('tasks', tasksList); renderNotesTasksView(); }));
+function openNotes(): Promise<NotesTasksController> {
+  return notesPage ||= mountNotesTasks(document.getElementById('view-notes')!, {
+    notes: notesIo,
+    tasks: tasksIo,
+    toast: showToast,
+    saveFile: desktopDownloadBlob,
+    openLink: (url) => { void rustApi.openExternal(url); },
+    onNotesChange: (l) => { notesList = l; },
+    onTasksChange: (l) => { tasksList = l; }
+  }).then((c) => (notesCtrl = c));
 }
 
 // =========================================================================
@@ -3445,6 +3375,7 @@ async function renderSettingsView() {
             <input type="checkbox" id="sAutoFont" ${appSettings.autoDownloadFonts !== false ? 'checked' : ''} /> Télécharger automatiquement les polices d’un document ouvert
           </label>
           <button type="button" class="t-btn t-btn-primary" id="sDlAllFonts">⬇ Télécharger les ${fontCat.length} polices libres (hors-ligne)</button>
+            <button type="button" class="t-btn" id="sAddFont">➕ Ajouter ma police (.ttf, .otf)</button>
           <div id="sFontMsg" class="t-muted" style="margin-top:8px;"></div>
         </div>
       </div>
@@ -3471,9 +3402,10 @@ async function renderSettingsView() {
             <div>
               <label class="t-label">🎨 Thème visuel de la suite</label>
               <div class="t-row" style="gap:8px;flex-wrap:wrap;">
-                <button type="button" class="t-btn ${getActiveTheme() === 'light' ? 't-btn-primary' : ''}" id="sThmLight">☀️ Clair</button>
-                <button type="button" class="t-btn ${getActiveTheme() === 'dark' ? 't-btn-primary' : ''}" id="sThmDark">🌙 Sombre</button>
+                <button type="button" class="t-btn ${themeChoice(appSettings) === 'light' ? 't-btn-primary' : ''}" id="sThmLight">☀️ Clair</button>
+                <button type="button" class="t-btn ${themeChoice(appSettings) === 'dark' ? 't-btn-primary' : ''}" id="sThmDark">🌙 Sombre</button>
                 <button type="button" class="t-btn ${getActiveTheme() === 'girly' ? 't-btn-primary' : ''}" id="sThmGirly">💖 Ultra Girly</button>
+                <button type="button" class="t-btn ${themeChoice(appSettings) === 'system' ? 't-btn-primary' : ''}" id="sThmSystem">🖥️ Comme le système</button>
                 <button type="button" class="t-btn" id="sWeb">🌐 Site toolityy.com</button>
               </div>
             </div>
@@ -3483,13 +3415,17 @@ async function renderSettingsView() {
         <!-- BACKUP & RESTORE (ZERO APPDATA JARGON!) -->
         <div class="t-card">
           <h3 style="margin:0 0 8px;">💾 Sauvegarder mes données</h3>
-          <p class="t-muted" style="margin:0 0 12px;line-height:1.5;">Enregistrez une copie de vos contacts, rendez-vous, notes, tâches et réglages sur une clé USB ou un disque externe, et restaurez-la en un clic sur un nouvel ordinateur.</p>
+          <p class="t-muted" style="margin:0 0 12px;line-height:1.5;">Copie de vos contacts, rendez-vous, notes, tâches, réglages, comptes e-mail avec leurs signatures, brouillons et messages en attente (sans leurs pièces jointes).</p>
+          <p class="t-muted" style="margin:0 0 12px;line-height:1.5;"><strong>Pas inclus :</strong> les mots de passe, le coffre (il a sa propre sauvegarde dans la Boîte à outils), les accès aux agendas en ligne, vos messages restés sur le serveur et vos fichiers. Ce fichier n’est pas chiffré : gardez-le en lieu sûr.</p>
           <div class="t-row">
             <button type="button" class="t-btn t-btn-primary" id="sBkpExp">⬇ Faire une sauvegarde</button>
             <button type="button" class="t-btn" id="sBkpImp">⬆ Restaurer une sauvegarde</button>
           </div>
         </div>
       </div>
+
+      <!-- VERSION HISTORY -->
+      <div class="t-card" id="sVersions"></div>
 
       <!-- À PROPOS & LICENCES OPEN SOURCE -->
       <div class="t-card">
@@ -3505,6 +3441,10 @@ async function renderSettingsView() {
     </div>
   `;
 
+  void import('./apps/versionHistory').then((m) => m.mountVersionHistory(v.querySelector('#sVersions')!, {
+    showToast,
+    openPath: async (p) => { await routeOpenedFile(await rustApi.readFileDirect(p)); }
+  }));
   v.querySelector('#sLic')!.addEventListener('toggle', async (e) => {
     const files = ['/THIRD-PARTY-POWERTOYS.txt', '/THIRD-PARTY-RUST.txt'];
     const texts = await Promise.all(files.map((f) => fetch(f).then((r) => (r.ok ? r.text() : '')).catch(() => '')));
@@ -3532,6 +3472,12 @@ async function renderSettingsView() {
     }
   });
   v.querySelector('#sInstUpd')?.addEventListener('click', () => updateInfo && triggerUpdateInstall(updateInfo.downloadUrl));
+  v.querySelector('#sAddFont')!.addEventListener('click', async () => {
+    const [p] = await rustApi.pickFile([{ name: 'Polices', extensions: ['ttf', 'otf'] }]);
+    if (!p) return;
+    try { await rustApi.fontsImport(p); preloadCachedFonts(); showToast('Police ajoutée : elle est dans « Mes polices ».'); void renderSettingsView(); }
+    catch (e) { showToast('Cette police n’a pas pu être ajoutée : ' + String(e)); }
+  });
   v.querySelector('#sDlAllFonts')!.addEventListener('click', async () => {
     const msg = v.querySelector('#sFontMsg')!;
     let doneCount = 0;
@@ -3558,54 +3504,119 @@ async function renderSettingsView() {
     applyAppearance();
     await rustApi.storeSet('settings', appSettings);
   });
+  v.querySelector('#sThmSystem')!.addEventListener('click', () => applyThemeSelection('system'));
   v.querySelector('#sThmLight')!.addEventListener('click', () => applyThemeSelection('light'));
   v.querySelector('#sThmDark')!.addEventListener('click', () => applyThemeSelection('dark'));
   v.querySelector('#sThmGirly')!.addEventListener('click', () => applyThemeSelection('girly'));
   v.querySelector('#sWeb')!.addEventListener('click', () => rustApi.openExternal('https://toolityy.com'));
   v.querySelector('#sBkpExp')!.addEventListener('click', async () => {
     const p = await rustApi.saveFilePath(`Sauvegarde-Toolityy-${new Date().toISOString().slice(0, 10)}.json`, [{ name: 'Sauvegarde Toolityy', extensions: ['json'] }]);
-    if (p) { await rustApi.exportBackup(p); showToast('Sauvegarde enregistrée !'); }
+    if (!p) return;
+    try { await rustApi.exportBackup(p); showToast('Sauvegarde enregistrée !'); } catch (e) { showToast('Sauvegarde impossible : ' + String(e)); }
   });
   v.querySelector('#sBkpImp')!.addEventListener('click', async () => {
     const p = await rustApi.pickFile([{ name: 'Sauvegarde Toolityy', extensions: ['json'] }]);
-    if (p[0]) { await rustApi.importBackup(p[0]); showToast('Sauvegarde restaurée !'); }
+    if (!p[0]) return;
+    try {
+      const b = await rustApi.checkBackup(p[0]);
+      const date = b.exportedAt ? new Date(b.exportedAt).toLocaleString('fr-FR') : 'date inconnue';
+      const content = b.content.map(([k, n]) => `• ${k} : ${n}`).join('\n');
+      if (!await confirm(`Sauvegarde du ${date} :\n\n${content}\n\nCes données remplaceront celles de cet ordinateur. Une copie des données actuelles est gardée avant. Continuer ?`)) return;
+      const safe = await rustApi.importBackup(p[0]);
+      await loadUserData();
+      await reloadCalendar();
+      void emit('data-restored');
+      applySuiteLanguage(appSettings.lang || 'fr');
+      applyAppearance();
+      openModal(`<h3 style="margin:0 0 10px;">Sauvegarde restaurée</h3><p>Vos anciennes données sont gardées ici :</p><p style="user-select:text;overflow-wrap:anywhere;"><code>${esc(safe)}</code></p>
+        <p>Les mots de passe des comptes e-mail ne sont jamais dans une sauvegarde : tapez-les de nouveau dans la messagerie pour les comptes ajoutés.</p>`);
+      void refreshMail(true);
+      renderSettingsView();
+    } catch (e) { showToast(String(e)); }
   });
 }
 
 // =========================================================================
 // BOOTSTRAP
 // =========================================================================
+/** Read at startup and after a restoration. */
+async function loadUserData() {
+  const list = async <T>(key: string): Promise<T[]> => { const v = await rustApi.storeGet<T[]>(key, []).catch(() => []); return Array.isArray(v) ? v : []; };
+  const [ct, nt, tk, st, mp, ob] = await Promise.all([
+    list<Contact>('contacts'), list<Note>('notes'), list<Task>('tasks'),
+    rustApi.storeGet<AppSettings | null>('settings', null).catch(() => null),
+    rustApi.storeGet<MailPrefs | null>('mail_prefs', null).catch(() => null),
+    list<OldOutboxItem>('mail_outbox')
+  ]);
+  contactsList = ct;
+  notesList = nt.filter((n) => !n.deletedAt);
+  tasksList = tk;
+  mailOutbox = ob;
+  appSettings = { dark: false, textSize: 'normal', autoCheckUpdates: true, autoDownloadFonts: true, lang: 'fr', ...(st || {}) };
+  mailPrefs = { ...mailPrefs, ...(mp || {}) };
+  mailPrefs.categories = migrateCategories(mailPrefs.categories);
+  mailPrefs.rules = Array.isArray(mailPrefs.rules) ? mailPrefs.rules : [];
+  if (!mailPrefs.imageBlockDefaultApplied) {
+    // Older versions saved "false" as a default nobody had chosen.
+    mailPrefs.blockRemoteImages = true;
+    mailPrefs.imageBlockDefaultApplied = true;
+  }
+  await Promise.all([drafts.reload(), contactsCtrl?.reload(), notesCtrl?.reload()]);
+}
+
 (async () => {
   try {
-    const [calD, ctD, ntD, tkD, stD, mpD, drD, obD] = await Promise.all([
-      rustApi.storeGet<CalEvent[]>('calendar', []).catch(() => []),
-      rustApi.storeGet<Contact[]>('contacts', []).catch(() => []),
-      rustApi.storeGet<NoteItem[]>('notes', []).catch(() => []),
-      rustApi.storeGet<TaskItem[]>('tasks', []).catch(() => []),
-      rustApi.storeGet<AppSettings>('settings', { dark: false, textSize: 'normal', autoCheckUpdates: true, autoDownloadFonts: true }).catch(() => ({ dark: false, textSize: 'normal', autoCheckUpdates: true, autoDownloadFonts: true } as AppSettings)),
-      rustApi.storeGet<MailPrefs>('mail_prefs', mailPrefs).catch(() => mailPrefs),
-      rustApi.storeGet<MailDraft[]>('mail_drafts', []).catch(() => []),
-      rustApi.storeGet<MailOutboxItem[]>('mail_outbox', []).catch(() => [])
-    ]);
-    calendarEvents = Array.isArray(calD) ? calD : [];
-    contactsList = Array.isArray(ctD) ? ctD : [];
-    notesList = Array.isArray(ntD) ? ntD : [];
-    tasksList = Array.isArray(tkD) ? tkD : [];
-    appSettings = { dark: false, textSize: 'normal', autoCheckUpdates: true, autoDownloadFonts: true, lang: 'fr', ...(stD || {}) };
-    mailPrefs = { ...mailPrefs, ...(mpD || {}) };
-    if (!mailPrefs.imageBlockDefaultApplied) {
-      // Older versions saved "false" as a default nobody had chosen.
-      mailPrefs.blockRemoteImages = true;
-      mailPrefs.imageBlockDefaultApplied = true;
-    }
-    mailDrafts = Array.isArray(drD) ? drD : [];
-    mailOutbox = Array.isArray(obD) ? obD : [];
+    await loadUserData();
   } catch (err) {
     console.warn('Bootstrap store load fallback:', err);
   }
+  await initCalendar({
+    openModal, closeModal, showToast, mainWindow,
+    save: desktopDownloadBlob,
+    isVisible: () => currentAppId === 'calendar',
+    changed: () => { if (currentAppId === 'home') void renderHomeView(); }
+  }).catch((err) => console.warn('Calendar:', err));
+  await initMailQueue({
+    openModal, closeModal, showToast, mainWindow,
+    undoSeconds: () => mailPrefs.undoSendSec ?? 10,
+    accountFor: (id) => realAccount(id)?.id || '',
+    accountName: (id) => mailState.accounts.find((a) => a.id === id)?.email || 'compte supprimé',
+    isVisible: () => currentAppId === 'mail',
+    oldItems: () => mailOutbox,
+    dropOld: async (id) => {
+      const list = await rustApi.storeGet<OldOutboxItem[]>('mail_outbox', []);
+      mailOutbox = (Array.isArray(list) ? list : []).filter((x) => x.id !== id);
+      await rustApi.storeSet('mail_outbox', mailOutbox);
+    },
+    takeBack: async (it) => {
+      const p = it.payload;
+      const acc = realAccount(it.accountId);
+      const draft: MailDraft = {
+        id: 'draft_' + Date.now(), accountId: acc?.id || '', to: p.to, cc: p.cc || '', bcc: p.bcc || '', fromOverride: p.fromOverride || '',
+        priority: p.priority || 'normal', requestReadReceipt: Boolean(p.requestReadReceipt), subject: p.subject,
+        // The signature is already in the message: a draft never adds it again.
+        body: p.text, html: p.html, plain: !p.html, attachmentPaths: p.attachmentPaths || [], updatedAt: new Date().toISOString(), inReplyTo: p.inReplyTo, references: p.references
+      };
+      if (await drafts.commit((l) => [draft, ...l]) === null) throw new Error('Le brouillon n’a pas pu être enregistré : le message reste dans la boîte d’envoi.');
+      if (currentAppId !== 'mail') await switchApp('mail');
+      void openDraft(draft);
+    },
+    changed: () => { if (currentAppId === 'mail') renderMailView(); },
+    sent: () => { if (currentAppId === 'mail') void refreshMail(false, true); }
+  }).catch((err) => console.warn('Mail queue:', err));
+  drafts.subscribe(() => { const n = document.querySelector('#mOpenDraftsBtn .mail-side-count'); if (n) n.textContent = String(drafts.items().length); });
+  // Another window has saved: the copies used by the search and the mail follow.
+  const follow = <T,>(key: string, io: { onExternalChange?(cb: () => void): unknown }, put: (l: T[]) => void) => io.onExternalChange?.(async () => { const l = await rustApi.storeGet<T[] | null>(key, null).catch(() => null); if (Array.isArray(l)) put(l); });
+  follow<Contact>('contacts', contactsIo, (l) => { contactsList = l; });
+  follow<Note>('notes', notesIo, (l) => { notesList = l.filter((n) => !n.deletedAt); });
+  follow<Task>('tasks', tasksIo, (l) => { tasksList = l; });
+  if (mainWindow) startTaskReminders(tasksIo, (task) => { showToast('Rappel : ' + task.title); void rustApi.notifyShow('Tâche à faire', task.title, 'notes|' + task.id).catch(() => {}); });
+  void listen('data-restored', async () => { await loadUserData(); await reloadCalendar(); applyAppearance(); }).catch(() => {});
   installTranslatedContextMenu();
   applySuiteLanguage(appSettings.lang || 'fr');
   applyAppearance();
+  watchSystemTheme(() => { if (appSettings.followSystem) void applyThemeSelection('system'); });
+  if (mainWindow && isTauriRuntime()) void rememberWindow({ load: () => rustApi.storeGet<unknown>('window_state', null), save: (p) => rustApi.storeSet('window_state', p) }).catch(() => {});
 
   preloadCachedFonts();
   refreshMail(true).catch(() => {});
@@ -3751,7 +3762,8 @@ async function renderSettingsView() {
       })),
       { label: 'Nettoyeur PC (fichiers inutiles, démarrage, programmes)', cat: 'Boîte à outils', keywords: 'nettoyer ccleaner temporaires cache cookies registre desinstaller demarrage', run: () => { void switchApp('toolbox').then(() => toolboxCtrl?.openTab('clean')); } },
       { label: 'Récupérer des fichiers supprimés', cat: 'Boîte à outils', keywords: 'recuperation fichier supprime perdu corbeille restaurer', run: () => { void switchApp('toolbox').then(() => toolboxCtrl?.openTab('recover')); } },
-      { label: 'Copier tout le système (image Windows)', cat: 'Boîte à outils', keywords: 'image systeme sauvegarde backup clone windows reinstaller', run: () => { void switchApp('toolbox').then(() => toolboxCtrl?.openTab('sysimage')); } },
+      { label: 'Sauvegarde automatique de dossiers', cat: 'Boîte à outils', keywords: 'sauvegarde automatique backup copie dossier disque externe restaurer', run: () => { void switchApp('toolbox').then(() => toolboxCtrl?.openTab('backup')); } },
+    { label: 'Copier tout le système (image Windows)', cat: 'Boîte à outils', keywords: 'image systeme sauvegarde backup clone windows reinstaller', run: () => { void switchApp('toolbox').then(() => toolboxCtrl?.openTab('sysimage')); } },
       ...WIN_TOOL_GROUPS.flatMap((g) => g.tools).map((t) => ({ label: t.name, cat: 'Outils Windows', keywords: `${t.id} ${t.desc}`, run: () => { void switchApp('wintools').then(() => winToolsCtrl?.open(t.id)); } })),
     { label: 'Radar d’Espace Disque', cat: 'Boîte à outils', keywords: 'disque espace gros fichiers stockage radar', run: () => { void switchApp('toolbox').then(() => toolboxCtrl?.openTab('disk')); } },
       { label: 'Broyeur Cryptographique 3 Passes', cat: 'Boîte à outils', keywords: 'broyer effacer detruire secret shredder', run: () => { void switchApp('toolbox').then(() => toolboxCtrl?.openTab('shred')); } },
@@ -3763,12 +3775,7 @@ async function renderSettingsView() {
       { label: 'Changer de thème (Clair / Sombre / Ultra Girly)', cat: 'Action', keywords: 'theme dark light clair sombre girly rose', run: () => document.getElementById('topThemeBtn')?.click() },
       { label: 'Activer le thème Ultra Girly 💖', cat: 'Action', keywords: 'girly rose pink kawaii coeur pastel glamour', run: () => applyThemeSelection('girly') },
       { label: 'Studio Vidéo Pro 4K (LUTs, VFX, Karaoké, Flou)', cat: 'Action', keywords: 'video 4k montage create lut vfx chroma key sous-titres karaoke flou', run: () => switchApp('videoeditor') },
-      { label: '🎹 Toolityy DAW — Beatmaker, Synthé & Enregistreur Vocal', cat: 'Action', keywords: 'daw musique beatmaker sequenceur rec micro voix guitare synth wav', run: () => {
-        openModal(`<div style="display:flex;flex-direction:column;gap:8px;width:min(1180px,92vw);height:82vh;">
-          <div class="t-between"><strong>🎹 Toolityy DAW — Beatmaker &amp; Studio Vocal (100 % Local)</strong><button type="button" class="t-btn t-btn-sm" id="dawModalCl">Fermer (Échap)</button></div>
-          <iframe src="./modules/daw.html" allow="microphone" style="flex:1;width:100%;border:1px solid var(--t-border);border-radius:10px;background:#090b10;"></iframe>
-        </div>`).querySelector('#dawModalCl')?.addEventListener('click', closeModal);
-      } },
+      { label: '🎹 Toolityy DAW — Beatmaker, Synthé & Enregistreur Vocal', cat: 'Action', keywords: 'daw musique beatmaker sequenceur rec micro voix guitare synth wav', run: () => { openDaw(); } },
       { label: 'Catalogue Photo & Retouche en bloc (Lightroom)', cat: 'Action', keywords: 'photo lightroom catalogue retouche lot raw export webp jpeg', run: () => switchApp('photos') },
       { label: 'Vérifier les mises à jour Toolityy Suite', cat: 'Action', keywords: 'update mise a jour version nouvelle telecharger', run: () => { switchApp('settings'); window.setTimeout(() => document.getElementById('sCheckUpd')?.click(), 60); } },
       { label: 'Démarrer / Pause Minuteur Focus (25 min)', cat: 'Action', keywords: 'focus pomodoro timer chrono', run: () => toggleFocusTimer() },
@@ -3778,17 +3785,24 @@ async function renderSettingsView() {
         keywords: `${r.name} ${r.path}`,
         run: async () => { await routeOpenedFile(await rustApi.readFileDirect(r.path)).catch(() => showToast('Fichier introuvable.')); }
       })),
-      ...contactsList.slice(0, 12).map((c) => ({
+      ...contactsList.map((c) => ({
         label: `${c.name}${c.email ? ` (${c.email})` : ''}`,
         cat: 'Contact',
-        keywords: `${c.name} ${c.email} ${c.phone}`,
+        keywords: `${c.company || ''} ${[...emailsOf(c), ...phonesOf(c)].map((x) => x.value).join(' ')}`,
         run: () => { if (c.email) { void switchApp('mail').then(() => openComposeModal({ to: c.email })); } else { switchApp('contacts'); } }
       })),
-      ...notesList.slice(0, 10).map((n) => ({
+      ...expandEvents(calendarEvents(), localIso(new Date(Date.now() - 7 * 86400000)), localIso(new Date(Date.now() + 180 * 86400000))).slice(0, 1500).map((o) => ({
+        label: `${o.ev.title} — ${new Date(`${o.start.slice(0, 10)}T12:00:00`).toLocaleDateString('fr-FR', { weekday: 'short', day: 'numeric', month: 'short' })}${o.allDay ? '' : ` ${o.start.slice(11, 16)}`}`,
+        cat: 'Rendez-vous',
+        keywords: `${o.ev.location || ''} ${o.ev.notes || ''}`,
+        run: () => { void switchApp('calendar').then(() => { showDay(o.start.slice(0, 10)); openEvent(o); }); }
+      })),
+      ...tasksList.filter((t) => !t.done).map((t) => ({ label: t.title, cat: 'Tâche', keywords: 'a faire', run: () => { void switchApp('notes').then(openNotes).then((n) => n.openTask(t.id)); } })),
+      ...notesList.map((n) => ({
         label: n.title || 'Note sans titre',
         cat: 'Note',
         keywords: `${n.title} ${n.body}`,
-        run: () => { activeNoteId = n.id; switchApp('notes'); }
+        run: () => { void switchApp('notes').then(openNotes).then((p) => p.openNote(n.id)); }
       }))
     ];
 
@@ -3798,7 +3812,7 @@ async function renderSettingsView() {
           <strong style="font-size:0.95rem;">⚡ Recherche rapide &amp; Commandes (Ctrl+K)</strong>
           <button type="button" class="t-btn t-btn-sm" id="cmdCl">Echap</button>
         </div>
-        <input class="t-input" id="cmdInp" placeholder="Tapez une appli, un outil, un fichier récent, un contact ou une action…" />
+        <input class="t-input" id="cmdInp" placeholder="Tapez une appli, un outil, un fichier récent, un contact, un rendez-vous, une tâche…" />
         <div class="t365-cmd-list" id="cmdList"></div>
       </div>
     `);
@@ -3807,10 +3821,14 @@ async function renderSettingsView() {
     const listEl = box.querySelector('#cmdList') as HTMLElement;
     let selIdx = 0;
     let shown: CmdItem[] = [];
+    const text = new Map<CmdItem, string>();
 
     const renderList = () => {
-      const q = inp.value.trim().toLowerCase();
-      shown = (q ? cmds.filter((c) => `${c.label} ${c.cat} ${c.keywords}`.toLowerCase().includes(q)) : cmds).slice(0, 14);
+      const words = norm(inp.value).split(' ').filter(Boolean);
+      // Every word, in any order, without accents; titles first.
+      const hits = words.length ? cmds.filter((c) => { text.has(c) || text.set(c, norm(`${c.label} ${c.cat} ${c.keywords}`)); return words.every((w) => text.get(c)!.includes(w)); }) : cmds;
+      const top = (c: CmdItem) => words.every((w) => norm(c.label).includes(w));
+      shown = (words.length ? [...hits.filter(top), ...hits.filter((c) => !top(c))] : hits).slice(0, 14);
       if (selIdx >= shown.length) selIdx = 0;
       if (!shown.length) {
         listEl.innerHTML = '<div class="t-muted" style="padding:18px;text-align:center;">Aucun résultat pour cette recherche.</div>';
@@ -3871,6 +3889,15 @@ async function renderSettingsView() {
   `;
   document.body.appendChild(dropOverlay);
 
+  // The native window receives the files itself: the page only gets their paths.
+  bindFileDrops({
+    ignore: () => currentAppId === 'explorer' || currentAppId === 'drop',
+    overlay: (on) => dropOverlay.classList.toggle('visible', on),
+    attach: () => composeAttach,
+    open: async (path) => { await routeOpenedFile(await rustApi.readFileDirect(path)); },
+    showToast
+  });
+
   let dragDepth = 0;
   window.addEventListener('dragenter', (e) => {
     if (e.dataTransfer?.types?.includes('Files')) {
@@ -3887,6 +3914,8 @@ async function renderSettingsView() {
   });
   window.addEventListener('drop', async (e) => {
     if (!e.dataTransfer?.files?.length) return;
+    // Already taken by a page (photo, PDF…).
+    if (e.defaultPrevented) { dragDepth = 0; dropOverlay.classList.remove('visible'); return; }
     e.preventDefault();
     dragDepth = 0;
     dropOverlay.classList.remove('visible');

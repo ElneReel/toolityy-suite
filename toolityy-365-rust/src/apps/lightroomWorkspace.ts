@@ -23,13 +23,11 @@ import {
   DevelopRecipe,
   DevelopSyncMask,
   encodeUncompressedImage,
-  extractJpegExif,
   extractRawPreview,
   filterAndSortCatalog,
   FlagStatus,
   formatBatchOutputName,
   hasDevelopEdits,
-  insertJpegExif,
   LIGHTROOM_PRESETS,
   normalizeRecipe,
   PhotoCatalogRecord,
@@ -38,12 +36,18 @@ import {
   renderDevelopedCanvas,
   reserveFreeName,
   syncRecipeWithMask,
+  geometryOnly,
+  mirrorRecipe,
+  turnRecipe,
 } from './lightroomEngine';
+import { askCrop } from './photoCrop';
+import { pdfPlacement, readExif, writeExif, type PdfPage } from './photoExif';
+import { openMergeDialog } from './photoMergeDialog';
 
 const CATALOG_STORE_KEY = 'photo_lightroom_catalog_v1';
 const RAW_EXTS = ['cr2', 'cr3', 'nef', 'arw', 'dng', 'raf', 'orf', 'rw2', 'pef', 'srw'];
 /** Formats the web view cannot decode: the Rust engine converts them first. */
-const RUST_ONLY_EXTS = ['tif', 'tiff', 'tga'];
+const RUST_ONLY_EXTS = ['tif', 'tiff', 'tga', 'heic', 'heif'];
 const MAX_DIR_ITEMS = 1500;
 
 /** Sample or imported photo that has no file on disk. */
@@ -454,6 +458,8 @@ export function mountLightroomWorkspace(
             <select class="t-select lr-sel" id="lrBatchAddAlbumSel" title="Ajouter la sélection à un album">
               <option value="">+ Ajouter à album…</option>
             </select>
+            <button class="t-btn t-btn-sm" id="lrMergeHdrBtn" title="Fusionner plusieurs expositions de la même scène">HDR</button>
+            <button class="t-btn t-btn-sm" id="lrMergePanoBtn" title="Assembler des photos qui se chevauchent">Panorama</button>
             <button class="t-btn t-btn-primary t-btn-sm" id="lrGoBatchExportBtn" style="margin-left:auto">
               ${ICONS.batch} Convertir / Exporter (<span id="lrGoBatchCount">0</span>)
             </button>
@@ -532,6 +538,7 @@ export function mountLightroomWorkspace(
               <button class="t-btn t-btn-sm" id="lrDevRotLBtn" title="Pivoter -90°">↺ -90°</button>
               <button class="t-btn t-btn-sm" id="lrDevRotRBtn" title="Pivoter +90°">↻ +90°</button>
               <button class="t-btn t-btn-sm" id="lrDevFlipHBtn" title="Miroir H">⇄</button>
+              <button class="t-btn t-btn-sm" id="lrDevCropBtn" title="Recadrer et redresser">✂️ Recadrer</button>
               <button class="t-btn t-btn-sm" id="lrDevFitBtn">Ajuster</button>
               <button class="t-btn t-btn-sm" id="lrDev100Btn">100%</button>
               <div style="margin-left:auto;display:flex;gap:6px">
@@ -668,7 +675,8 @@ export function mountLightroomWorkspace(
 
             <div class="lr-batch-checks">
               <label><input type="checkbox" id="lrBatchApplyDevChk" checked /> Appliquer les retouches du catalogue</label>
-              <label><input type="checkbox" id="lrBatchStripExifChk" checked /> Supprimer métadonnées EXIF / GPS privées (décoché : conservées de JPEG vers JPEG uniquement)</label>
+              <label><input type="checkbox" id="lrBatchStripExifChk" checked /> Supprimer métadonnées EXIF / GPS privées (décoché : conservées, position GPS comprise, de JPG, PNG ou WebP vers JPG, PNG ou WebP)</label>
+              <label>Pages de l’album PDF : <select class="t-select" id="lrBatchPdfPage"><option value="a4">A4, image ajustée</option><option value="real">Taille de l’image à 300 DPI</option></select></label>
               <label><input type="checkbox" id="lrBatchOverwriteChk" /> Écraser si le fichier existe déjà</label>
             </div>
 
@@ -1733,11 +1741,11 @@ export function mountLightroomWorkspace(
       const ctx = cv.getContext('2d')!;
 
       if (showOriginalHold) {
-        const beforeOnly = renderDevelopedCanvas(src, { ...defaultRecipe(), rotateDeg: focus.recipe.rotateDeg, flipH: focus.recipe.flipH, flipV: focus.recipe.flipV }, { maxEdge: maxPreview });
+        const beforeOnly = renderDevelopedCanvas(src, geometryOnly(focus.recipe), { maxEdge: maxPreview });
         ctx.drawImage(beforeOnly, 0, 0, w, h);
         handle.style.display = 'none';
       } else if (splitBeforeAfter) {
-        const beforeOnly = renderDevelopedCanvas(src, { ...defaultRecipe(), rotateDeg: focus.recipe.rotateDeg, flipH: focus.recipe.flipH, flipV: focus.recipe.flipV }, { maxEdge: maxPreview });
+        const beforeOnly = renderDevelopedCanvas(src, geometryOnly(focus.recipe), { maxEdge: maxPreview });
         const splitX = Math.round(w * splitRatio);
         ctx.drawImage(afterCanvas, 0, 0);
         ctx.save();
@@ -1758,11 +1766,11 @@ export function mountLightroomWorkspace(
         cv.style.maxWidth = '100%';
         cv.style.maxHeight = '100%';
       } else {
-        const quarter = focus.recipe.rotateDeg === 90 || focus.recipe.rotateDeg === 270;
+        const quarter = focus.recipe.rotateDeg === 90 || focus.recipe.rotateDeg === 270, kept = focus.recipe.crop;
         cv.style.maxWidth = 'none';
         cv.style.maxHeight = 'none';
-        cv.style.width = `${quarter ? src.height : src.width}px`;
-        cv.style.height = `${quarter ? src.width : src.height}px`;
+        cv.style.width = `${Math.round((quarter ? src.height : src.width) * (kept?.w ?? 1))}px`;
+        cv.style.height = `${Math.round((quarter ? src.width : src.height) * (kept?.h ?? 1))}px`;
       }
       // The handle is positioned in the stage, the split in the picture: use the picture's box.
       handle.style.left = cv.clientWidth
@@ -1881,12 +1889,12 @@ export function mountLightroomWorkspace(
     }
     const mime = batchFormat === 'webp' ? 'image/webp' : batchFormat === 'jpg' ? 'image/jpeg' : 'image/png';
     const bytes = await canvasToBytes(out, mime, batchQuality / 100);
-    if (batchFormat !== 'jpg' || batchStripExif || !/^jpe?g$/i.test(item.ext)) return bytes;
+    if (batchStripExif || !/^(jpe?g|png|webp)$/i.test(item.ext)) return bytes;
     const b64 = isVirtualPath(item.path)
       ? (thumbCache.get(item.path) || '').split(',')[1] || ''
       : (await rustApi.readFileDirect(item.path)).base64;
-    const exif = extractJpegExif(base64ToBytes(b64));
-    return exif ? insertJpegExif(bytes, exif) : bytes;
+    const exif = readExif(base64ToBytes(b64), true);
+    return exif ? writeExif(bytes, exif, out.width, out.height) : bytes;
   }
 
   /**
@@ -1998,8 +2006,8 @@ export function mountLightroomWorkspace(
         await forEachItem(async (item) => {
           const out = await renderItem(item);
           const emb = await pdf.embedJpg(await canvasToBytes(out, 'image/jpeg', batchQuality / 100));
-          const pg = pdf.addPage([out.width, out.height]);
-          pg.drawImage(emb, { x: 0, y: 0, width: out.width, height: out.height });
+          const place = pdfPlacement(out.width, out.height, $<HTMLSelectElement>('#lrBatchPdfPage').value as PdfPage);
+          pdf.addPage(place.page).drawImage(emb, { x: place.x, y: place.y, width: place.width, height: place.height });
         });
         if (succeeded && !batchCancelRequested) {
           const saved = await downloadBlob(new Blob([await pdf.save()], { type: 'application/pdf' }), formatBatchOutputName(batchNameTpl, 'Album', 1, 'pdf'));
@@ -2017,12 +2025,12 @@ export function mountLightroomWorkspace(
           outDir &&
           !batchWatermark.trim() &&
           ['jpg', 'png', 'bmp', 'tiff', 'ico', 'tga'].includes(batchFormat) &&
-          (batchFormat !== 'jpg' || batchStripExif) &&
+          (batchStripExif || !['jpg', 'png'].includes(batchFormat)) &&
           queue.every(
             (it) =>
               !isVirtualPath(it.path) &&
               (!batchApplyDevelop || !hasDevelopEdits(it.recipe)) &&
-              (flat ? ['jpg', 'jpeg', 'bmp'] : ['jpg', 'jpeg', 'png', 'bmp', 'tif', 'tiff', 'ico', 'tga']).includes(it.ext.toLowerCase())
+              (flat ? ['jpg', 'jpeg', 'bmp', 'heic', 'heif'] : ['jpg', 'jpeg', 'png', 'bmp', 'tif', 'tiff', 'ico', 'tga', 'heic', 'heif']).includes(it.ext.toLowerCase())
           );
 
         if (canUseFastRust) {
@@ -2248,7 +2256,7 @@ export function mountLightroomWorkspace(
       if (!isTauriRuntime()) return $<HTMLInputElement>('#lrHiddenFileInput').click();
       // Real paths, not in-memory copies: otherwise ratings and edits would be lost on restart.
       const picked = await rustApi.pickFile(
-        [{ name: 'Photos', extensions: ['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'tif', 'tiff', 'tga', 'avif', 'svg', 'ico', ...RAW_EXTS] }],
+        [{ name: 'Photos', extensions: ['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'tif', 'tiff', 'tga', 'heic', 'heif', 'avif', 'svg', 'ico', ...RAW_EXTS] }],
         true
       );
       if (!picked.length) return;
@@ -2624,7 +2632,7 @@ export function mountLightroomWorkspace(
       const f = getFocusedItem();
       if (!f) return;
       rememberRecipes([f.path]);
-      f.recipe.rotateDeg = (((f.recipe.rotateDeg - 90) % 360 + 360) % 360) as any;
+      turnRecipe(f.recipe, -1);
       scheduleCatalogSave();
       renderDevelopPreview();
     });
@@ -2632,7 +2640,7 @@ export function mountLightroomWorkspace(
       const f = getFocusedItem();
       if (!f) return;
       rememberRecipes([f.path]);
-      f.recipe.rotateDeg = ((f.recipe.rotateDeg + 90) % 360) as any;
+      turnRecipe(f.recipe, 1);
       scheduleCatalogSave();
       renderDevelopPreview();
     });
@@ -2640,13 +2648,37 @@ export function mountLightroomWorkspace(
       const f = getFocusedItem();
       if (!f) return;
       rememberRecipes([f.path]);
-      // Flips are applied before the rotation: on a photo turned a quarter, the visible
-      // horizontal mirror is the vertical one.
-      if (f.recipe.rotateDeg === 90 || f.recipe.rotateDeg === 270) f.recipe.flipV = !f.recipe.flipV;
-      else f.recipe.flipH = !f.recipe.flipH;
+      mirrorRecipe(f.recipe);
       scheduleCatalogSave();
       renderDevelopPreview();
     });
+    $('#lrDevCropBtn').addEventListener('click', async () => {
+      const f = getFocusedItem();
+      if (!f) return;
+      try {
+        const src = await loadFullSourceCanvas(f), { crop, straighten, ...rest } = normalizeRecipe(f.recipe);
+        const small = renderDevelopedCanvas(src, { ...rest }, { maxEdge: 760 });
+        const ans = await askCrop((deg) => renderDevelopedCanvas(small, { ...defaultRecipe(), straighten: deg }), crop, straighten || 0);
+        if (!ans) return;
+        rememberRecipes([f.path]);
+        delete f.recipe.crop; delete f.recipe.straighten;
+        if (ans.crop) f.recipe.crop = ans.crop;
+        if (Math.abs(ans.straighten) > 0.01) f.recipe.straighten = ans.straighten;
+        f.updatedAt = new Date().toISOString();
+        scheduleCatalogSave();
+        renderDevelopPreview();
+        renderDevelopFilmstrip();
+      } catch (e: any) { showToast('Recadrage impossible : ' + (e?.message || e)); }
+    });
+    const merge = (kind: 'hdr' | 'panorama') => {
+      if (!isTauriRuntime()) return showToast('Disponible dans l’application de bureau uniquement.');
+      const paths = getActivePoolRecords().filter((x) => selectedPaths.has(x.path) && !isVirtualPath(x.path) && x.ext !== 'toolityy-img' && x.ext !== 'svg').map((x) => x.path);
+      openMergeDialog(kind, paths, showToast,
+        (r) => { if (dirnameOf(r.path) === currentDir) void loadDirectory(currentDir); },
+        (path) => onSendToViewer(path, path.split(/[\\/]/).pop() || path));
+    };
+    $('#lrMergeHdrBtn').addEventListener('click', () => merge('hdr'));
+    $('#lrMergePanoBtn').addEventListener('click', () => merge('panorama'));
     $('#lrDevUndoBtn').addEventListener('click', () => stepRecipeHistory(recipeUndo, recipeRedo));
     $('#lrDevRedoBtn').addEventListener('click', () => stepRecipeHistory(recipeRedo, recipeUndo));
     $('#lrDevFitBtn').addEventListener('click', () => {

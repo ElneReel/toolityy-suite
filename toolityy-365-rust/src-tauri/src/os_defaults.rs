@@ -12,15 +12,12 @@ pub fn supported_extensions() -> Vec<SupportedExt> {
     vec![
         SupportedExt { ext: ".pdf", cat: "pdf", desc: "Document PDF — Toolityy Suite" },
         SupportedExt { ext: ".docx", cat: "docs", desc: "Document Word — Toolityy Suite" },
-        SupportedExt { ext: ".doc", cat: "docs", desc: "Document Word — Toolityy Suite" },
         SupportedExt { ext: ".rtf", cat: "docs", desc: "Document RTF — Toolityy Suite" },
         SupportedExt { ext: ".txt", cat: "docs", desc: "Document Texte — Toolityy Suite" },
         SupportedExt { ext: ".md", cat: "docs", desc: "Document Markdown — Toolityy Suite" },
         SupportedExt { ext: ".xlsx", cat: "sheets", desc: "Classeur Excel — Toolityy Suite" },
-        SupportedExt { ext: ".xls", cat: "sheets", desc: "Classeur Excel — Toolityy Suite" },
         SupportedExt { ext: ".csv", cat: "sheets", desc: "Tableau CSV — Toolityy Suite" },
         SupportedExt { ext: ".pptx", cat: "slides", desc: "Diaporama — Toolityy Suite" },
-        SupportedExt { ext: ".ppt", cat: "slides", desc: "Diaporama — Toolityy Suite" },
         SupportedExt { ext: ".eml", cat: "mail", desc: "Message E-mail — Toolityy Suite" },
         SupportedExt { ext: ".ics", cat: "cal", desc: "Calendrier — Toolityy Suite" },
         SupportedExt { ext: ".vcf", cat: "people", desc: "Fiche Contact — Toolityy Suite" },
@@ -33,6 +30,8 @@ pub fn supported_extensions() -> Vec<SupportedExt> {
         SupportedExt { ext: ".svg", cat: "image", desc: "Image SVG — Toolityy Suite" },
         SupportedExt { ext: ".ico", cat: "image", desc: "Icône — Toolityy Suite" },
         SupportedExt { ext: ".avif", cat: "image", desc: "Image AVIF — Toolityy Suite" },
+        SupportedExt { ext: ".heic", cat: "image", desc: "Photo HEIC — Toolityy Suite" },
+        SupportedExt { ext: ".heif", cat: "image", desc: "Photo HEIF — Toolityy Suite" },
         SupportedExt { ext: ".mp4", cat: "media", desc: "Vidéo MP4 — Toolityy Suite" },
         SupportedExt { ext: ".mkv", cat: "media", desc: "Vidéo MKV — Toolityy Suite" },
         SupportedExt { ext: ".webm", cat: "media", desc: "Vidéo WebM — Toolityy Suite" },
@@ -87,6 +86,18 @@ pub fn register_windows_default_apps() -> RegisterDefaultsResult {
     let _ = run(&["add", "HKCU\\Software\\ToolityySuite\\Capabilities", "/v", "ApplicationName", "/d", "Toolityy Suite", "/f"]);
     let _ = run(&["add", "HKCU\\Software\\ToolityySuite\\Capabilities", "/v", "ApplicationDescription", "/d", "Suite Bureautique complète, Messagerie, Éditeur PDF, Photos et Lecteur Vidéo", "/f"]);
     let _ = run(&["add", "HKCU\\Software\\RegisteredApplications", "/v", "Toolityy Suite", "/d", "Software\\ToolityySuite\\Capabilities", "/f"]);
+
+    // Older versions announced formats they could not open. Only the entries that
+    // carry the name of this program are removed, never the choice of another one.
+    for ext in ["doc", "xls", "ppt"] {
+        let prog_id = format!("ToolityySuite.{}", ext.to_ascii_uppercase());
+        let quiet = |args: &[&str]| {
+            let _ = Command::new("reg.exe").args(args).creation_flags(CREATE_NO_WINDOW).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+        };
+        quiet(&["delete", &format!("HKCU\\Software\\Classes\\{prog_id}"), "/f"]);
+        quiet(&["delete", &format!("HKCU\\Software\\Classes\\.{ext}\\OpenWithProgids"), "/v", &prog_id, "/f"]);
+        quiet(&["delete", "HKCU\\Software\\ToolityySuite\\Capabilities\\FileAssociations", "/v", &format!(".{ext}"), "/f"]);
+    }
 
     for item in &exts {
         let prog_id = format!("ToolityySuite.{}", item.ext.trim_start_matches('.').to_ascii_uppercase());

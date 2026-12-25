@@ -1,6 +1,7 @@
-import { DiskSpaceReport, DupScanResult, FolderFileEntry, TaskManagerSnapshot, VaultEntry, VaultImportReport, rustApi } from '../api/tauriBridge';
+import { ClipState, DiskSpaceReport, DupScanResult, FolderFileEntry, TaskManagerSnapshot, VaultEntry, VaultImportReport, VaultTotpCode, rustApi } from '../api/tauriBridge';
 import { auditVaultPasswords } from '../utils/securityAudit';
 import { buildVCard, qrGenerator } from '../utils/qr';
+import { mountFolderBackup } from './folderBackup';
 import { mountCleaner, mountRecovery, mountSystemImage } from './pcCare';
 
 export interface ToolboxController {
@@ -96,13 +97,34 @@ function fmtBytes(n: number): string {
   return `${v.toFixed(i ? 1 : 0)} ${u[i]}`;
 }
 
-function genPassword(len = 16): string {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%&*-_';
-  const arr = new Uint32Array(len);
-  crypto.getRandomValues(arr);
-  return Array.from(arr, (n) => chars[n % chars.length]).join('');
+export interface PasswordOptions { length: number; symbols: boolean; readable: boolean }
+
+/** Random password with at least one character of each kind. "Readable": no look-alikes, groups of four. */
+export function genPassword({ length, symbols, readable }: PasswordOptions): string {
+  const kinds = readable
+    ? ['abcdefghjkmnpqrstuvwxyz', 'ABCDEFGHJKLMNPQRSTUVWXYZ', '23456789']
+    : ['abcdefghijklmnopqrstuvwxyz', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', '0123456789'];
+  if (symbols) kinds.push('!@#$%&*_+=?');
+  const below = (n: number) => {
+    const one = new Uint32Array(1), limit = Math.floor(2 ** 32 / n) * n;
+    do crypto.getRandomValues(one); while (one[0] >= limit);
+    return one[0] % n;
+  };
+  const all = kinds.join('');
+  const out = Array.from({ length }, (_, i) => { const from = kinds[i] ?? all; return from[below(from.length)]; });
+  for (let i = out.length - 1; i > 0; i--) { const j = below(i + 1); [out[i], out[j]] = [out[j], out[i]]; }
+  const text = out.join('');
+  return readable ? text.match(/.{1,4}/g)!.join('-') : text;
 }
 
+/** Web address that may be opened, or null. */
+export function webAddress(text: string): URL | null {
+  const t = text.trim();
+  try {
+    const u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(t) ? t : `https://${t}`);
+    return /^https?:$/.test(u.protocol) && u.hostname.includes('.') ? u : null;
+  } catch { return null; }
+}
 export function mountRustToolbox(root: HTMLElement, studioHelpers: any): ToolboxController {
   const { showToast } = studioHelpers;
   let activeTab = 'vault';
@@ -110,8 +132,10 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
   let dupResult: DupScanResult | null = null;
   let renameFolder = '';
   let renameFiles: FolderFileEntry[] = [];
-  let clipHistory: { id: string; text: string; pinned: boolean; at: string }[] = [];
-  let lastClipSeen = '';
+  /** Paths the user unticked. */
+  const renameSkip = new Set<string>();
+  let clip: ClipState = { recording: true, items: [] };
+  const clipOpened = new Set<string>();
   let diskReport: DiskSpaceReport | null = null;
   let diskScanning = false;
   let shredList: { path: string; dir: boolean }[] = [];
@@ -125,6 +149,9 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
   let tmQuery = '';
   let tmCpuHist: number[] = [];
   let tmRamHist: number[] = [];
+  let tmGpuState: 'loading' | 'done' = 'loading';
+  let tmGpuBusy = false;
+  let tmTicks = 0;
   let tmCachedGpus: { name: string; usagePct?: number | null; vramUsedMb?: number | null; vramTotalMb?: number | null; tempC?: number | null }[] = [];
 
   root.innerHTML = `
@@ -133,6 +160,7 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
       <button type="button" class="tb-tab" data-tb="clean">🧽 Nettoyeur</button>
       <button type="button" class="tb-tab" data-tb="recover">♻️ Récupération</button>
       <button type="button" class="tb-tab" data-tb="sysimage">💿 Copie du système</button>
+      <button type="button" class="tb-tab" data-tb="backup">🗂️ Sauvegarde</button>
       <button type="button" class="tb-tab" data-tb="vault">🔐 Mots de passe</button>
       <button type="button" class="tb-tab" data-tb="crypto">🛡️ Protéger un fichier</button>
       <button type="button" class="tb-tab" data-tb="dups">👯 Doublons</button>
@@ -149,6 +177,7 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
     <div id="tbPane-clean" class="tb-pane" style="display:none;"></div>
     <div id="tbPane-recover" class="tb-pane" style="display:none;"></div>
     <div id="tbPane-sysimage" class="tb-pane" style="display:none;"></div>
+    <div id="tbPane-backup" class="tb-pane" style="display:none;"></div>
     <div id="tbPane-vault" class="tb-pane" style="display:none;"></div>
     <div id="tbPane-crypto" class="tb-pane" style="display:none;"></div>
     <div id="tbPane-dups" class="tb-pane" style="display:none;"></div>
@@ -164,32 +193,28 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
 
   const $ = <T extends HTMLElement>(s: string) => root.querySelector(s) as T;
 
-  let clipLoaded = false;
-  rustApi.storeGet<typeof clipHistory>('clipboard', []).then((list) => {
-    clipHistory = Array.isArray(list) ? list : [];
-    clipLoaded = true;
-  }).catch(() => {});
+  // The texts are recorded by the Rust side, even when this page is closed.
   setInterval(async () => {
-    // Views stay mounted for the whole session: skip the Rust clipboard poll
-    // entirely while the toolbox is not on screen (same convention as QuickDrop).
-    if (!clipLoaded || !root.classList.contains('active')) return;
+    if (activeTab !== 'clip' || !root.classList.contains('active')) return;
     try {
-      const txt = await rustApi.readClipboard();
-      if (!txt || txt === lastClipSeen || !txt.trim()) return;
-      lastClipSeen = txt;
-      const kept = txt.slice(0, 12000);
-      const idx = clipHistory.findIndex((x) => x.text === kept);
-      let pinned = false;
-      if (idx >= 0) { pinned = clipHistory[idx].pinned; clipHistory.splice(idx, 1); }
-      clipHistory.unshift({ id: 'c_' + Date.now(), text: kept, pinned, at: new Date().toISOString() });
-      const pins = clipHistory.filter((x) => x.pinned);
-      const rest = clipHistory.filter((x) => !x.pinned).slice(0, 50);
-      clipHistory = [...pins, ...rest];
-      await rustApi.storeSet('clipboard', clipHistory);
-      if (activeTab === 'clip') renderClip();
+      const now = await rustApi.clipState();
+      if (now && JSON.stringify(now) !== JSON.stringify(clip)) { clip = now; paintClip(); }
     } catch {}
   }, 2000);
 
+  /** Recycle bin first; a disk without one asks again before erasing for good. Null: refused by the user. */
+  async function trashFile(path: string): Promise<'bin' | 'erased' | null> {
+    try {
+      await rustApi.trashItem(path);
+      return 'bin';
+    } catch (e) {
+      if (!String(e).includes('SANS_CORBEILLE')) throw e;
+    }
+    if (!await confirm(`SUPPRESSION DÉFINITIVE\n\nCe disque n’a pas de Corbeille (clé USB, réseau) ou le fichier est trop gros pour elle. Vous ne pourrez pas le récupérer :\n${path}\n\nLe supprimer quand même ?`)) return null;
+    const r = await rustApi.erasePermanently(path);
+    if (r.errors.length) throw r.errors[0];
+    return 'erased';
+  }
   function switchTab(tab: string) {
     activeTab = tab;
     root.querySelectorAll<HTMLButtonElement>('.tb-tab').forEach((b) => b.classList.toggle('active', b.dataset.tb === tab));
@@ -205,7 +230,7 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
     if (tab === 'qrcode') renderQrStudio();
     if (tab === 'sysmon') renderSysMon();
     // Mounted once: a running job must survive a change of tab.
-    const mountCare = { clean: mountCleaner, recover: mountRecovery, sysimage: mountSystemImage }[tab];
+    const mountCare = { clean: mountCleaner, recover: mountRecovery, sysimage: mountSystemImage, backup: mountFolderBackup }[tab];
     if (mountCare && !careMounted.has(tab)) {
       careMounted.add(tab);
       void mountCare($(`#tbPane-${tab}`), showToast);
@@ -230,20 +255,84 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
   let editing: VaultEntry | null = null;
   let revealTimer: number | undefined;
 
+  /** What is being typed, kept in memory only: a lock or a refresh must not lose it. */
+  let draft: { id?: string; values: Record<string, string>; dropTotp: boolean } | null = null;
+  let dropTotp = false;
+  const FORM = ['#vTitle', '#vCat', '#vUser', '#vPass', '#vUrl', '#vNotes', '#vTotp', '#vAlgo', '#vDigits', '#vPeriod'];
+  const genOpts: PasswordOptions = { length: 16, symbols: true, readable: false };
+  let codes: (VaultTotpCode & { until: number })[] = [];
+  let codeTimer: number | undefined;
+  let lastTouch = 0;
+
+  function keepDraft() {
+    const pane = $('#tbPane-vault');
+    if (!pane.querySelector('#vTitle')) return;
+    draft = { id: editing?.id, dropTotp, values: Object.fromEntries(FORM.map((s) => [s, (pane.querySelector(s) as HTMLInputElement).value])) };
+  }
+
+  function lockVault(msg: string) {
+    vaultUnlocked = false;
+    revealedId = '';
+    editing = null;
+    codes = [];
+    window.clearTimeout(vaultLockTimer);
+    window.clearInterval(codeTimer);
+    void rustApi.vaultLock();
+    $('#tbPane-vault').innerHTML = '';
+    if (activeTab === 'vault') void renderVault('');
+    showToast(msg + (draft ? ' Votre saisie est gardée : elle reviendra quand vous l’ouvrirez.' : ''));
+  }
+
   function touchVaultActivity() {
     window.clearTimeout(vaultLockTimer);
     if (!vaultUnlocked) return;
-    vaultLockTimer = window.setTimeout(() => {
-      vaultUnlocked = false;
-      revealedId = '';
-      editing = null;
-      void rustApi.vaultLock();
-      $('#tbPane-vault').innerHTML = '';
-      if (activeTab === 'vault') renderVault('');
-      showToast('🔒 Coffre de mots de passe verrouillé automatiquement (inactivité).');
-    }, 3 * 60 * 1000);
+    // The real lock is on the Rust side: it must know that someone is there.
+    if (Date.now() - lastTouch > 20_000) { lastTouch = Date.now(); void rustApi.vaultTouch()?.catch(() => {}); }
+    vaultLockTimer = window.setTimeout(() => lockVault('🔒 Coffre de mots de passe verrouillé automatiquement (inactivité).'), 3 * 60 * 1000);
   }
 
+  $('#tbPane-vault').addEventListener('input', (e) => {
+    touchVaultActivity();
+    if (vaultUnlocked && FORM.includes('#' + (e.target as HTMLElement).id)) keepDraft();
+  });
+  $('#tbPane-vault').addEventListener('keydown', touchVaultActivity);
+
+  async function loadCodes() {
+    const list = (await rustApi.vaultTotpCodes()) || [];
+    codes = list.map((c) => ({ ...c, until: Date.now() + c.leftMs }));
+  }
+
+  function paintCodes() {
+    const pane = $('#tbPane-vault');
+    pane.querySelectorAll<HTMLElement>('[data-totp]').forEach((el) => {
+      const c = codes.find((x) => x.id === el.dataset.totp);
+      const left = c ? Math.max(0, Math.ceil((c.until - Date.now()) / 1000)) : 0;
+      el.querySelector('[data-code]')!.textContent = c ? `${c.code.slice(0, c.code.length / 2)} ${c.code.slice(c.code.length / 2)}` : '••• •••';
+      el.querySelector('[data-left]')!.textContent = c ? `${left} s` : '';
+      (el.querySelector('[data-bar]') as HTMLElement).style.width = c ? `${Math.min(100, (left * 100) / c.period)}%` : '0';
+    });
+    const clock = pane.querySelector('#vClock');
+    if (clock) clock.textContent = new Date().toLocaleTimeString('fr-FR');
+  }
+
+  function watchCodes(wanted: boolean) {
+    window.clearInterval(codeTimer);
+    if (!wanted) return;
+    let busy = false;
+    const refresh = async () => {
+      if (busy) return;
+      busy = true;
+      try { await loadCodes(); } catch { codes = []; }
+      busy = false;
+      paintCodes();
+    };
+    void refresh();
+    codeTimer = window.setInterval(() => {
+      if (activeTab !== 'vault' || !root.classList.contains('active')) return;
+      if (codes.some((c) => c.until <= Date.now())) void refresh();
+      else paintCodes();
+    }, 1000);
+  }
   async function renderVault(q = '') {
     const pane = $('#tbPane-vault');
     if (!vaultUnlocked) {
@@ -268,6 +357,7 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
               <input type="password" class="t-input" id="vPinInput" placeholder="${hasPin ? 'Code PIN maître…' : 'Choisir un nouveau code PIN…'}" style="flex:1;" />
               <button type="button" class="t-btn" id="vPinBtn">${hasPin ? 'Déverrouiller' : 'Créer PIN & Ouvrir'}</button>
             </div>
+            ${hasPin ? '<button type="button" class="t-btn t-btn-sm" id="vForgot" style="margin-top:10px;">Code oublié ?</button><p class="t-muted" id="vForgotTxt" style="display:none;font-size:0.78rem;margin:8px 0 0;">Entrez ci-dessus un nouveau code. Windows vous demandera ensuite de confirmer votre identité.</p>' : ''}
           </div>
         </div>
       `;
@@ -291,15 +381,31 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
           }
         }
       });
+      let forgotten = false;
+      pane.querySelector('#vForgot')?.addEventListener('click', () => {
+        forgotten = true;
+        const inp = pane.querySelector('#vPinInput') as HTMLInputElement;
+        inp.value = '';
+        inp.placeholder = 'Nouveau code…';
+        inp.focus();
+        pane.querySelector('#vPinBtn')!.textContent = 'Choisir ce code';
+        (pane.querySelector('#vForgotTxt') as HTMLElement).style.display = 'block';
+      });
       const submitPin = async () => {
         const pin = (pane.querySelector('#vPinInput') as HTMLInputElement).value.trim();
         if (pin.length < 4) return showToast('Entrez au moins 4 caractères.');
         try {
-          if (hasPin) {
+          if (hasPin && !forgotten) {
             const ok = await rustApi.vaultVerifyPin(pin);
             if (!ok) return showToast('❌ Code PIN incorrect.');
           } else {
-            await rustApi.vaultSetPin(pin);
+            try {
+              await rustApi.vaultSetPin(pin, forgotten);
+            } catch (e) {
+              if (!String(e).includes('VAULT_NO_PROOF')) throw e;
+              if (!await confirm('Ce coffre contient déjà des mots de passe, mais votre compte Windows n’a ni mot de passe ni Windows Hello : rien ne permet de vérifier que c’est bien vous.\n\nToute personne utilisant cette session peut donc faire la même chose. Choisir un code maintenant protégera le coffre ; ajoutez aussi un mot de passe à votre compte Windows.\n\nEnregistrer ce code et ouvrir le coffre ?')) return;
+              await rustApi.vaultSetPin(pin, forgotten, true);
+            }
             showToast('🔐 Code PIN maître enregistré !');
           }
           vaultUnlocked = true;
@@ -329,7 +435,11 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
     // A pending "hide again" timer belongs to the previous list.
     window.clearTimeout(revealTimer);
     revealedId = '';
-    const health = auditVaultPasswords(items);
+    const [hasPin, bin] = await Promise.all([rustApi.vaultHasPin().catch(() => false), rustApi.vaultBin().then((l) => l || [], () => [] as VaultEntry[])]);
+    if (!vaultUnlocked) return;
+    if (draft) { editing = items.find((x) => x.id === draft!.id) || null; dropTotp = draft.dropTotp; } else dropTotp = false;
+    const hasCodes = items.some((x) => x.has_totp);
+    const health = auditVaultPasswords(items.filter((x) => !x.unreadable));
     const filteredItems = (q: string) => q ? items.filter((x) => `${x.title} ${x.username} ${x.category}`.toLowerCase().includes(q.toLowerCase())) : items;
     const scoreColor = health.score >= 80 ? '#059669' : health.score >= 55 ? '#d97706' : '#dc2626';
     pane.innerHTML = `
@@ -341,22 +451,48 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
               🛡️ Santé : ${health.score} % • ${health.strongCount}/${health.total} forts${health.reusedIds.length ? ` • ⚠️ ${health.reusedIds.length} réutilisé(s)` : ''}
             </span>
           ` : ''}
+          <button type="button" class="t-btn t-btn-sm" id="vPinChange">🔢 ${hasPin ? 'Changer' : 'Créer'} le code</button>
           <button type="button" class="t-btn t-btn-sm" id="vLockNowBtn">🔒 Verrouiller maintenant</button>
+        </div>
+      </div>
+      <div class="t-card" id="vPinForm" style="display:none;margin-bottom:12px;">
+        <div class="t-row" style="gap:8px;flex-wrap:wrap;">
+          ${hasPin ? '<input class="t-input" type="password" id="vPinOld" placeholder="Code actuel (vide : Windows Hello)" style="flex:1;" />' : ''}
+          <input class="t-input" type="password" id="vPinNew" placeholder="Nouveau code (4 caractères ou plus)" style="flex:1;" />
+          <input class="t-input" type="password" id="vPinNew2" placeholder="Répéter le nouveau code" style="flex:1;" />
+          <button type="button" class="t-btn t-btn-primary" id="vPinSave">Enregistrer</button>
         </div>
       </div>
       <div class="t-grid-2">
         <div class="t-card">
           <h3 style="margin:0 0 6px;">${editing ? '✏️ Modifier « ' + esc(editing.title) + ' »' : '🔐 Carnet de mots de passe sécurisé'}</h3>
-          <p class="t-muted" style="margin:0 0 12px;">Gardez vos codes et accès en lieu sûr, chiffrés sur cet ordinateur.</p>
+          <p class="t-muted" style="margin:0 0 12px;">Noms, identifiants, mots de passe et notes sont chiffrés sur cet ordinateur.</p>
           <div style="display:flex;flex-direction:column;gap:9px;">
             <div><label class="t-label">Nom du site ou service</label><input class="t-input" id="vTitle" placeholder="Ex : Impôts, Banque, Wi-Fi de la maison…" /></div>
             <div class="t-row">
               <div style="flex:1;"><label class="t-label">Catégorie</label><select class="t-select" id="vCat"><option>Site Web</option><option>Messagerie</option><option>Banque</option><option>Administration</option><option>Wi-Fi</option><option>Autre</option></select></div>
               <div style="flex:1;"><label class="t-label">Identifiant ou e-mail</label><input class="t-input" id="vUser" /></div>
             </div>
-            <div><label class="t-label">Mot de passe</label><div class="t-row"><input class="t-input" id="vPass" type="password" style="flex:1;" /><button type="button" class="t-btn t-btn-sm" id="vGenBtn">🎲 Générer</button></div></div>
+            <div><label class="t-label">Mot de passe</label><div class="t-row"><input class="t-input" id="vPass" type="password" style="flex:1;" /><button type="button" class="t-btn t-btn-sm" id="vGenBtn">🎲 Générer</button></div>
+              <div class="t-row t-muted" style="gap:12px;flex-wrap:wrap;font-size:0.78rem;margin-top:5px;">
+                <label>Longueur <strong id="vGenN">${genOpts.length}</strong> <input type="range" id="vGenLen" min="8" max="64" value="${genOpts.length}" style="vertical-align:middle;width:110px;" /></label>
+                <label><input type="checkbox" id="vGenSym" ${genOpts.symbols ? 'checked' : ''} /> Symboles</label>
+                <label title="Sans caractères qui se ressemblent (0 et O, 1 et l), par groupes de quatre"><input type="checkbox" id="vGenRead" ${genOpts.readable ? 'checked' : ''} /> Facile à lire</label>
+              </div></div>
             <div><label class="t-label">Adresse du site (facultatif)</label><input class="t-input" id="vUrl" placeholder="https://…" /></div>
             <div><label class="t-label">Notes personnelles</label><textarea class="t-textarea" id="vNotes" rows="2" placeholder="Numéro client, question secrète…"></textarea></div>
+            <div>
+              <label class="t-label">Code à deux facteurs (facultatif)</label>
+              <div class="t-row" id="vTotpHas" style="display:none;margin-bottom:5px;font-size:0.82rem;">✅ Déjà enregistré <button type="button" class="t-btn t-btn-sm" id="vTotpDrop">Retirer</button></div>
+              <div class="t-row" style="flex-wrap:wrap;"><input class="t-input" id="vTotp" type="password" autocomplete="off" placeholder="Clé ou lien otpauth:// donné par le site" style="flex:1;min-width:180px;" />
+                <button type="button" class="t-btn t-btn-sm" id="vQrFile" title="Lire une image PNG, JPEG ou BMP du QR code">📷 Image du QR code</button>
+                <button type="button" class="t-btn t-btn-sm" id="vQrClip" title="Faites d’abord une capture avec Windows + Maj + S">📋 Capture copiée</button></div>
+              <details style="font-size:0.78rem;margin-top:4px;"><summary>Réglages d’une clé tapée à la main (rarement utiles)</summary>
+                <div class="t-row" style="margin-top:5px;"><select class="t-select" id="vAlgo" aria-label="Type"><option value="SHA1">SHA-1 (habituel)</option><option value="SHA256">SHA-256</option><option value="SHA512">SHA-512</option></select>
+                  <select class="t-select" id="vDigits" aria-label="Chiffres"><option value="6">6 chiffres</option><option value="8">8 chiffres</option></select>
+                  <label>Change toutes les <input class="t-input" id="vPeriod" type="number" min="1" max="86400" value="30" style="width:80px;" /> s</label></div></details>
+              <p class="t-muted" style="margin:4px 0 0;font-size:0.76rem;">Garder mots de passe et codes ensemble est pratique, mais les sépare moins.</p>
+            </div>
             <button type="button" class="t-btn t-btn-primary" id="vSaveBtn">${editing ? '🔒 Enregistrer les modifications' : '🔒 Enregistrer dans mon carnet'}</button>
             ${editing ? '<button type="button" class="t-btn" id="vCancelBtn">Annuler la modification</button>' : ''}
           </div>
@@ -368,6 +504,10 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
           </div>
           <div id="vList" style="display:flex;flex-direction:column;gap:8px;max-height:460px;overflow-y:auto;">
           </div>
+          ${hasCodes ? '<p class="t-muted" style="margin:8px 0 0;font-size:0.76rem;">🕒 Les codes suivent l’heure de ce PC : <strong id="vClock"></strong>. Si un site les refuse, activez « Régler l’heure automatiquement » dans Windows.</p>' : ''}
+          ${bin.length ? `<details id="vBin" style="margin-top:10px;"><summary>🗑 Accès supprimés (${bin.length})</summary>
+            ${bin.map((x) => `<div class="t-between" style="padding:5px 0;border-top:1px solid var(--t-border);font-size:0.82rem;gap:6px;"><span>${esc(x.title)} <span class="t-muted">${esc(x.username)}</span></span><span class="t-row" style="gap:4px;"><button type="button" class="t-btn t-btn-sm" data-vb-r="${esc(x.id || '')}">Remettre</button><button type="button" class="t-btn t-btn-sm t-btn-danger" data-vb-d="${esc(x.id || '')}">Effacer</button></span></div>`).join('')}
+            <button type="button" class="t-btn t-btn-sm t-btn-danger" id="vBinEmpty" style="margin-top:6px;">Tout effacer définitivement</button></details>` : ''}
           <div style="border-top:1px solid var(--t-border);margin-top:12px;padding-top:10px;">
             <div class="t-row" style="flex-wrap:wrap;gap:6px;">
               <button type="button" class="t-btn t-btn-sm" id="vExp">⬇ Sauvegarde chiffrée</button>
@@ -386,29 +526,86 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
         </div>
       </div>
     `;
-    pane.querySelector('#vLockNowBtn')?.addEventListener('click', () => {
-      vaultUnlocked = false;
-      revealedId = '';
-      editing = null;
-      void rustApi.vaultLock();
-      window.clearTimeout(vaultLockTimer);
-      renderVault('');
-      showToast('🔒 Coffre verrouillé.');
+    const vaultError = (e: unknown) => showToast(String(e).includes('VAULT_LOCKED') ? 'Coffre verrouillé : rouvrez-le puis recommencez.' : String(e));
+    const val = (s: string) => (pane.querySelector(s) as HTMLInputElement | null)?.value ?? '';
+    pane.querySelector('#vLockNowBtn')?.addEventListener('click', () => lockVault('🔒 Coffre verrouillé.'));
+    pane.querySelector('#vPinChange')?.addEventListener('click', () => {
+      const f = pane.querySelector('#vPinForm') as HTMLElement;
+      f.style.display = f.style.display === 'none' ? 'block' : 'none';
+      f.querySelector('input')?.focus();
+    });
+    pane.querySelector('#vPinSave')?.addEventListener('click', async () => {
+      if (val('#vPinNew').trim().length < 4) return showToast('Entrez au moins 4 caractères.');
+      if (val('#vPinNew') !== val('#vPinNew2')) return showToast('Les deux nouveaux codes sont différents.');
+      try {
+        await rustApi.vaultChangePin(val('#vPinOld'), val('#vPinNew'));
+        showToast('🔐 Nouveau code enregistré.');
+        renderVault(q);
+      } catch (e) { vaultError(e); }
     });
     pane.querySelector('#vGenBtn')?.addEventListener('click', () => {
       const inp = pane.querySelector('#vPass') as HTMLInputElement;
       inp.type = 'text';
-      inp.value = genPassword(16);
+      inp.value = genPassword(genOpts);
+      keepDraft();
     });
-    pane.querySelector('#vSearch')?.addEventListener('input', (e) => { touchVaultActivity(); q = (e.target as HTMLInputElement).value; paintList(); });
+    pane.querySelector('#vGenLen')?.addEventListener('input', () => { genOpts.length = Number(val('#vGenLen')); pane.querySelector('#vGenN')!.textContent = val('#vGenLen'); });
+    pane.querySelector('#vGenSym')?.addEventListener('change', (e) => { genOpts.symbols = (e.target as HTMLInputElement).checked; });
+    pane.querySelector('#vGenRead')?.addEventListener('change', (e) => { genOpts.readable = (e.target as HTMLInputElement).checked; });
+    const showTotp = () => { (pane.querySelector('#vTotpHas') as HTMLElement).style.display = editing?.has_totp && !dropTotp ? '' : 'none'; };
+    pane.querySelector('#vTotpDrop')?.addEventListener('click', () => {
+      dropTotp = true;
+      showTotp();
+      keepDraft();
+      showToast('Le code à deux facteurs sera retiré quand vous enregistrerez.');
+    });
+    const readQr = async (path?: string) => {
+      touchVaultActivity();
+      try {
+        const link = await rustApi.vaultReadQr(path);
+        (pane.querySelector('#vTotp') as HTMLInputElement).value = link;
+        const u = new URL(link), name = decodeURIComponent(u.pathname.replace(/^\/+(totp\/)?/, ''));
+        const [site, who] = name.includes(':') ? [name.slice(0, name.indexOf(':')), name.slice(name.indexOf(':') + 1)] : [u.searchParams.get('issuer') || name, name];
+        const fill = (s: string, v: string) => { const i = pane.querySelector(s) as HTMLInputElement; if (!i.value) i.value = v.trim(); };
+        fill('#vTitle', site);
+        fill('#vUser', who);
+        keepDraft();
+        showToast('QR code lu : vérifiez puis enregistrez.');
+      } catch (e) { vaultError(e); }
+    };
+    pane.querySelector('#vQrFile')?.addEventListener('click', async () => {
+      const p = await rustApi.pickFile([{ name: 'Image du QR code', extensions: ['png', 'jpg', 'jpeg', 'bmp'] }]);
+      if (p?.[0]) await readQr(p[0]);
+    });
+    pane.querySelector('#vQrClip')?.addEventListener('click', () => void readQr());
+    /** Undefined: the code already saved does not change. */
+    const totpToSave = (): string | undefined => {
+      const typed = val('#vTotp').trim();
+      if (!typed) return dropTotp ? '' : undefined;
+      if (/^otpauth/i.test(typed)) return typed;
+      return `otpauth://totp/${encodeURIComponent(val('#vTitle').trim())}?secret=${encodeURIComponent(typed)}&algorithm=${val('#vAlgo')}&digits=${val('#vDigits')}&period=${val('#vPeriod') || 30}`;
+    };
+    pane.querySelectorAll<HTMLButtonElement>('[data-vb-r]').forEach((b) => b.addEventListener('click', async () => {
+      try { await rustApi.vaultRestore(b.dataset.vbR!); showToast('Accès remis dans le coffre.'); } catch (e) { vaultError(e); }
+      renderVault(q);
+    }));
+    const purge = async (id?: string) => {
+      if (!await confirm(id ? 'Effacer définitivement cet accès ? Il sera impossible de le retrouver.' : `Effacer définitivement ces ${bin.length} accès ? Il sera impossible de les retrouver.`)) return;
+      try { await rustApi.vaultPurge(id); } catch (e) { vaultError(e); }
+      renderVault(q);
+    };
+    pane.querySelectorAll<HTMLButtonElement>('[data-vb-d]').forEach((b) => b.addEventListener('click', () => void purge(b.dataset.vbD)));
+    pane.querySelector('#vBinEmpty')?.addEventListener('click', () => void purge());    pane.querySelector('#vSearch')?.addEventListener('input', (e) => { touchVaultActivity(); q = (e.target as HTMLInputElement).value; paintList(); });
     pane.querySelector('#vSaveBtn')?.addEventListener('click', async () => {
       touchVaultActivity();
       const title = (pane.querySelector('#vTitle') as HTMLInputElement).value.trim();
       const password = (pane.querySelector('#vPass') as HTMLInputElement).value;
       if (!title || !password) return showToast('Indiquez un nom et un mot de passe.');
+      const totp = totpToSave();
       try {
         await rustApi.vaultSave({
           ...(editing?.id ? { id: editing.id } : {}),
+          ...(totp === undefined ? {} : { totp }),
           title, password,
           category: (pane.querySelector('#vCat') as HTMLSelectElement).value,
           username: (pane.querySelector('#vUser') as HTMLInputElement).value.trim(),
@@ -420,6 +617,7 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
       }
       showToast(editing ? 'Modifications enregistrées.' : 'Mot de passe enregistré en sécurité !');
       editing = null;
+      draft = null;
       renderVault(q);
     });
     const paintList = () => {
@@ -438,15 +636,16 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
                       ${isWeak ? '<span style="font-size:0.68rem;padding:1px 6px;border-radius:99px;background:rgba(217,119,6,0.16);color:#d97706;font-weight:700;">Faible</span>' : ''}
                       ${isReused ? '<span style="font-size:0.68rem;padding:1px 6px;border-radius:99px;background:rgba(220,38,38,0.15);color:#dc2626;font-weight:700;">Réutilisé</span>' : ''}
                     </div>
-                    <div class="t-row" style="gap:4px;">
+                    ${e.unreadable ? `<div class="t-row" style="gap:4px;"><span class="t-muted" style="font-size:0.76rem;">⚠️ Ne peut pas être déchiffrée</span><button type="button" class="t-btn t-btn-sm t-btn-danger" data-vc-d="${esc(eid)}">🗑</button></div>` : `<div class="t-row" style="gap:4px;">
                       <button type="button" class="t-btn t-btn-sm" data-vc-eye="${esc(e.id || '')}" title="Afficher le mot de passe 10 secondes">${isRev ? '🙈 Masquer' : '👁️ Voir'}</button>
                       <button type="button" class="t-btn t-btn-sm" data-vc-u="${esc(e.id || '')}">👤 ID</button>
                       <button type="button" class="t-btn t-btn-sm t-btn-primary" data-vc-p="${esc(e.id || '')}">🔑 Copier</button>
                       <button type="button" class="t-btn t-btn-sm" data-vc-e="${esc(e.id || '')}" title="Modifier">✏️</button>
                       <button type="button" class="t-btn t-btn-sm t-btn-danger" data-vc-d="${esc(e.id || '')}">🗑</button>
-                    </div>
+                    </div>`}
                   </div>
-                  <div class="t-muted" style="font-size:0.78rem;margin-top:4px;">${esc(e.username || '—')} • ${esc(e.category)}${e.url ? ` • ${esc(e.url)}` : ''}</div>
+                  <div class="t-muted" style="font-size:0.78rem;margin-top:4px;">${esc(e.username || '—')} • ${esc(e.category)}${!e.url ? '' : webAddress(e.url) ? ` • <button type="button" data-vc-url="${esc(eid)}" title="Ouvrir ce site" style="border:0;background:none;padding:0;color:var(--t-accent);text-decoration:underline;cursor:pointer;font:inherit;word-break:break-all;">${esc(e.url)}</button>` : ` • ${esc(e.url)}`}</div>
+                  ${e.has_totp ? `<div data-totp="${esc(eid)}" class="t-row" style="gap:8px;margin-top:6px;"><strong data-code style="font-family:var(--font-mono);font-size:1.05rem;letter-spacing:1px;">••• •••</strong><div class="t-bar" style="height:5px;width:60px;"><div data-bar style="width:0;"></div></div><span data-left class="t-muted" style="font-size:0.76rem;min-width:30px;"></span><button type="button" class="t-btn t-btn-sm" data-vc-t="${esc(eid)}">Copier le code</button></div>` : ''}
                   ${isRev && e.notes ? `<div class="t-muted" style="font-size:0.78rem;margin-top:4px;white-space:pre-wrap;">${esc(e.notes)}</div>` : ''}
                   ${isRev ? `<div style="margin-top:6px;padding:5px 9px;border-radius:6px;background:rgba(37,99,235,0.1);font-family:var(--font-mono);font-size:0.84rem;user-select:all;">${esc(e.password)}</div>` : ''}
                 </div>
@@ -466,7 +665,24 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
     pane.querySelectorAll<HTMLButtonElement>('[data-vc-u]').forEach((b) => b.addEventListener('click', () => {
       touchVaultActivity();
       const it = items.find((x) => x.id === b.dataset.vcU);
-      if (it) { rustApi.copyText(it.username); showToast('Identifiant copié !'); }
+            // Kept out of the copy history like everything that comes from the vault.
+      if (it?.username) rustApi.copySecret(it.username).then((sec) => showToast(`Identifiant copié : il sera effacé du presse-papiers dans ${sec} secondes.`)).catch((e) => showToast('Copie impossible : ' + String(e)));
+    }));
+    pane.querySelectorAll<HTMLButtonElement>('[data-vc-t]').forEach((b) => b.addEventListener('click', async () => {
+      touchVaultActivity();
+      try {
+        await loadCodes();
+        paintCodes();
+        const c = codes.find((x) => x.id === b.dataset.vcT);
+        if (!c) return showToast('Ce code n’est pas disponible.');
+        await rustApi.copySecret(c.code);
+        showToast(`Code copié : valable encore ${Math.max(1, Math.ceil(c.leftMs / 1000))} s.`);
+      } catch (e) { vaultError(e); }
+    }));
+    pane.querySelectorAll<HTMLButtonElement>('[data-vc-url]').forEach((b) => b.addEventListener('click', async () => {
+      touchVaultActivity();
+      const u = webAddress(items.find((x) => x.id === b.dataset.vcUrl)?.url || '');
+      if (u && await confirm(`Ouvrir ce site dans votre navigateur ?\n\n${u.hostname}${u.protocol === 'http:' ? '\n\n⚠️ Cette adresse n’est pas sécurisée (http).' : ''}`)) await rustApi.openExternal(u.href).catch((e) => showToast(String(e)));
     }));
     pane.querySelectorAll<HTMLButtonElement>('[data-vc-p]').forEach((b) => b.addEventListener('click', () => {
       touchVaultActivity();
@@ -478,16 +694,20 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
     }));
     pane.querySelectorAll<HTMLButtonElement>('[data-vc-d]').forEach((b) => b.addEventListener('click', async () => {
       touchVaultActivity();
-      if (!await confirm('Supprimer définitivement cet accès ?')) return;
-      try { await rustApi.vaultDelete(b.dataset.vcD || ''); if (editing?.id === b.dataset.vcD) editing = null; } catch (e) { showToast(String(e).includes('VAULT_LOCKED') ? 'Coffre verrouillé : rien n’a été supprimé.' : String(e)); }
+      if (!await confirm('Supprimer cet accès ? Vous pourrez le remettre depuis « Accès supprimés ».')) return;
+      try { await rustApi.vaultDelete(b.dataset.vcD || ''); if (editing?.id === b.dataset.vcD) { editing = null; draft = null; } } catch (e) { showToast(String(e).includes('VAULT_LOCKED') ? 'Coffre verrouillé : rien n’a été supprimé.' : String(e)); }
       renderVault(q);
     }));
     pane.querySelectorAll<HTMLButtonElement>('[data-vc-e]').forEach((b) => b.addEventListener('click', () => {
       editing = items.find((x) => x.id === b.dataset.vcE) || null;
+      draft = null;
       renderVault(q);
     }));
+    paintCodes();
     };
     paintList();
+    watchCodes(hasCodes);
+    showTotp();
 
     if (editing) {
       const set = (id: string, v: string) => { (pane.querySelector(id) as HTMLInputElement).value = v || ''; };
@@ -495,14 +715,20 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
       if (editing.category && !Array.from(cat.options).some((o) => o.value === editing!.category)) cat.add(new Option(editing.category));
       set('#vTitle', editing.title); set('#vCat', editing.category); set('#vUser', editing.username);
       set('#vPass', editing.password); set('#vUrl', editing.url); set('#vNotes', editing.notes);
-      pane.querySelector('#vCancelBtn')?.addEventListener('click', () => { editing = null; renderVault(q); });
+      pane.querySelector('#vCancelBtn')?.addEventListener('click', () => { editing = null; draft = null; renderVault(q); });
+    }
+    if (draft) {
+      for (const [s, v] of Object.entries(draft.values)) {
+        const el = pane.querySelector(s) as HTMLInputElement | HTMLSelectElement;
+        if (el instanceof HTMLSelectElement && v && !Array.from(el.options).some((o) => o.value === v)) el.add(new Option(v));
+        el.value = v;
+      }
     }
 
     const importDone = (r: VaultImportReport) => {
-      showToast(`${r.added} accès ajouté(s)${r.already_there ? ` • ${r.already_there} déjà présent(s)` : ''}${r.ignored ? ` • ${r.ignored} ligne(s) sans mot de passe ignorée(s)` : ''}`);
+      showToast(`${r.added} accès ajouté(s)${r.already_there ? ` • ${r.already_there} déjà présent(s)` : ''}${r.completed ? ` • ${r.completed} complété(s) par leur code à deux facteurs` : ''}${r.ignored ? ` • ${r.ignored} ligne(s) sans mot de passe ignorée(s)` : ''}`);
       renderVault('');
     };
-    const vaultError = (e: unknown) => showToast(String(e).includes('VAULT_LOCKED') ? 'Coffre verrouillé : rouvrez-le puis recommencez.' : String(e));
     const bkForm = pane.querySelector('#vBkForm') as HTMLElement;
     const bk1 = pane.querySelector('#vBkPass') as HTMLInputElement;
     const bk2 = pane.querySelector('#vBkPass2') as HTMLInputElement;
@@ -542,7 +768,7 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
       if (!p[0]) return;
       try {
         importDone(await rustApi.vaultImportCsv(p[0]));
-        if (await confirm(`Ce fichier contient vos mots de passe en clair :\n${p[0]}\n\nLe mettre à la Corbeille maintenant ? Pensez ensuite à la vider.`)) await rustApi.trashItem(p[0]);
+        if (await confirm(`Ce fichier contient vos mots de passe en clair :\n${p[0]}\n\nLe mettre à la Corbeille maintenant ? Pensez ensuite à la vider.`)) await trashFile(p[0]);
       } catch (e) { vaultError(e); }
     });
   }
@@ -599,7 +825,7 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
         pane.querySelector('#crTrash')?.addEventListener('click', async (ev) => {
           const b = ev.currentTarget as HTMLButtonElement;
           b.disabled = true;
-          try { await rustApi.trashItem(f); b.textContent = 'Original à la Corbeille : videz-la pour qu’il ne soit plus lisible.'; }
+          try { const how = await trashFile(f); if (how) b.textContent = how === 'bin' ? 'Original à la Corbeille : videz-la pour qu’il ne soit plus lisible.' : 'Original supprimé.'; else b.disabled = false; }
           catch (e) { b.disabled = false; showToast('Erreur : ' + String(e)); }
         });
         showToast('Fichier protégé avec succès !');
@@ -627,12 +853,20 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
     if (!dupResult) return;
     const groups = indexes.map((i) => dupResult!.groups[i]).filter((g) => g && g.files.length > 1);
     const report = await rustApi.trashDuplicates(groups.map((g) => ({ keep: g.files[0].path, remove: g.files.slice(1).map((f) => f.path) })));
+    const noBin = new Set(report.no_bin || []);
+    let erased = 0;
+    if (noBin.size && await confirm(`SUPPRESSION DÉFINITIVE\n\n${noBin.size} copie(s) sont sur un disque sans Corbeille (clé USB, réseau) ou trop grosses pour elle. Vous ne pourrez pas les récupérer :\n${[...noBin].slice(0, 5).join('\n')}${noBin.size > 5 ? '\n…' : ''}\n\nLes supprimer quand même ? L’original de chaque groupe est gardé.`)) {
+      const more = await rustApi.trashDuplicates(groups.map((g) => ({ keep: g.files[0].path, remove: g.files.slice(1).map((f) => f.path).filter((p) => noBin.has(p)) })).filter((g) => g.remove.length), true);
+      erased = more.trashed.length;
+      report.trashed.push(...more.trashed);
+      report.errors.push(...more.errors);
+    } else noBin.forEach((path) => report.errors.push({ path, error: 'pas de Corbeille sur ce disque' }));
     const done = new Set(report.trashed);
     const bytes = groups.reduce((n, g) => n + g.files.filter((f) => done.has(f.path)).reduce((m, f) => m + (f.size ?? g.size), 0), 0);
     removeTrashedFromDupResult(dupResult, done);
-    dupLastCleanedBanner = `${done.size} copie(s) à la Corbeille (${fmtBytes(bytes)}, libérés quand vous la viderez). Les originaux sont conservés.`
+    dupLastCleanedBanner = `${done.size} copie(s) retirée(s) (${fmtBytes(bytes)})${done.size > erased ? `, dont ${done.size - erased} à la Corbeille : la place sera libérée quand vous la viderez` : ''}${erased ? `, ${erased} supprimée(s) définitivement` : ''}. Les originaux sont conservés.`
       + (report.errors.length ? ` ⚠️ ${report.errors.length} copie(s) non supprimée(s), toujours dans la liste : ${report.errors[0].error}` : '');
-    showToast(report.errors.length ? `${done.size} copie(s) supprimée(s), ${report.errors.length} en échec.` : `${done.size} copie(s) envoyée(s) à la Corbeille.`);
+    showToast(report.errors.length ? `${done.size} copie(s) supprimée(s), ${report.errors.length} en échec.` : `${done.size} copie(s) supprimée(s).`);
     renderDups();
   }
 
@@ -740,9 +974,10 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
       if (!await confirm(msg)) return;
       b.disabled = true;
       try {
-        await rustApi.trashItem(p);
+        const how = await trashFile(p);
+        if (!how) { b.disabled = false; return; }
         if (dupResult) removeTrashedFromDupResult(dupResult, new Set([p]));
-        showToast('Fichier envoyé dans la Corbeille.');
+        showToast(how === 'bin' ? 'Fichier envoyé dans la Corbeille.' : 'Fichier supprimé définitivement.');
         renderDups();
       } catch (e) {
         b.disabled = false;
@@ -815,6 +1050,7 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
   async function loadRenameFiles() {
     try {
       const list = await rustApi.listFolderRename(renameFolder, '');
+      renameSkip.clear();
       // IMG_2 before IMG_10, so that automatic numbers follow the order people see.
       renameFiles = list.sort((a, b) => a.name.localeCompare(b.name, 'fr', { numeric: true }));
       renameNote = '';
@@ -846,7 +1082,7 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
           <h3 style="margin:0;">🏷️ Renommer plusieurs fichiers en une fois</h3>
           <button type="button" class="t-btn t-btn-primary" id="rnPick">📂 Choisir un dossier</button>
         </div>
-        <div class="t-muted" style="margin-bottom:10px;">${renameFolder ? 'Dossier choisi : ' + esc(renameFolder) : 'Aucun dossier sélectionné.'}</div>
+        <div class="t-muted" style="margin-bottom:10px;">Décochez les fichiers à laisser tels quels. Les fichiers cachés et système ne sont jamais proposés.<br>${renameFolder ? 'Dossier choisi : ' + esc(renameFolder) : 'Aucun dossier sélectionné.'}</div>
         <div class="t-grid-4" style="margin-bottom:10px;">
           <div><label class="t-label">Ajouter au début</label><input class="t-input" id="rnPre" placeholder="Ex : Vacances_" /></div>
           <div><label class="t-label">Ajouter à la fin</label><input class="t-input" id="rnSuf" placeholder="Ex : _2026" /></div>
@@ -869,7 +1105,7 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
       const fnd = (pane.querySelector('#rnFnd') as HTMLInputElement).value;
       const rep = (pane.querySelector('#rnRep') as HTMLInputElement).value;
       const num = (pane.querySelector('#rnNum') as HTMLInputElement).checked;
-      ops = renameFiles.map((f, i) => {
+      ops = renameFiles.filter((f) => !renameSkip.has(f.path)).map((f, i) => {
         const dot = f.name.lastIndexOf('.');
         let stem = dot > 0 ? f.name.slice(0, dot) : f.name;
         const ext = dot > 0 ? f.name.slice(dot) : '';
@@ -878,11 +1114,25 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
         const dir = f.path.slice(0, f.path.length - f.name.length);
         return { from: f.path, to: dir + nn, o: f.name, n: nn };
       });
-      pane.querySelector('#rnPrev')!.innerHTML = !ops.length
+      const next = new Map(ops.map((x) => [x.from, x.n]));
+      const host = pane.querySelector('#rnPrev') as HTMLElement;
+      const top = host.scrollTop;
+      host.innerHTML = !renameFiles.length
         ? '<div style="padding:12px;" class="t-muted">Choisissez un dossier pour voir l’aperçu avant renommage.</div>'
-        : `<table style="width:100%;border-collapse:collapse;font-size:0.81rem;">${ops.slice(0, 150).map((x) => `<tr style="border-bottom:1px solid var(--t-border);"><td style="padding:5px 9px;">${esc(x.o)}</td><td style="padding:5px 9px;font-weight:700;color:var(--t-accent);">${esc(x.n)}</td></tr>`).join('')}</table>${ops.length > 150 ? `<div style="padding:8px 9px;" class="t-muted">… et ${ops.length - 150} autre(s) fichier(s), renommés eux aussi.</div>` : ''}`;
-    }
-    pane.querySelector('#rnPick')?.addEventListener('click', async () => {
+        : `<div style="padding:6px 9px;"><label><input type="checkbox" id="rnAll" ${renameSkip.size ? '' : 'checked'} /> Tous (${ops.length} sur ${renameFiles.length} cochés)</label></div>
+          <table style="width:100%;border-collapse:collapse;font-size:0.81rem;">${renameFiles.slice(0, 1000).map((f, i) => `<tr style="border-top:1px solid var(--t-border);"><td style="padding:5px 0 5px 9px;width:20px;"><input type="checkbox" data-rn="${i}" aria-label="Renommer ${esc(f.name)}" ${next.has(f.path) ? 'checked' : ''} /></td><td style="padding:5px 9px;">${esc(f.name)}</td><td style="padding:5px 9px;font-weight:700;color:var(--t-accent);">${next.has(f.path) ? esc(next.get(f.path)!) : '<span class="t-muted">inchangé</span>'}</td></tr>`).join('')}</table>${renameFiles.length > 1000 ? `<div style="padding:8px 9px;" class="t-muted">… et ${renameFiles.length - 1000} autre(s) fichier(s) non affiché(s), renommés eux aussi s’ils sont cochés.</div>` : ''}`;
+      host.scrollTop = top;
+      host.querySelector('#rnAll')?.addEventListener('change', (e) => {
+        renameSkip.clear();
+        if (!(e.target as HTMLInputElement).checked) renameFiles.forEach((f) => renameSkip.add(f.path));
+        upd();
+      });
+      host.querySelectorAll<HTMLInputElement>('[data-rn]').forEach((c) => c.addEventListener('change', () => {
+        const p = renameFiles[Number(c.dataset.rn)].path;
+        if (c.checked) renameSkip.delete(p); else renameSkip.add(p);
+        upd();
+      }));
+    }    pane.querySelector('#rnPick')?.addEventListener('click', async () => {
       const d = await rustApi.pickFolder();
       if (!d) return;
       renameFolder = d;
@@ -1072,12 +1322,14 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
       b.addEventListener('click', async () => {
         const p = b.dataset.dkTrash || '';
         if (!p || !await confirm(`Envoyer ce fichier dans la Corbeille Windows ?\n${p}`)) return;
+        let how: 'bin' | 'erased' | null;
         try {
-          await rustApi.trashItem(p);
+          how = await trashFile(p);
+          if (!how) return;
         } catch (e) {
           return showToast('Erreur : ' + String(e));
         }
-        showToast('Fichier envoyé dans la Corbeille.');
+        showToast(how === 'bin' ? 'Fichier envoyé dans la Corbeille.' : 'Fichier supprimé définitivement.');
         if (diskReport) removeFromDiskReport(diskReport, p);
         renderDiskRadar();
       })
@@ -1169,19 +1421,28 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
     sync();
   }
 
-  function renderClip() {
+  async function renderClip() {
+    try { clip = (await rustApi.clipState()) || clip; } catch (e) { showToast(String(e)); }
+    if (activeTab === 'clip') paintClip();
+  }
+
+  function paintClip() {
     const pane = $('#tbPane-clip');
+    const scroll = pane.querySelector('#clList')?.scrollTop ?? 0;
     pane.innerHTML = `
       <div class="t-card">
         <div class="t-between" style="margin-bottom:10px;">
           <div>
-            <h3 style="margin:0 0 4px;">📋 Historique des textes copiés (${clipHistory.length})</h3>
-            <p class="t-muted" style="margin:0;">Retrouvez facilement tout texte copié récemment et épinglez vos textes favoris (adresse, numéro de téléphone, formule de politesse…). Les mots de passe copiés depuis le coffre ou un gestionnaire de mots de passe n’y entrent pas. L’historique est chiffré sur ce PC.</p>
+            <h3 style="margin:0 0 4px;">📋 Historique des textes copiés (${clip.items.length})</h3>
+            <p class="t-muted" style="margin:0;">Tout texte copié est gardé ici tant que Toolityy est ouvert, même sur un autre écran : les 50 derniers, plus ceux que vous gardez. Ce qui vient du coffre ou d’un gestionnaire de mots de passe n’y entre pas. L’historique est chiffré sur ce PC.</p>
           </div>
           <button type="button" class="t-btn t-btn-sm t-btn-danger" id="clClr">🧹 Nettoyer</button>
         </div>
-        <div style="display:flex;flex-direction:column;gap:8px;max-height:460px;overflow-y:auto;">
-          ${!clipHistory.length ? '<p class="t-muted">Copiez un texte (Ctrl+C) et il apparaîtra automatiquement ici.</p>' : clipHistory.map((it) => `
+        <label style="display:flex;gap:8px;align-items:center;margin-bottom:10px;font-weight:600;"><input type="checkbox" id="clOn" ${clip.recording ? 'checked' : ''} /> ${clip.recording ? '🟢 Enregistrement actif' : '⚪ Enregistrement arrêté : rien de nouveau n’est gardé'}</label>
+        <div id="clList" style="display:flex;flex-direction:column;gap:8px;max-height:460px;overflow-y:auto;">
+          ${!clip.items.length ? '<p class="t-muted">Copiez un texte (Ctrl+C) et il apparaîtra automatiquement ici.</p>' : clip.items.map((it) => {
+            const long = it.text.length > 400 || it.text.split('\n').length > 5, open = clipOpened.has(it.id);
+            return `
             <div style="border:1px solid ${it.pinned ? 'var(--t-accent)' : 'var(--t-border)'};border-radius:9px;padding:9px 12px;background:var(--t-surface-2);">
               <div class="t-between" style="margin-bottom:4px;">
                 <span class="t-muted" style="font-size:0.75rem;">${it.pinned ? '📌 Épinglé • ' : ''}${new Date(it.at).toLocaleString('fr-FR')}</span>
@@ -1191,33 +1452,36 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
                   <button type="button" class="t-btn t-btn-sm t-btn-primary" data-cp-c="${esc(it.id)}">📋 Recopier</button>
                 </div>
               </div>
-              <pre style="margin:0;white-space:pre-wrap;font-family:inherit;font-size:0.83rem;max-height:95px;overflow:hidden;">${esc(it.text)}</pre>
-            </div>
-          `).join('')}
+              <pre style="margin:0;white-space:pre-wrap;font-family:inherit;font-size:0.83rem;${long && !open ? 'max-height:95px;overflow:hidden;' : ''}">${esc(open ? it.text : it.text.slice(0, 2000))}</pre>
+              ${long ? `<button type="button" class="t-btn t-btn-sm" data-cp-o="${esc(it.id)}" style="margin-top:5px;">${open ? 'Réduire' : 'Afficher tout'}</button>` : ''}
+              ${it.fullLength ? `<div style="font-size:0.76rem;margin-top:5px;color:#d97706;">✂️ Texte coupé : seuls les ${it.text.length.toLocaleString('fr-FR')} premiers caractères sur ${it.fullLength.toLocaleString('fr-FR')} sont gardés.</div>` : ''}
+            </div>`;
+          }).join('')}
         </div>
       </div>
     `;
-    pane.querySelector('#clClr')?.addEventListener('click', async () => {
-      clipHistory = clipHistory.filter((x) => x.pinned);
-      await rustApi.storeSet('clipboard', clipHistory);
-      renderClip();
+    pane.querySelector('#clList')!.scrollTop = scroll;
+    const change = async (action: 'pin' | 'unpin' | 'delete' | 'clear', id?: string) => {
+      try { clip = await rustApi.clipChange(action, id); paintClip(); } catch (e) { showToast(String(e)); }
+    };
+    pane.querySelector('#clOn')?.addEventListener('change', async (e) => {
+      const on = (e.target as HTMLInputElement).checked;
+      try { await rustApi.clipSetRecording(on); clip = { ...clip, recording: on }; } catch (err) { showToast(String(err)); }
+      paintClip();
     });
-    pane.querySelectorAll<HTMLButtonElement>('[data-cp-d]').forEach((b) => b.addEventListener('click', async () => {
-      clipHistory = clipHistory.filter((x) => x.id !== b.dataset.cpD);
-      await rustApi.storeSet('clipboard', clipHistory);
-      renderClip();
-    }));
-    pane.querySelectorAll<HTMLButtonElement>('[data-cp-p]').forEach((b) => b.addEventListener('click', async () => {
-      clipHistory = clipHistory.map((x) => (x.id === b.dataset.cpP ? { ...x, pinned: !x.pinned } : x));
-      await rustApi.storeSet('clipboard', clipHistory);
-      renderClip();
+    pane.querySelector('#clClr')?.addEventListener('click', () => void change('clear'));
+    pane.querySelectorAll<HTMLButtonElement>('[data-cp-d]').forEach((b) => b.addEventListener('click', () => void change('delete', b.dataset.cpD)));
+    pane.querySelectorAll<HTMLButtonElement>('[data-cp-p]').forEach((b) => b.addEventListener('click', () => void change(clip.items.find((x) => x.id === b.dataset.cpP)?.pinned ? 'unpin' : 'pin', b.dataset.cpP)));
+    pane.querySelectorAll<HTMLButtonElement>('[data-cp-o]').forEach((b) => b.addEventListener('click', () => {
+      const id = b.dataset.cpO!;
+      if (!clipOpened.delete(id)) clipOpened.add(id);
+      paintClip();
     }));
     pane.querySelectorAll<HTMLButtonElement>('[data-cp-c]').forEach((b) => b.addEventListener('click', () => {
-      const it = clipHistory.find((x) => x.id === b.dataset.cpC);
-      if (it) { lastClipSeen = it.text; rustApi.copyText(it.text); showToast('Texte recopié !'); }
+      const it = clip.items.find((x) => x.id === b.dataset.cpC);
+      if (it) { rustApi.copyText(it.text); showToast(it.fullLength ? 'Texte recopié, sans la partie coupée.' : 'Texte recopié !'); }
     }));
   }
-
   function renderQrStudio() {
     const pane = $('#tbPane-qrcode');
     if (pane.dataset.mounted === '1') return;
@@ -1410,6 +1674,16 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
   let tmLast: TaskManagerSnapshot | null = null;
   let tmSeq = 0;
 
+  /** Slower than the rest: read apart, one at a time. */
+  async function readGpus() {
+    if (tmGpuBusy) return;
+    tmGpuBusy = true;
+    try { tmCachedGpus = (await rustApi.getGpus()) || []; } catch { tmCachedGpus = []; }
+    tmGpuBusy = false;
+    tmGpuState = 'done';
+    if (activeTab === 'sysmon' && document.activeElement?.id !== 'tmSortSel') paintSysMon();
+  }
+
   async function renderSysMon(fetchGpu = true) {
     const pane = $('#tbPane-sysmon');
     const seq = ++tmSeq;
@@ -1418,10 +1692,11 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
       pane.innerHTML = '<div class="t-card" style="padding:22px;text-align:center;"><strong>📊 Chargement du Moniteur PC…</strong><p class="t-muted" style="margin:6px 0 0;">Lecture des capteurs CPU, RAM, disques et processus en cours…</p></div>';
     }
     try {
-      const s = await rustApi.getTaskManager(fetchGpu);
+      const s = await rustApi.getTaskManager(false);
       if (seq !== tmSeq) return;
       tmLast = s;
-      if (fetchGpu && Array.isArray(s?.gpus) && s.gpus.length) tmCachedGpus = s.gpus;
+      // About every twelve seconds while the page is on screen.
+      if (fetchGpu || ++tmTicks % 4 === 0) void readGpus();
       tmCpuHist.push(Number.isFinite(Number(s?.cpuUsagePct)) ? Number(s.cpuUsagePct) : 0);
       if (tmCpuHist.length > 36) tmCpuHist.shift();
       tmRamHist.push(Number.isFinite(Number(s?.memPct)) ? Number(s.memPct) : 0);
@@ -1454,10 +1729,9 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
     const caret = search && document.activeElement === search ? [search.selectionStart ?? 0, search.selectionEnd ?? 0] : null;
       const cpuPct = Number.isFinite(Number(s?.cpuUsagePct)) ? Number(s.cpuUsagePct) : 0;
       const memPct = Number.isFinite(Number(s?.memPct)) ? Number(s.memPct) : 0;
-      const sGpus = Array.isArray(s?.gpus) ? s.gpus : [];
       const sDisks = Array.isArray(s?.disks) ? s.disks : [];
       const sProcs = Array.isArray(s?.processes) ? s.processes : [];
-      const gpus = sGpus.length ? sGpus : tmCachedGpus;
+      const gpus = tmCachedGpus;
 
       let procs = sProcs.filter((p) => !tmQuery || (p.name || '').toLowerCase().includes(tmQuery.toLowerCase()) || String(p.pid).includes(tmQuery));
       if (tmSort === 'cpu') procs.sort((a, b) => (Number(b.cpu) || 0) - (Number(a.cpu) || 0));
@@ -1469,7 +1743,7 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
             <div style="margin-bottom:6px;">
               <div class="t-between">
                 <strong style="font-size:0.83rem;">🎮 ${esc(g.name)}</strong>
-                <span style="font-weight:700;color:var(--t-accent);">${g.usagePct != null ? `${g.usagePct.toFixed(0)} %` : 'Active'}${g.tempC != null ? ` • ${g.tempC}°C` : ''}</span>
+                <span style="font-weight:700;color:var(--t-accent);">${g.usagePct != null ? `${g.usagePct.toFixed(0)} %` : ''}${g.tempC != null ? ` • ${g.tempC}°C` : ''}</span>
               </div>
               ${g.usagePct != null ? `<div class="t-bar" style="margin:4px 0;"><div style="width:${Math.min(100, g.usagePct)}%;background:linear-gradient(90deg,#7c3aed,#ec4899);"></div></div>` : ''}
               <div class="t-muted" style="font-size:0.74rem;">
@@ -1479,7 +1753,7 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
               </div>
             </div>
           `).join('')
-        : '<div class="t-muted">Carte graphique intégrée active</div>';
+        : `<div class="t-muted">${tmGpuState === 'loading' ? 'Lecture de la carte graphique…' : 'Aucune carte graphique détectée'}</div>`;
 
       pane.innerHTML = `
         <div class="t-between" style="margin-bottom:12px;">
@@ -1521,7 +1795,7 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
             <div style="margin-bottom:8px;">${gpuCardHtml}</div>
             <div style="border-top:1px solid var(--t-border);padding-top:7px;">
               <strong style="font-size:0.8rem;display:block;margin-bottom:5px;">💾 Disques</strong>
-              ${sDisks.slice(0, 3).map((d) => `
+              ${sDisks.map((d) => `
                 <div style="font-size:0.75rem;margin-bottom:5px;">
                   <div class="t-between"><span>${esc(d.mount)} ${esc(d.name)}</span><span>${fmtBytes(d.availBytes)} libres / ${fmtBytes(d.totalBytes)}</span></div>
                   <div class="t-bar" style="height:6px;margin-top:2px;"><div style="width:${d.usedPct}%;background:${d.usedPct > 88 ? '#dc2626' : '#f59e0b'};"></div></div>
@@ -1545,6 +1819,7 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
             </div>
           </div>
           <div id="tmScroll" style="max-height:360px;overflow-y:auto;border:1px solid var(--t-border);border-radius:9px;">
+            ${procs.length > 200 ? `<div class="t-muted" style="padding:6px 10px;font-size:0.78rem;">Les 200 premiers sur ${procs.length} sont affichés : utilisez la recherche pour trouver les autres.</div>` : ''}
             <table style="width:100%;border-collapse:collapse;font-size:0.82rem;">
               <thead>
                 <tr style="background:var(--t-surface-2);border-bottom:1px solid var(--t-border);position:sticky;top:0;">
@@ -1632,6 +1907,15 @@ export function mountRustToolbox(root: HTMLElement, studioHelpers: any): Toolbox
 
   switchTab('sysmon');
   return {
-    openTab: (tab, fp) => { if (fp && tab === 'crypto') cryptoFile = fp; switchTab(tab); }
+    openTab: (tab, fp) => {
+      if (fp && tab === 'crypto') cryptoFile = fp;
+      switchTab(tab);
+      if (fp && tab === 'exif') void rustApi.readFileDirect(fp).then((d) => {
+        if (!d.base64) throw new Error('fichier trop volumineux (plus de 80 Mo).');
+        const file = new File([Uint8Array.from(atob(d.base64), (c) => c.charCodeAt(0))], d.name);
+        (window as any).__TOOLITYY_PHOTO__ = { tab, file, mode: 'edit' };
+        window.dispatchEvent(new CustomEvent('toolityy:photo'));
+      }).catch((e) => showToast('Ce fichier n’a pas pu être ouvert : ' + String(e?.message || e)));
+    }
   };
 }

@@ -110,7 +110,7 @@ describe('.docx round trip', () => {
 });
 
 describe('.docx import', () => {
-  it('lists what cannot be kept', async () => {
+  it('shows what cannot be edited, and announces no loss', async () => {
     const bytes = await docx(
       '<w:p><w:r><w:t>texte</w:t><w:footnoteReference w:id="1"/></w:r><w:ins><w:r><w:t> ajout</w:t></w:r></w:ins><w:del><w:r><w:delText>retrait</w:delText></w:r></w:del></w:p>' +
       '<w:p><w:r><mc:AlternateContent><mc:Choice><w:drawing><wps:txbx><w:txbxContent><w:p><w:r><w:t>boite</w:t></w:r></w:p></w:txbxContent></wps:txbx></w:drawing></mc:Choice><mc:Fallback><w:pict><w:txbxContent><w:p><w:r><w:t>boite</w:t></w:r></w:p></w:txbxContent></w:pict></mc:Fallback></mc:AlternateContent></w:r></w:p>',
@@ -120,10 +120,12 @@ describe('.docx import', () => {
       });
     const r = await io.readRealDocx(bytes);
     const d = el(r.html);
-    expect(d.textContent).toContain('texte ajout');
-    expect(d.textContent).not.toContain('retrait');
+    expect(d.querySelector('sup[data-fn="f1"]')!.getAttribute('contenteditable')).toBe('false');
+    expect(d.querySelector('ins')!.textContent).toBe('ajout');
+    expect(d.querySelector('del')!.textContent).toBe('retrait');
     expect(d.textContent!.match(/boite/g)).toHaveLength(1);
-    expect(r.warnings.join('|')).toMatch(/en-têtes.*notes de bas de page.*suivi des modifications.*zones de texte/);
+    expect(d.innerHTML).not.toContain('w:');
+    expect(r.warnings).toEqual([]);
   });
 
   it('refuses damaged or protected files', async () => {
@@ -193,13 +195,107 @@ describe('Unsaved work', () => {
 
   it('warns before saving a document whose content was reduced', async () => {
     const a = mount();
-    await a.ctrl.importFile('contrat.docx', await docx('<w:p><w:r><w:t>t</w:t><w:footnoteReference/></w:r></w:p>'));
-    expect(toasts[0]).toContain('notes de bas de page');
+    a.ctrl.loadHtml('contrat', '<p>t</p>', { losses: ['images'], openedTitle: 'contrat' });
     expect(await a.ctrl.saveDocx()).toBe(false);
     expect(downloadBlob).not.toHaveBeenCalled();
     (window.confirm as any).mockResolvedValue(true);
     await a.ctrl.saveDocx();
     expect(downloadBlob.mock.calls[0][1]).toBe('contrat (copie).docx');
+  });
+
+  const saved = async (n = 0) => {
+    const [blob, name] = downloadBlob.mock.calls[n];
+    const zip = await w.JSZip.loadAsync(await toBytes(blob));
+    return { name, zip, xml: (await zip.file('word/document.xml').async('string')) as string };
+  };
+  const PARA = '<w:p><w:pPr><w:keepLines/></w:pPr><w:r><w:t>un</w:t></w:r></w:p>';
+  const type = (a: any, from: string, to: string) => {
+    const walker = document.createTreeWalker(a.editor, NodeFilter.SHOW_TEXT);
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) if (n.nodeValue === from) { n.nodeValue = to; break; }
+    a.editor.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+
+  it('keeps the opened file with the draft, so that a restart loses nothing', async () => {
+    const a = mount();
+    await a.ctrl.importFile('contrat.docx', await docx(`${PARA}<w:p><w:r><w:object/></w:r><w:r><w:t>deux</w:t></w:r></w:p>`, { 'word/theme/x.xml': '<x/>' }));
+    type(a, 'deux', 'DEUX');
+    a.ctrl.flush();
+    const b = mount();
+    await b.ctrl.saveDocx();
+    const s = await saved();
+    expect(s.name).toBe('contrat.docx');
+    expect(s.xml).toContain(`${PARA}<w:p><w:r><w:object/></w:r>`);
+    expect(s.xml).toContain('DEUX');
+    expect(s.zip.file('word/theme/x.xml')).toBeTruthy();
+  });
+
+  it('says so when the opened file cannot be kept with the draft', async () => {
+    const real = Storage.prototype.setItem;
+    const spy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, k, v) { if (k.includes('pkg')) throw new Error('quota'); real.call(this, k, v); });
+    const a = mount();
+    await a.ctrl.importFile('c.docx', await docx(PARA));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(toasts.join()).toContain('n’a pas pu être gardé');
+    const b = mount();
+    await b.ctrl.ready;
+    expect(toasts.join()).toContain('sans son fichier d’origine');
+    expect(await b.ctrl.saveDocx()).toBe(false);
+    spy.mockRestore();
+  });
+
+  it('asks before removing a signature, only when the document changed', async () => {
+    const a = mount();
+    await a.ctrl.importFile('s.docm', await docx(PARA, { '_xmlsignatures/sig1.xml': '<s/>', '[Content_Types].xml': '<Types><Override PartName="/word/document.xml" ContentType="application/vnd.ms-word.document.macroEnabled.main+xml"/></Types>' }));
+    expect(await a.ctrl.saveDocx()).toBe(true);
+    expect((await saved()).name).toBe('s.docm');
+    type(a, 'un', 'UN');
+    expect(await a.ctrl.saveDocx()).toBe(false);
+    expect((window.confirm as any).mock.calls[0][0]).toContain('signature');
+    a.ctrl.flush();
+  });
+
+  it('adds a comment, a note, a header and a table of contents from the menus', async () => {
+    localStorage.setItem('toolityy_office_author', 'Moi');
+    const a = mount();
+    a.write('<h1>Titre</h1><p>corps</p>');
+    const act = (n: string) => (a.root.querySelector(`[data-od-act="${n}"]`) as HTMLElement).click();
+    const wait = () => new Promise((r) => setTimeout(r, 5));
+    const ok = () => (a.root.querySelector('.od-foot .btn-primary') as HTMLElement).click();
+    act('comment'); await wait();
+    a.root.querySelector('textarea')!.value = 'à voir';
+    ok(); await wait();
+    act('note'); await wait();
+    const note = a.root.querySelector('[data-note]') as HTMLElement;
+    note.innerHTML = '<p>ma note</p>';
+    note.dispatchEvent(new Event('input'));
+    act('hf'); await wait();
+    (a.root.querySelector('.od-box .od-rich') as HTMLElement).innerHTML = '<p>Société</p>';
+    ok(); await wait();
+    act('toc');
+    act('landscape');
+    act('review'); act('review');
+    expect(a.root.querySelector('#odReviewList')!.textContent).toContain('à voir');
+    expect(await a.ctrl.saveDocx()).toBe(true);
+    const s = await saved();
+    const r = await io.readRealDocx(await toBytes(downloadBlob.mock.calls[0][0]));
+    expect(r.pkg.comments).toMatchObject([{ author: 'Moi', text: 'à voir' }]);
+    expect((await r.pkg.container('f1')).html).toContain('ma note');
+    expect(r.pkg.hf.map((h: any) => h.kind)).toEqual(['header']);
+    expect((await r.pkg.container('h0')).html).toContain('Société');
+    expect(r.pkg.landscape).toBe(true);
+    expect(s.xml).toContain('TOC \\o');
+  });
+
+  it('makes a mail merge from a list', async () => {
+    const a = mount();
+    a.write('<p>Bonjour {{Nom}}</p>');
+    await a.ctrl.loadMerge('l.csv', new TextEncoder().encode('Nom\nLéa\nTom\n'));
+    expect(await a.ctrl.makeMerge()).toBe(true);
+    const s = await saved();
+    expect(s.name).toMatch(/-publipostage\.docx$/);
+    expect(s.xml).toMatch(/Bonjour Léa.*w:type="page".*Bonjour Tom/);
+    expect(a.editor.textContent).toContain('{{Nom}}');
+    a.ctrl.flush();
   });
 
   it('keeps the previous document when the new one cannot be read', async () => {

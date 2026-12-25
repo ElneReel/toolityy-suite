@@ -5,6 +5,9 @@
 //! DISM captures it. Nothing here ever erases a disk: only the generated
 //! script does, once started by hand outside of Windows.
 
+mod cloud;
+mod wim_check;
+
 use crate::elevated::Reporter;
 use crate::file_recovery::{drive_letter, real_drive_letter};
 use serde::{Deserialize, Serialize};
@@ -172,20 +175,113 @@ fn exclusions(root: &Path, opt: &ImageOptions) -> Vec<String> {
     for user in real_subdirs(&root.join("Users")) {
         let home = root.join("Users").join(&user);
         for d in real_subdirs(&home) {
-            // Online-only files cannot be read from a snapshot, and one of
-            // them is enough to make the whole capture fail.
-            let cloud = d == "OneDrive" || d.starts_with("OneDrive - ");
-            if cloud || (!opt.keep_files && PERSONAL.iter().any(|p| p.eq_ignore_ascii_case(&d))) {
+            if !opt.keep_files && PERSONAL.iter().any(|p| p.eq_ignore_ascii_case(&d)) {
                 out.push(format!("Users\\{}\\{}", user, d));
             }
         }
     }
+    // Copied apart: see "cloud".
+    out.extend(cloud::roots(root));
     if !opt.keep_programs {
         out.extend(third_party_programs(root));
     }
     // Only names really offered to the user: "Windows" can never get in.
     out.extend(other_root_folders(root).into_iter().filter(|n| opt.skip_root.contains(n)));
     out.into_iter().map(|p| format!("\\{}", p)).collect()
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeftOutReport {
+    /// Whole folders and system files.
+    items: Vec<cloud::LeftOut>,
+    /// Items of the synchronised folders that are not on this PC, the first ones.
+    online: Vec<cloud::LeftOut>,
+    online_count: usize,
+    online_bytes: u64,
+    /// Files of the synchronised folders that will be copied beside the image.
+    local_count: usize,
+    local_bytes: u64,
+}
+
+fn why(path: &str) -> &'static str {
+    match path.trim_start_matches('\\').split('\\').next().unwrap_or("").to_lowercase().as_str() {
+        "$recycle.bin" | "recycler" => "corbeille",
+        "windows" | "$winreagent" => "fichiers temporaires de Windows",
+        "users" => "fichiers personnels non cochés",
+        "program files" | "program files (x86)" => "logiciel non coché",
+        "$ntfs.log" | "hiberfil.sys" | "pagefile.sys" | "swapfile.sys" | "dumpstack.log.tmp" | "system volume information" => "recréé par Windows",
+        _ => "dossier non coché",
+    }
+}
+
+/// Synchronised folders to copy apart: they are personal files.
+fn cloud_scan(root: &Path, opt: &ImageOptions) -> cloud::Scan {
+    let mut s = cloud::Scan::default();
+    if opt.keep_files {
+        for r in cloud::roots(root) {
+            // Not inside a folder of the disk that was not ticked.
+            if !opt.skip_root.iter().any(|k| r.split('\\').next() == Some(k)) {
+                cloud::scan(root, &r, &mut s);
+            }
+        }
+    }
+    s
+}
+
+fn left_out(root: &Path, opt: &ImageOptions, scan: &cloud::Scan) -> Vec<cloud::LeftOut> {
+    let clouds: Vec<String> = cloud::roots(root).into_iter().map(|r| format!("\\{r}")).collect();
+    exclusions(root, opt)
+        .into_iter()
+        .filter(|p| !opt.keep_files || !clouds.contains(p))
+        .filter(|p| root.join(p.trim_start_matches('\\')).symlink_metadata().is_ok())
+        .map(|p| cloud::LeftOut { reason: why(&p).into(), path: p, size: 0 })
+        .chain(scan.left.iter().cloned())
+        .collect()
+}
+
+/// Everything the image will not contain, before it is made.
+#[tauri::command]
+pub async fn image_left_out(options: ImageOptions) -> Result<LeftOutReport, String> {
+    tauri::async_runtime::spawn_blocking(move || preview_left_out(options)).await.map_err(|e| e.to_string())?
+}
+
+fn preview_left_out(opt: ImageOptions) -> Result<LeftOutReport, String> {
+    let root = PathBuf::from(format!("{}:\\", system_drive()?));
+    let mut scan = cloud_scan(&root, &opt);
+    let online = std::mem::take(&mut scan.left);
+    let mut items = left_out(&root, &opt, &scan);
+    if opt.keep_files {
+        // Folders of this session that were moved to another disk.
+        for (name, p) in [
+            ("Bureau", dirs::desktop_dir()),
+            ("Documents", dirs::document_dir()),
+            ("Téléchargements", dirs::download_dir()),
+            ("Images", dirs::picture_dir()),
+            ("Musique", dirs::audio_dir()),
+            ("Vidéos", dirs::video_dir()),
+        ] {
+            if let Some(p) = p.filter(|p| !p.starts_with(&root)) {
+                items.push(cloud::LeftOut { path: p.to_string_lossy().into(), reason: format!("votre dossier {name} est sur un autre disque"), size: 0 });
+            }
+        }
+    }
+    Ok(LeftOutReport {
+        items,
+        online_count: online.len(),
+        online_bytes: online.iter().map(|x| x.size).sum(),
+        online: online.into_iter().take(3000).collect(),
+        local_count: scan.files.len(),
+        local_bytes: scan.bytes,
+    })
+}
+
+fn left_out_text(all: &[cloud::LeftOut]) -> String {
+    let mut t = String::from("\u{FEFF}Ce que cette copie ne contient pas\r\n\r\n");
+    for x in all {
+        t.push_str(&format!("{}  ({})\r\n", x.path, x.reason));
+    }
+    t
 }
 
 fn config_file(excluded: &[String]) -> Vec<u8> {
@@ -227,7 +323,9 @@ ATTENTION
 - Cette image n'est PAS chiffree. Elle contient vos comptes et vos donnees : gardez le disque en lieu sur.
 - La restauration EFFACE ENTIEREMENT le disque choisi.
 - Une image jamais testee n'est pas une sauvegarde sure : gardez aussi une copie separee de vos fichiers importants.
-- Les dossiers OneDrive ne sont pas dans l'image. Verifiez que leur synchronisation est terminee.
+- Les fichiers OneDrive (ou autre cloud) presents sur le PC sont dans le dossier Fichiers-cloud, a cote
+  de l'image. Apres la restauration, copiez le contenu de Fichiers-cloud a la racine de C: (Users sur Users).
+- Les fichiers qui etaient seulement en ligne ne sont pas copies : voir NON-COPIE.txt.
 
 Restaurer
 1. Sur un PC, creez une cle USB d'installation de Windows avec l'outil officiel de Microsoft
@@ -367,6 +465,20 @@ mod win {
         Err(format!("La copie a échoué. {}", tail))
     }
 
+    const CLOUD_DIR: &str = "Fichiers-cloud";
+
+    /// Windows itself finds the copy in the finished file.
+    fn dism_reads(wim: &Path) -> bool {
+        Command::new(system_tool("dism.exe"))
+            .args(["/English", "/Get-ImageInfo", "/Index:1"])
+            .arg(format!("/ImageFile:{}", wim.display()))
+            .creation_flags(NO_WINDOW)
+            .stdin(Stdio::null())
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
     pub fn capture(opt: ImageOptions, rep: &Reporter) -> Result<serde_json::Value, String> {
         let sys = system_drive()?;
         let base = PathBuf::from(&opt.dest);
@@ -389,11 +501,24 @@ mod win {
 
         let root = PathBuf::from(format!("{}:\\", sys));
         let excluded = exclusions(&root, &opt);
+        rep.set(-1.0, "Recherche des fichiers OneDrive présents sur ce PC…");
+        let scan = cloud_scan(&root, &opt);
+        if scan.bytes > drive.free {
+            return Err("Espace libre insuffisant sur le disque de destination pour les fichiers OneDrive de ce PC.".into());
+        }
+        let mut left = left_out(&root, &opt, &scan);
         let dir = base.join(format!("Toolityy-Image-{}", chrono::Local::now().format("%Y-%m-%d_%Hh%M%S")));
         fs::create_dir(&dir).map_err(|e| format!("Création du dossier impossible : {}", e))?;
         let (wim, cfg) = (dir.join("systeme.wim"), dir.join("exclusions.ini"));
         let res = (|| {
             fs::write(&cfg, config_file(&excluded)).map_err(|e| e.to_string())?;
+            let failed = cloud::copy(&scan.files, &dir.join(CLOUD_DIR), &mut |done, p| {
+                rep.set(done as f64 * 100.0 / scan.bytes.max(1) as f64, format!("Copie des fichiers OneDrive : {}", p.file_name().unwrap_or_default().to_string_lossy()));
+                rep.check()
+            })?;
+            let cloud_failed = failed.len();
+            left.extend(failed);
+            fs::write(dir.join("NON-COPIE.txt"), left_out_text(&left)).map_err(|e| e.to_string())?;
             rep.set(-1.0, "Création de l’instantané du disque…");
             let snap = Snapshot::create(sys)?;
             rep.check()?;
@@ -414,7 +539,20 @@ mod win {
                 ],
                 rep,
             )?;
+            drop(snap);
             let size = fs::metadata(&wim).map_err(|_| "Image absente après la copie.".to_string())?.len();
+            let mut verdict = wim_check::check(&wim, &mut |pct| {
+                rep.set(pct, "Vérification de l’image. Vous pouvez continuer à utiliser le PC.");
+                rep.check()
+            })?;
+            if verdict == wim_check::Verdict::Good && !dism_reads(&wim) {
+                verdict = wim_check::Verdict::Damaged("Windows n’arrive pas à relire l’image.".into());
+            }
+            let (verified, note) = match verdict {
+                wim_check::Verdict::Good => ("ok", String::new()),
+                wim_check::Verdict::Damaged(t) => ("damaged", t),
+                wim_check::Verdict::Unknown(t) => ("unknown", t),
+            };
             fs::write(dir.join("RESTAURER.cmd"), restore_script(info.used / 1_000_000_000 + 5)).map_err(|e| e.to_string())?;
             fs::write(dir.join("LISEZMOI.txt"), README.replace("\r\n", "\n").replace('\n', "\r\n"))
                 .map_err(|e| e.to_string())?;
@@ -422,15 +560,20 @@ mod win {
                 "folder": dir.to_string_lossy(),
                 "size": size,
                 "excluded": excluded,
+                "verified": verified,
+                "verifyNote": note,
+                "cloudCopied": scan.files.len() - cloud_failed,
+                "cloudFailed": cloud_failed,
                 "unsureExclusions": excluded.iter().any(|e| !e.is_ascii()),
             }))
         })();
         let _ = fs::remove_file(&cfg);
         if res.is_err() {
             // Only our own files, in the folder created above.
-            for f in ["systeme.wim", "RESTAURER.cmd", "LISEZMOI.txt"] {
+            for f in ["systeme.wim", "RESTAURER.cmd", "LISEZMOI.txt", "NON-COPIE.txt"] {
                 let _ = fs::remove_file(dir.join(f));
             }
+            let _ = fs::remove_dir_all(dir.join(CLOUD_DIR));
             let _ = fs::remove_dir(&dir);
         }
         res
@@ -482,6 +625,12 @@ mod tests {
         let all = exclusions(&r, &opts(true, true, &[]));
         assert!(has(&all, "\\pagefile.sys") && has(&all, "\\Users\\Zoé\\OneDrive - École"));
         assert!(!has(&all, "\\Users\\Zoé\\Documents") && !has(&all, "\\Program Files\\VideoLAN") && !has(&all, "\\Films"));
+
+        // The cloud folder is copied apart: it is announced only when it is not.
+        let said = |o: &ImageOptions| left_out(&r, o, &cloud_scan(&r, o)).iter().any(|x| x.path.contains("OneDrive"));
+        assert!(!said(&opts(true, true, &[])) && said(&opts(false, true, &[])));
+        fs::write(r.join("Users/Zoé/OneDrive - École/a.txt"), b"abc").unwrap();
+        assert_eq!((cloud_scan(&r, &opts(true, true, &[])).bytes, cloud_scan(&r, &opts(false, true, &[])).bytes), (3, 0));
 
         let min = exclusions(&r, &opts(false, false, &["Films", "Windows", "Users", "..\\x"]));
         assert!(has(&min, "\\Users\\Zoé\\Documents") && has(&min, "\\Program Files\\VideoLAN") && has(&min, "\\Films"));

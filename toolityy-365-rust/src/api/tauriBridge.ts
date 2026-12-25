@@ -1,4 +1,4 @@
-import { convertFileSrc, invoke } from '@tauri-apps/api/core';
+import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { openUrl } from '@tauri-apps/plugin-opener';
 
@@ -73,6 +73,7 @@ export interface RecentFile {
 export interface CalcResponse {
   values: Record<string, string>;
   numeric: Record<string, number>;
+  dates?: Record<string, number>;
   evaluated_count: number;
   elapsed_us: number;
 }
@@ -125,16 +126,21 @@ export interface UpdateCheckResult {
   online: boolean;
 }
 
-export interface SheetData {
-  name: string;
-  cells: Record<string, string>;
-}
+export type SheetData = import('../apps/sheetsModel').Sheet;
+/** Rows or columns inserted or deleted since the file was opened. */
+export interface SheetOp { part: string | null; rows: boolean; at: number; n: number; del: boolean }
+export interface SheetBook { sheets: SheetData[]; source: string | null; ops: SheetOp[]; names?: Record<string, string> }
 
 export interface XlsxReadResult {
   title: string;
   sheets: SheetData[];
   total_cells: number;
   elapsed_ms: number;
+  warnings?: string[];
+  notes?: string[];
+  names?: Record<string, string>;
+  source?: string | null;
+  macros?: boolean;
 }
 
 export interface PptxSlideData {
@@ -159,6 +165,8 @@ export interface VaultImportReport {
   added: number;
   already_there: number;
   ignored: number;
+  /** Entries already there that only received their two-factor code. */
+  completed?: number;
 }
 
 export interface VaultEntry {
@@ -170,7 +178,17 @@ export interface VaultEntry {
   password: string;
   notes: string;
   updated_at?: string;
+  /** Two-factor key, only sent when saving: absent = unchanged, empty = removed. */
+  totp?: string;
+  has_totp?: boolean;
+  /** Cannot be decrypted: shown, never written over. */
+  unreadable?: boolean;
+  deleted_at?: string;
 }
+
+export interface VaultTotpCode { id: string; code: string; period: number; leftMs: number }
+export interface ClipItem { id: string; text: string; pinned: boolean; at: string; fullLength?: number }
+export interface ClipState { recording: boolean; items: ClipItem[] }
 
 export interface MailProvider {
   label: string;
@@ -238,7 +256,32 @@ export interface MailMessage {
   attachments?: MailAttachment[];
   accountId?: string;
   accountEmail?: string;
+  replyTo?: string;
+  messageId?: string;
+  references?: string;
+  /** Text of the invitation carried by the message. */
+  calendar?: string;
+  /** Opened from a file: nothing to do on a server. */
+  isFile?: boolean;
 }
+
+export interface MailPayload {
+  to: string; cc?: string; bcc?: string; replyTo?: string; fromOverride?: string; priority?: string; requestReadReceipt?: boolean;
+  subject: string; text: string;
+  /** Images written as `data:` in the HTML are sent as parts of the message. */
+  html?: string;
+  attachmentPaths?: string[]; inReplyTo?: string; references?: string; calendar?: string; calendarMethod?: string;
+}
+export interface MailQueueItem {
+  id: string; accountId: string; payload: MailPayload; files: string[]; kind: 'undo' | 'later';
+  state: 'scheduled' | 'sending' | 'failed' | 'unknown' | 'overdue' | 'held' | 'sent';
+  sendAt: number; createdAt: number; lastError: string;
+}
+export interface MailMoveResult { folder: string; uids: [number, number][]; permanent: boolean }
+export interface CalAccount { id: string; kind: 'caldav' | 'feed'; label: string; user: string; host: string }
+export interface CalRemote { url: string; name: string; color: string; writable: boolean }
+export interface CalResource { href: string; etag: string; ics: string }
+export interface CalChanged { status: 'ok' | 'conflict' | 'refused'; etag: string; message: string }
 
 export interface DiskSpaceReport {
   folderPath: string;
@@ -261,6 +304,7 @@ export interface QuickDropStatus {
   inboxDir: string;
   sharedFiles: { id: number; name: string; path: string; size: number }[];
   receivedFiles: { name: string; path: string; size: number; receivedAt: string }[];
+  incoming: { name: string; done: number; size: number }[];
   sharedNote: string;
 }
 
@@ -355,6 +399,10 @@ export interface LanServerStatus {
   videoCount: number;
   audioCount: number;
   photoCount: number;
+  truncated?: boolean;
+  missing?: string[];
+  discovery?: 'on' | 'off' | 'busy';
+  codeOn?: boolean;
 }
 
 export interface MediaProbeInfo {
@@ -374,6 +422,7 @@ export interface VideoExportStatus {
   ok: boolean;
   output_path: string;
   message: string;
+  encoder?: string;
 }
 
 export interface SpeechSegment {
@@ -445,6 +494,32 @@ export interface PhotoBatchReport {
   results: { srcPath: string; destPath: string; ok: boolean; sizeBefore: number; sizeAfter: number; error?: string | null }[];
 }
 
+export interface VersionList {
+  enabled: boolean;
+  total: number;
+  versions: { id: string; path: string; name: string; savedAt: number; size: number }[];
+}
+
+export interface PhotoMergeRequest {
+  job: string;
+  kind: 'hdr' | 'panorama';
+  paths: string[];
+  /** Empty: next to the first photo. */
+  outDir: string;
+  format: 'jpg' | 'png';
+  deghost: boolean;
+  autoCrop: boolean;
+}
+
+export interface PhotoMergeResult {
+  path: string;
+  width: number;
+  height: number;
+  size: number;
+  notes: string[];
+  preview: string;
+}
+
 export const rustApi = {
   toAssetUrl: (filePath: string) => convertFileSrc(filePath),
   // System & Defaults
@@ -452,12 +527,18 @@ export const rustApi = {
   openAppDataFolder: () => invoke<boolean>('sys_open_appdata'),
   showItemInFolder: (filePath: string) => invoke<boolean>('sys_show_in_folder', { filePath }),
   trashItem: (filePath: string) => invoke<boolean>('sys_trash_item', { filePath }),
-  trashDuplicates: (groups: { keep: string; remove: string[] }[]) => invoke<{ trashed: string[]; errors: { path: string; error: string }[] }>('fs_trash_duplicates', { groups }),
+  /** `permanent` only after the user accepted it, for disks without a recycle bin (`no_bin`). */
+  trashDuplicates: (groups: { keep: string; remove: string[] }[], permanent = false) => invoke<{ trashed: string[]; no_bin?: string[]; errors: { path: string; error: string }[] }>('fs_trash_duplicates', { groups, permanent }),
+  erasePermanently: (path: string) => invoke<{ deleted: number; errors: string[] }>('exp_delete', { paths: [path], permanent: true }),
   getSupportedExtensions: () => invoke<SupportedExt[]>('sys_supported_extensions'),
   registerDefaultApps: () => invoke<{ ok: boolean; registeredCount: number; exePath: string }>('sys_register_defaults'),
   openDefaultAppsSettings: () => invoke<boolean>('sys_open_defaults_settings'),
   getSystemMonitor: () => invoke<SystemMonitor>('sys_monitor'),
   getTaskManager: (includeGpu: boolean) => invoke<TaskManagerSnapshot>('sys_task_manager', { includeGpu }),
+  getGpus: () => invoke<TaskManagerSnapshot['gpus']>('sys_gpus'),
+  clipState: () => invoke<ClipState>('clip_state'),
+  clipSetRecording: (on: boolean) => invoke<void>('clip_set_recording', { on }),
+  clipChange: (action: 'pin' | 'unpin' | 'delete' | 'clear', id?: string) => invoke<ClipState>('clip_change', { action, id: id ?? null }),
   killProcess: (pid: number, name: string) => invoke<boolean>('sys_kill_process', { pid, name }),
   listSiblingMedia: (filePath: string) => invoke<{ dir: string; files: FolderFileEntry[]; index: number; subtitles: FolderFileEntry[] }>('fs_list_sibling_media', { filePath }),
   readTextFile: (filePath: string) => invoke<string>('fs_read_text', { filePath }),
@@ -509,13 +590,20 @@ export const rustApi = {
   readDocxRust: (filePath: string) => invoke<DocxReadResult>('rust_read_docx', { filePath }),
   writeDocxRust: (filePath: string, blocks: DocxBlock[]) => invoke<number>('rust_write_docx', { filePath, blocks }),
   readXlsxRust: (filePath: string) => invoke<XlsxReadResult>('rust_read_xlsx', { filePath }),
-  writeXlsxRust: (filePath: string, sheets: SheetData[]) => invoke<number>('rust_write_xlsx', { filePath, sheets }),
+  writeXlsxRust: (filePath: string, sheets: SheetData[], source: string | null = null, ops: SheetOp[] = []) => invoke<number>('rust_write_xlsx', { filePath, book: { sheets, source, ops } }),
+  checkXlsxRust: (book: SheetBook) => invoke<string[]>('rust_check_xlsx', { book }),
+  editXlsxRust: (book: SheetBook, change: Record<string, unknown>) => invoke<Required<SheetBook>>('rust_edit_xlsx', { book, change }),
+  forgetXlsxRust: (keep: string) => invoke<void>('rust_forget_xlsx', { keep }),
   readPptxRust: (filePath: string) => invoke<PptxReadResult>('rust_read_pptx', { filePath }),
   writePptxRust: (filePath: string, slides: PptxSlideData[]) => invoke<number>('rust_write_pptx', { filePath, slides }),
 
   // Filesystem & Crypto & Rayon
   readFileDirect: (filePath: string) => invoke<FileReadDto>('fs_read_direct', { filePath }),
   writeBase64File: (filePath: string, base64Data: string) => invoke<number>('fs_write_base64', { filePath, base64Data }),
+  versionsList: () => invoke<VersionList>('versions_list'),
+  versionsRestore: (id: string, dest?: string) => invoke<string>('versions_restore', { id, dest: dest ?? null }),
+  versionsSetEnabled: (enabled: boolean) => invoke<void>('versions_set_enabled', { enabled }),
+  versionsClear: () => invoke<void>('versions_clear'),
   getRecents: () => invoke<RecentFile[]>('fs_get_recents'),
   listSiblingImages: (filePath: string) => invoke<{ dir: string; files: FolderFileEntry[]; index: number }>('fs_list_siblings', { filePath }),
   encryptDiskFile: (inputPath: string, outputPath: string, password: string) => invoke<number>('fs_encrypt_file', { inputPath, outputPath, password }),
@@ -525,7 +613,9 @@ export const rustApi = {
   listFolderRename: (folderPath: string, extFilter: string) => invoke<FolderFileEntry[]>('fs_list_rename', { folderPath, extFilter }),
   executeRename: (operations: { from: string; to: string }[]) => invoke<{ ok: boolean; skipped: boolean; error?: string }[]>('fs_execute_rename', { operations }),
   exportBackup: (filePath: string) => invoke<boolean>('fs_export_backup', { filePath }),
-  importBackup: (filePath: string) => invoke<boolean>('fs_import_backup', { filePath }),
+  /** Returns the path of the copy of the previous data. */
+  importBackup: (filePath: string) => invoke<string>('fs_import_backup', { filePath }),
+  checkBackup: (filePath: string) => invoke<{ exportedAt: string; content: [string, number][] }>('fs_check_backup', { filePath }),
 
   // AppData Store & Encrypted Vault
   storeGet: <T>(key: string, fallback: T) => invoke<T>('store_get', { key, fallback }),
@@ -539,7 +629,17 @@ export const rustApi = {
   vaultLock: () => invoke<void>('vault_lock'),
   vaultAuthenticate: (reason: string) => invoke<boolean>('vault_authenticate', { reason }),
   vaultHasPin: () => invoke<boolean>('vault_has_pin'),
-  vaultSetPin: (pin: string) => invoke<boolean>('vault_set_pin', { pin }),
+  /** Rejects with VAULT_NO_PROOF when Windows cannot confirm the owner of a filled vault. */
+  vaultSetPin: (pin: string, forgotten = false, acceptRisk = false) => invoke<boolean>('vault_set_pin', { pin, forgotten, acceptRisk }),
+  /** An empty `current` asks for Windows Hello instead. */
+  vaultChangePin: (current: string, pin: string) => invoke<void>('vault_change_pin', { current, pin }),
+  vaultTouch: () => invoke<void>('vault_touch'),
+  vaultTotpCodes: () => invoke<VaultTotpCode[]>('vault_totp_codes'),
+  /** Without a path: the picture just copied. */
+  vaultReadQr: (path?: string) => invoke<string>('vault_read_qr', { path: path ?? null }),
+  vaultBin: () => invoke<VaultEntry[]>('vault_bin'),
+  vaultRestore: (id: string) => invoke<void>('vault_restore', { id }),
+  vaultPurge: (id?: string) => invoke<void>('vault_purge', { id: id ?? null }),
   vaultVerifyPin: (pin: string) => invoke<boolean>('vault_verify_pin', { pin }),
 
   // PC care: cleaner, file recovery, system image
@@ -552,6 +652,7 @@ export const rustApi = {
   careRegistryIssues: () => invoke<RegistryIssue[]>('care_registry_issues'),
   careRegistryFix: (issues: RegistryIssue[]) => invoke<[number, string]>('care_registry_fix', { issues }),
   imagePreflight: () => invoke<ImagePreflight>('image_preflight'),
+  imageLeftOut: (options: ImageOptions) => invoke<ImageLeftOut>('image_left_out', { options }),
   jobStart: (kind: JobKind, payload: unknown) => invoke<string>('job_start', { kind, payload }),
   jobStatus: (id: string) => invoke<JobStatus>('job_status', { id }),
   jobResult: <T>(id: string) => invoke<T>('job_result', { id }),
@@ -568,17 +669,43 @@ export const rustApi = {
   mailFetchBody: (accountId: string, folder: string, uid: number) => invoke<MailMessage>('mail_fetch_body', { accountId, folder, uid }),
   mailCheckStatus: (accountId: string, folder: string) => invoke<InboxStatus>('mail_check_status', { accountId, folder }),
   mailOauthBrowserLogin: (provider: string, clientId: string, clientSecret: string) => invoke<string>('mail_oauth_browser_login', { provider, clientId, clientSecret }),
-  mailSend: (accountId: string, payload: { to: string; cc?: string; bcc?: string; replyTo?: string; fromOverride?: string; priority?: string; requestReadReceipt?: boolean; subject: string; text: string; html?: string; attachmentPaths?: string[] }) => invoke<string>('mail_send', { accountId, payload }),
+  mailSend: (accountId: string, payload: MailPayload) => invoke<string>('mail_send', { accountId, payload }),
   mailDelete: (accountId: string, folder: string, uid: number) => invoke<boolean>('mail_delete', { accountId, folder, uid }),
   mailMove: (accountId: string, fromFolder: string, toFolder: string, uid: number) => invoke<boolean>('mail_move_message', { accountId, fromFolder, toFolder, uid }),
   mailCreateFolder: (accountId: string, folderName: string) => invoke<boolean>('mail_create_folder', { accountId, folderName }),
   mailToggleFlag: (accountId: string, folder: string, uid: number, flagged: boolean) => invoke<boolean>('mail_toggle_flag', { accountId, folder, uid, flagged }),
   mailSetSeen: (accountId: string, folder: string, uid: number, seen: boolean) => invoke<boolean>('mail_set_seen', { accountId, folder, uid, seen }),
+  mailFetchOlder: (accountId: string, folder: string, beforeUid: number, limit: number) => invoke<MailMessage[]>('mail_fetch_older', { accountId, folder, beforeUid, limit }),
+  mailSearch: (accountId: string, folder: string, query: string, limit: number) => invoke<MailMessage[]>('mail_search', { accountId, folder, query, limit }),
+  mailDeleteMany: (accountId: string, folder: string, uids: number[], permanent: boolean) => invoke<MailMoveResult>('mail_delete_many', { accountId, folder, uids, permanent }),
+  mailMoveMany: (accountId: string, fromFolder: string, toFolder: string, uids: number[]) => invoke<MailMoveResult>('mail_move_many', { accountId, fromFolder, toFolder, uids }),
+  mailFlagMany: (accountId: string, folder: string, uids: number[], flag: 'seen' | 'flagged', on: boolean) => invoke<boolean>('mail_flag_many', { accountId, folder, uids, flag, on }),
+  mailAttachmentsToFiles: (files: [string, string][]) => invoke<string[]>('mail_attachments_to_files', { files }),
+  mailqAdd: (accountId: string, payload: MailPayload, delayMs: number, sendAt?: number) => invoke<MailQueueItem>('mailq_add', { accountId, payload, delayMs, sendAt: sendAt ?? null }),
+  mailqList: () => invoke<MailQueueItem[]>('mailq_list'),
+  mailqHold: (id: string) => invoke<MailQueueItem>('mailq_hold', { id }),
+  mailqReschedule: (id: string, sendAt: number) => invoke<MailQueueItem>('mailq_reschedule', { id, sendAt }),
+  mailqRemove: (id: string) => invoke<void>('mailq_remove', { id }),
+  notifyShow: (title: string, body: string, target: string) => invoke<void>('notify_show', { title, body, target }),
+
+  // Online calendars
+  calAccounts: () => invoke<CalAccount[]>('cal_accounts'),
+  calAccountAdd: (label: string, url: string, user: string, password: string) => invoke<[string, CalRemote[]]>('cal_account_add', { label, url, user, password }),
+  calAccountCalendars: (id: string) => invoke<CalRemote[]>('cal_account_calendars', { id }),
+  calAccountRemove: (id: string) => invoke<void>('cal_account_remove', { id }),
+  calFeedAdd: (label: string, url: string) => invoke<[string, string]>('cal_feed_add', { label, url }),
+  calFeedRead: (id: string) => invoke<string>('cal_feed_read', { id }),
+  calList: (id: string, calUrl: string) => invoke<CalResource[]>('cal_list', { id, calUrl }),
+  calGet: (id: string, calUrl: string, hrefs: string[]) => invoke<CalResource[]>('cal_get', { id, calUrl, hrefs }),
+  calPut: (id: string, calUrl: string, href: string, ics: string, etag: string | null) => invoke<CalChanged>('cal_put', { id, calUrl, href, ics, etag }),
+  calDelete: (id: string, calUrl: string, href: string, etag: string) => invoke<CalChanged>('cal_delete', { id, calUrl, href, etag }),
   mailOpenEml: (filePath: string) => invoke<MailMessage>('mail_open_eml', { filePath }),
 
   // Free Fonts Catalog & Auto-Downloader + Update Checker
   fontsListCatalog: () => invoke<FreeFontInfo[]>('fonts_list_catalog'),
   fontsLoadCached: () => invoke<LoadedFontFace[]>('fonts_load_cached'),
+  /** Adds a TTF or OTF file to the fonts of the app. */
+  fontsImport: (path: string) => invoke<{ family: string; bold: boolean; italic: boolean; restricted: boolean; faces: LoadedFontFace[] }>('fonts_import', { path }),
   fontsEnsure: (fontName: string) => invoke<EnsureFontResult>('fonts_ensure', { fontName }),
   cloudListDrives: () => invoke<CloudDrive[]>('cloud_list_drives'),
   cloudListDir: (dirPath: string) => invoke<CloudEntry[]>('cloud_list_dir', { dirPath }),
@@ -587,7 +714,7 @@ export const rustApi = {
     invoke<boolean>('win_open_app_window', { appId, title, mediaPath: mediaPath || null, startSec: startSec ?? null, compact }),
   setWindowAlwaysOnTop: (onTop: boolean) => invoke<boolean>('win_toggle_always_on_top', { onTop }),
   lanMediaStatus: () => invoke<LanServerStatus>('lan_media_status'),
-  lanMediaStart: (folders: string[], port: number, name: string) => invoke<LanServerStatus>('lan_media_start', { folders, port, name }),
+  lanMediaStart: (folders: string[], port: number, name: string, code = '', tv = true) => invoke<LanServerStatus>('lan_media_start', { folders, port, name, code, tv }),
   lanMediaStop: () => invoke<LanServerStatus>('lan_media_stop'),
   analyzeDiskSpace: (folderPath: string) => invoke<DiskSpaceReport>('fs_analyze_space', { folderPath }),
   spaceProgress: () => invoke<[number, number]>('fs_space_progress'),
@@ -600,6 +727,7 @@ export const rustApi = {
   dropSetFiles: (paths: string[]) => invoke<QuickDropStatus>('drop_set_files', { paths }),
   dropSetNote: (note: string) => invoke<QuickDropStatus>('drop_set_note', { note }),
   dropOpenInbox: () => invoke<boolean>('drop_open_inbox'),
+  dropSetInbox: (path: string) => invoke<QuickDropStatus>('drop_set_inbox', { path }),
   updaterCheck: () => invoke<UpdateCheckResult>('updater_check'),
   updaterPrepare: (downloadUrl: string) => invoke<boolean>('updater_prepare', { downloadUrl }),
   updaterCancel: () => invoke<void>('updater_cancel'),
@@ -610,7 +738,7 @@ export const rustApi = {
   videoDeleteTempBlobs: (paths: string[]) => invoke<void>('video_delete_temp_blobs', { paths }),
   videoSaveTempBlob: (bytes: number[], ext: string) => invoke<string>('video_save_temp_blob', { bytes, ext }),
   videoExportFfmpeg: (args: {
-    inputPath: string; outputPath: string; format: string; width: number; height: number; fps: number; crf: number; durationSec: number; cleanupInput: boolean;
+    inputPath: string; outputPath: string; format: string; width: number; height: number; fps: number; crf: number; durationSec: number; cleanupInput: boolean; useGpu?: boolean;
   }) => invoke<VideoExportStatus>('video_export_ffmpeg', args),
   videoGenerateProxy: (inputPath: string) => invoke<string>('video_generate_proxy', { inputPath }),
   videoExtractPeaks: (inputPath: string, bins = 96) => invoke<number[]>('video_extract_peaks', { inputPath, bins }),
@@ -638,7 +766,14 @@ export const rustApi = {
     quality: args.quality ?? 92,
   }),
   photoBatchConvert: (jobs: PhotoBatchJob[]) => invoke<PhotoBatchReport>('photo_batch_convert', { jobs }),
-  photoOpenFolder: (dirPath: string) => invoke<boolean>('photo_open_folder', { dirPath })
+  photoOpenFolder: (dirPath: string) => invoke<boolean>('photo_open_folder', { dirPath }),
+  /** HDR or panorama: writes one new file and leaves the photos untouched. */
+  photoMerge: (request: PhotoMergeRequest, onProgress: (p: { pct: number; text: string }) => void) => {
+    const channel = new Channel<{ pct: number; text: string }>();
+    channel.onmessage = onProgress;
+    return invoke<PhotoMergeResult>('photo_merge', { request, onProgress: channel });
+  },
+  photoMergeCancel: (job: string) => invoke<void>('photo_merge_cancel', { job })
 };
 
 export type JobKind = 'clean' | 'startup' | 'wipe' | 'scan' | 'recover' | 'image';
@@ -651,5 +786,9 @@ export interface RegistryIssue { kind: string; key: string; value: string; missi
 export interface FoundFile { kind: 'mft' | 'raw'; name: string; folder: string; size: number; pos: number; seq: number; condition: string; changed: number; }
 export interface ScanResult { volume: string; items: FoundFile[]; total: number; partialTable: boolean; }
 export interface RecoverResult { recovered: number; bytes: number; failed: { name: string; error: string }[]; dest: string; }
+export interface PreviewResult { previews: { name: string; image?: string; text?: string; error?: string }[]; }
+export interface ImageOptions { dest: string; keepFiles: boolean; keepPrograms: boolean; skipRoot: string[]; maxCompression: boolean; }
+export interface LeftOutItem { path: string; reason: string; size: number; }
+export interface ImageLeftOut { items: LeftOutItem[]; online: LeftOutItem[]; onlineCount: number; onlineBytes: number; localCount: number; localBytes: number; }
 export interface ImagePreflight { systemDrive: string; used: number; rootFolders: string[]; programFolders: string[]; drives: { letter: string; label: string; fs: string; free: number; usable: boolean }[]; }
-export interface ImageResult { folder: string; size: number; excluded: string[]; unsureExclusions: boolean; }
+export interface ImageResult { folder: string; size: number; excluded: string[]; unsureExclusions: boolean; verified: 'ok' | 'damaged' | 'unknown'; verifyNote: string; cloudCopied: number; cloudFailed: number; }

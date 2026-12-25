@@ -1,4 +1,9 @@
 use crate::calc_engine::{self, Literal, NumUnit};
+use crate::sheet_refs;
+use crate::xlsx_extras::{self, Extras};
+use crate::xlsx_package::Package;
+use crate::xlsx_save;
+use crate::xlsx_structure::{self, Book};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 use serde::{Deserialize, Serialize};
@@ -15,7 +20,7 @@ const SHEET_NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/mai
 
 /// Control characters are forbidden in XML, even escaped: Word and Excel refuse
 /// the whole file.
-fn xml_escape(s: &str) -> String {
+pub fn xml_escape(s: &str) -> String {
     s.chars()
         .filter(|c| matches!(c, '\t' | '\n' | '\r') || (*c >= ' ' && !matches!(c, '\u{fffe}' | '\u{ffff}')))
         .collect::<String>()
@@ -44,14 +49,18 @@ fn open_ooxml(p: &Path, kind: &str) -> Result<ZipArchive<File>, String> {
 
 /// Builds the archive in memory, then replaces the target in one step: a full
 /// disk or a crash never destroys the file being overwritten.
-fn write_package<'a>(path: &str, parts: impl IntoIterator<Item = (&'a str, &'a str)>) -> Result<u64, String> {
+pub fn pack<'a>(parts: impl IntoIterator<Item = (&'a str, &'a str)>) -> Result<Vec<u8>, String> {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     for (name, data) in parts {
         zip.start_file(name, opts).map_err(|e| e.to_string())?;
         zip.write_all(data.as_bytes()).map_err(|e| e.to_string())?;
     }
-    let bytes = zip.finish().map_err(|e| e.to_string())?.into_inner();
+    Ok(zip.finish().map_err(|e| e.to_string())?.into_inner())
+}
+
+fn write_package<'a>(path: &str, parts: impl IntoIterator<Item = (&'a str, &'a str)>) -> Result<u64, String> {
+    let bytes = pack(parts)?;
     crate::store::write_atomic(Path::new(path), &bytes)?;
     Ok(bytes.len() as u64)
 }
@@ -307,6 +316,20 @@ pub struct SheetData {
     pub merges: Vec<String>,
     #[serde(default)]
     pub widths: Vec<(u32, u32, f64)>,
+    /// Part of the opened file; none for a sheet added in the app.
+    #[serde(default)]
+    pub origin: Option<String>,
+    /// Formulas that the app cannot calculate, with Excel's last result.
+    #[serde(default)]
+    pub cached: HashMap<String, (String, String)>,
+    /// Blocks of cells calculated together: they cannot be changed in part.
+    #[serde(default)]
+    pub locked: Vec<String>,
+    /// The sheet is hidden in Excel.
+    #[serde(default)]
+    pub concealed: bool,
+    #[serde(default)]
+    pub extras: Extras,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -315,9 +338,21 @@ pub struct XlsxReadResult {
     pub sheets: Vec<SheetData>,
     pub total_cells: usize,
     pub elapsed_ms: u128,
-    /// What the file contains and a save from the app would lose.
+    /// What would be lost if the copy of the original disappeared before the
+    /// workbook is saved.
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// What the user should know about this file.
+    #[serde(default)]
+    pub notes: Vec<String>,
+    /// Defined names, and what they stand for.
+    #[serde(default)]
+    pub names: HashMap<String, String>,
+    /// Copy of the original from which the workbook is saved.
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub macros: bool,
 }
 
 type Zip = ZipArchive<File>;
@@ -377,7 +412,7 @@ fn read_shared_strings(xml: &str) -> Result<(Vec<String>, bool), String> {
     Ok((out, rich))
 }
 
-fn builtin_format(id: u32) -> &'static str {
+pub fn builtin_format(id: u32) -> &'static str {
     match id {
         1 => "0",
         2 => "0.00",
@@ -433,6 +468,11 @@ fn read_styles(xml: &str) -> Result<(Vec<String>, bool), String> {
         }
     }
     Ok((formats, styled))
+}
+
+/// Number format of each cell style.
+pub fn format_codes(xml: &str) -> Result<Vec<String>, String> {
+    read_styles(xml).map(|x| x.0)
 }
 
 /// Format code without its quoted texts, colours and escaped characters.
@@ -496,14 +536,20 @@ impl Losses {
     }
 }
 
-fn read_worksheet(xml: &str, part: &str, name: String, strings: &[String], styles: &[String], date1904: bool, losses: &mut Losses) -> Result<SheetData, String> {
+struct Shared<'a> { strings: &'a [String], styles: &'a [String], date1904: bool, names: &'a HashMap<String, String> }
+
+fn read_worksheet(xml: &str, part: &str, name: String, book: &Shared, losses: &mut Losses) -> Result<SheetData, String> {
+    let (strings, styles, date1904) = (book.strings, book.styles, book.date1904);
     let mut sheet = SheetData { name, ..Default::default() };
     let mut shared: HashMap<String, (String, i64, i64)> = HashMap::new();
     let mut r = Reader::from_str(xml);
     let (mut row, mut col) = (0usize, 0usize); // one-based position of the current cell
     let (mut in_f, mut in_v, mut in_t, mut phonetic, mut in_cell) = (false, false, false, false, false);
     let (mut c_type, mut c_style, mut c_f, mut c_v) = (String::new(), 0usize, String::new(), String::new());
-    let (mut f_type, mut f_si) = (String::new(), String::new());
+    let (mut f_type, mut f_si, mut f_ref, mut c_dynamic) = (String::new(), String::new(), String::new(), false);
+    // Areas filled by a formula that the app calculates itself.
+    let mut filled: Vec<(i64, i64, i64, i64)> = Vec::new();
+    let mut depth_ext = false;
     loop {
         let ev = r.read_event().map_err(|e| xml_error(part, e))?;
         let is_empty_tag = matches!(ev, Event::Empty(_));
@@ -524,11 +570,14 @@ fn read_worksheet(xml: &str, part: &str, name: String, strings: &[String], style
                     c_v.clear();
                     f_type.clear();
                     f_si.clear();
+                    f_ref.clear();
+                    c_dynamic = attr(&e, "cm").is_some();
                     in_cell = !is_empty_tag;
                 }
                 b"f" if in_cell => {
                     f_type = attr(&e, "t").unwrap_or_default();
                     f_si = attr(&e, "si").unwrap_or_default();
+                    f_ref = attr(&e, "ref").unwrap_or_default();
                     in_f = !is_empty_tag;
                 }
                 b"v" if in_cell => in_v = !is_empty_tag,
@@ -541,6 +590,8 @@ fn read_worksheet(xml: &str, part: &str, name: String, strings: &[String], style
                         sheet.widths.push((a as u32, b as u32, w));
                     }
                 }
+                b"extLst" => depth_ext = !is_empty_tag,
+                _ if depth_ext => {}
                 b"conditionalFormatting" => losses.add("mise en forme conditionnelle"),
                 b"dataValidation" => losses.add("listes déroulantes et règles de saisie"),
                 b"hyperlink" => losses.add("liens hypertexte"),
@@ -562,27 +613,32 @@ fn read_worksheet(xml: &str, part: &str, name: String, strings: &[String], style
                 b"v" => in_v = false,
                 b"t" => in_t = false,
                 b"rPh" => phonetic = false,
+                b"extLst" => depth_ext = false,
                 b"c" if in_cell => {
                     in_cell = false;
                     let format = styles.get(c_style).map(String::as_str).unwrap_or("");
                     let mut formula = None;
-                    if f_type == "array" || f_type == "dataTable" {
-                        losses.add("formules matricielles (remplacées par leur résultat)");
-                    } else if !c_f.is_empty() {
+                    if !c_f.is_empty() {
                         if f_type == "shared" {
                             shared.insert(f_si.clone(), (c_f.clone(), row as i64, col as i64));
                         }
                         formula = Some(c_f.clone());
                     } else if f_type == "shared" {
-                        formula = shared.get(&f_si).map(|(f, r0, c0)| calc_engine::shift_xlsx_formula(f, row as i64 - r0, col as i64 - c0));
+                        formula = shared.get(&f_si).map(|(f, r0, c0)| sheet_refs::offset(f, row as i64 - r0, col as i64 - c0));
                     }
                     if formula.as_deref().is_some_and(needs_missing_part) {
                         losses.add("formules liées à un autre classeur ou à un tableau structuré (remplacées par leur résultat)");
-                        formula = None;
                     }
-                    let raw = match formula {
-                        Some(f) => format!("={}", calc_engine::formula_from_xlsx(&f)),
-                        None => match c_type.as_str() {
+                    let here = (row as i64, col as i64);
+                    if formula.is_none() && filled.iter().any(|b| (b.0..=b.2).contains(&here.0) && (b.1..=b.3).contains(&here.1)) { continue; }
+                    let key = format!("{}{}", calc_engine::index_to_col(col - 1), row);
+                    let formula = formula.map(|f| format!("={}", calc_engine::formula_from_xlsx(&f)));
+                    let mut calculable = formula.as_deref().is_some_and(|f| calc_engine::can_calculate(&f[1..], book.names));
+                    let area = if f_type == "array" || f_type == "dataTable" { sheet_refs::bounds(&f_ref).filter(|b| b.0 != b.2 || b.1 != b.3) } else { None };
+                    if let Some(b) = area {
+                        if calculable && c_dynamic { filled.push(b); } else { calculable = false; sheet.locked.push(f_ref.clone()); }
+                    }
+                    let value = || match c_type.as_str() {
                             "s" => {
                                 let i = c_v.trim().parse::<usize>().ok();
                                 calc_engine::text_to_raw(i.and_then(|i| strings.get(i)).map(String::as_str).unwrap_or(""))
@@ -593,9 +649,14 @@ fn read_worksheet(xml: &str, part: &str, name: String, strings: &[String], style
                             "d" => c_v.trim().trim_end_matches("T00:00:00").replace('T', " "),
                             _ if c_v.is_empty() => String::new(),
                             _ => numeric_cell(&c_v, format, date1904),
-                        },
+                        };
+                    let raw = match formula {
+                        Some(f) => {
+                            if !calculable { sheet.cached.insert(key.clone(), (f.clone(), value())); }
+                            f
+                        }
+                        None => value(),
                     };
-                    let key = format!("{}{}", calc_engine::index_to_col(col - 1), row);
                     if !raw.is_empty() {
                         if !format.is_empty() && format != "@" {
                             sheet.formats.insert(key.clone(), format.to_string());
@@ -613,65 +674,60 @@ fn read_worksheet(xml: &str, part: &str, name: String, strings: &[String], style
 }
 
 pub fn read_xlsx_native(path_str: &str) -> Result<XlsxReadResult, String> {
-    let t0 = Instant::now();
-    let p = Path::new(path_str);
-    let title = p.file_stem().and_then(|s| s.to_str()).unwrap_or("classeur").to_string();
-    let mut zip = open_ooxml(p, ".xlsx")?;
-    let mut losses = Losses::default();
+    read_xlsx_bytes(std::fs::read(path_str).map_err(|e| format!("Ouverture .xlsx impossible : {}", e))?, path_str)
+}
 
-    let (strings, rich) = match read_part(&mut zip, "xl/sharedStrings.xml")? {
+/// Opens a workbook and keeps a copy of it, from which it will be saved.
+pub fn open_xlsx(path_str: &str) -> Result<XlsxReadResult, String> {
+    let bytes = std::fs::read(path_str).map_err(|e| format!("Ouverture .xlsx impossible : {}", e))?;
+    let token = xlsx_save::keep_original(&bytes);
+    let mut res = read_xlsx_bytes(bytes, path_str)?;
+    match token {
+        Ok(t) => res.source = Some(t),
+        Err(e) => eprintln!("{e}"),
+    }
+    Ok(res)
+}
+
+/// Defined names. A name used by several sheets for different things is left
+/// out: Excel's results are shown for the formulas that need it.
+fn read_names(xml: &str) -> HashMap<String, String> {
+    let mut all: HashMap<String, Option<(bool, String)>> = HashMap::new();
+    for e in crate::xlsx_package::named(xml, "definedName") {
+        let Some(name) = e.attr("name").filter(|n| !n.starts_with("_xlnm.")) else { continue };
+        let def = calc_engine::formula_from_xlsx(&crate::xlsx_package::unescape(e.inner(xml)));
+        let local = e.attr("localSheetId").is_some();
+        match all.entry(name) {
+            std::collections::hash_map::Entry::Vacant(v) => { v.insert(Some((local, format!("={def}")))); }
+            std::collections::hash_map::Entry::Occupied(mut o) => { o.insert(None); }
+        }
+    }
+    all.into_iter().filter_map(|(k, v)| Some((k, v?.1))).collect()
+}
+
+/// Sheets of a package, with the names of the workbook.
+pub fn read_book(pkg: &mut Package, book: &Book) -> Result<(Vec<SheetData>, HashMap<String, String>), String> {
+    let (sheets, names, _) = read_book_with(pkg, book)?;
+    Ok((sheets, names))
+}
+
+fn read_book_with(pkg: &mut Package, book: &Book) -> Result<(Vec<SheetData>, HashMap<String, String>, Losses), String> {
+    let mut losses = Losses::default();
+    let (strings, rich) = match pkg.text(&book.strings)? {
         Some(xml) => read_shared_strings(&xml)?,
         None => (Vec::new(), false),
     };
-    let (styles, styled) = match read_part(&mut zip, "xl/styles.xml")? {
-        Some(xml) => read_styles(&xml)?,
-        None => (Vec::new(), false),
-    };
+    let styles_xml = pkg.text(&book.styles)?.unwrap_or_default();
+    let (styles, styled) = read_styles(&styles_xml)?;
     if rich || styled {
         losses.add("couleurs, polices et bordures des cellules");
     }
-
-    // The order and the names of the sheets come from the workbook; the file of
-    // each one is given by its relationship, not by its number.
-    let wb = read_part(&mut zip, "xl/workbook.xml")?.ok_or("Classeur illisible : xl/workbook.xml est absent.")?;
-    let mut refs: Vec<(String, String)> = Vec::new();
-    let mut date1904 = false;
-    let mut r = Reader::from_str(&wb);
-    loop {
-        match r.read_event().map_err(|e| xml_error("workbook.xml", e))? {
-            Event::Start(e) | Event::Empty(e) => match e.local_name().as_ref() {
-                b"sheet" => {
-                    refs.push((attr(&e, "name").unwrap_or_default(), attr(&e, "id").unwrap_or_default()));
-                    if attr(&e, "state").is_some_and(|s| s != "visible") {
-                        losses.add("feuilles masquées (elles seront visibles)");
-                    }
-                }
-                b"workbookPr" => date1904 = attr(&e, "date1904").is_some_and(|v| v == "1" || v == "true"),
-                b"definedName" => losses.add("noms définis (les formules qui les utilisent ne fonctionneront plus)"),
-                _ => {}
-            },
-            Event::Eof => break,
-            _ => {}
-        }
-    }
-    let mut targets: HashMap<String, String> = HashMap::new();
-    if let Some(xml) = read_part(&mut zip, "xl/_rels/workbook.xml.rels")? {
-        let mut r = Reader::from_str(&xml);
-        loop {
-            match r.read_event().map_err(|e| xml_error("workbook.xml.rels", e))? {
-                Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == b"Relationship" => {
-                    if let (Some(id), Some(t)) = (attr(&e, "Id"), attr(&e, "Target")) {
-                        let full = match t.strip_prefix('/') { Some(abs) => abs.to_string(), None => format!("xl/{}", t.trim_start_matches("./")) };
-                        targets.insert(id, full);
-                    }
-                }
-                Event::Eof => break,
-                _ => {}
-            }
-        }
-    }
-
-    let names: Vec<String> = zip.file_names().map(str::to_string).collect();
+    let dxfs = xlsx_extras::read_dxfs(&styles_xml);
+    let wb = pkg.need(&book.part)?;
+    let names = read_names(&wb);
+    let pivots = xlsx_extras::read_pivots(pkg)?;
+    if wb.contains("definedName ") { losses.add("noms définis (les formules qui les utilisent ne fonctionneront plus)"); }
+    let list = pkg.list();
     for (prefix, what) in [
         ("xl/charts/", "graphiques"),
         ("xl/media/", "images"),
@@ -680,20 +736,42 @@ pub fn read_xlsx_native(path_str: &str) -> Result<XlsxReadResult, String> {
         ("xl/pivotTables/", "tableaux croisés dynamiques"),
         ("xl/tables/", "tableaux structurés"),
         ("xl/chartsheets/", "feuilles de graphique"),
+        ("xl/vbaProject", "macros"),
     ] {
-        if names.iter().any(|n| n.starts_with(prefix)) { losses.add(what); }
+        if list.iter().any(|n| n.starts_with(prefix)) { losses.add(what); }
     }
-
+    let shared = Shared { strings: &strings, styles: &styles, date1904: book.date1904, names: &names };
     let mut sheets = Vec::new();
-    for (idx, (name, rid)) in refs.into_iter().enumerate() {
-        let path = targets.get(&rid).cloned().unwrap_or_else(|| format!("xl/worksheets/sheet{}.xml", idx + 1));
-        if path.contains("chartsheets/") || path.contains("dialogsheets/") { continue; }
-        let xml = read_part(&mut zip, &path)?.ok_or_else(|| format!("Classeur incomplet : la feuille « {} » est introuvable.", name))?;
-        sheets.push(read_worksheet(&xml, &path, name, &strings, &styles, date1904, &mut losses)?);
+    for s in book.sheets.iter().filter(|s| s.grid) {
+        let xml = pkg.text(&s.part)?.ok_or_else(|| format!("Classeur incomplet : la feuille « {} » est introuvable.", s.name))?;
+        let mut sheet = read_worksheet(&xml, &s.part, s.name.clone(), &shared, &mut losses)?;
+        let xml = xlsx_structure::normalise(xml);
+        sheet.extras = xlsx_extras::read_extras(&xml, &dxfs);
+        sheet.extras.charts = xlsx_extras::read_charts(pkg, &s.part)?;
+        sheet.extras.pivot = pivots.get(&s.name).cloned();
+        sheet.origin = Some(s.part.clone());
+        sheet.concealed = s.concealed;
+        if s.concealed { losses.add("feuilles masquées (elles seront visibles)"); }
+        sheets.push(sheet);
     }
+    Ok((sheets, names, losses))
+}
+
+fn read_xlsx_bytes(bytes: Vec<u8>, path_str: &str) -> Result<XlsxReadResult, String> {
+    let t0 = Instant::now();
+    let title = Path::new(path_str).file_stem().and_then(|s| s.to_str()).unwrap_or("classeur").to_string();
+    let mut pkg = Package::open(bytes)?;
+    let book = xlsx_structure::load_book(&mut pkg)?;
+    let (mut sheets, names, losses) = read_book_with(&mut pkg, &book)?;
     if sheets.is_empty() {
+        if !book.sheets.is_empty() { return Err("Ce classeur ne contient que des feuilles de graphique.".into()); }
         sheets.push(SheetData { name: "Feuille 1".into(), ..Default::default() });
     }
+    let mut notes = Vec::new();
+    if xlsx_structure::is_signed(&mut pkg) { notes.push("Ce classeur est signé numériquement : la signature sera retirée si vous le modifiez.".to_string()); }
+    let known: usize = sheets.iter().map(|s| s.cached.len()).sum();
+    if known > 0 { notes.push(format!("{} formule(s) que Toolityy ne calcule pas montrent le dernier résultat d’Excel.", known)); }
+    let macros = pkg.content_types()?.iter().any(|(n, t)| n.eq_ignore_ascii_case(&book.part) && t.contains("macroEnabled"));
 
     Ok(XlsxReadResult {
         title,
@@ -701,12 +779,16 @@ pub fn read_xlsx_native(path_str: &str) -> Result<XlsxReadResult, String> {
         sheets,
         elapsed_ms: t0.elapsed().as_millis(),
         warnings: losses.0,
+        notes,
+        names,
+        source: None,
+        macros,
     })
 }
 
 /// Excel refuses a workbook whose sheet names are empty, too long, duplicated
 /// or contain one of []:*?/\
-fn safe_sheet_names(sheets: &[SheetData]) -> Vec<String> {
+pub fn safe_sheet_names(sheets: &[SheetData]) -> Vec<String> {
     let mut used: Vec<String> = Vec::new();
     let mut out = Vec::new();
     for (i, sh) in sheets.iter().enumerate() {
@@ -725,17 +807,6 @@ fn safe_sheet_names(sheets: &[SheetData]) -> Vec<String> {
     out
 }
 
-/// Cells of a sheet, plus those of the others when its formulas refer to them.
-fn calc_cells(sheets: &[SheetData], idx: usize) -> HashMap<String, String> {
-    let mut map = sheets[idx].cells.clone();
-    if map.values().any(|v| v.starts_with('=') && v.contains('!')) {
-        for sh in sheets {
-            map.extend(sh.cells.iter().map(|(k, v)| (format!("{}!{}", sh.name, k), v.clone())));
-        }
-    }
-    map
-}
-
 fn default_format(lit: &Literal, raw: &str) -> &'static str {
     match lit {
         Literal::Number(_, NumUnit::Percent) if raw.contains([',', '.']) => "0.00%",
@@ -748,7 +819,7 @@ fn default_format(lit: &Literal, raw: &str) -> &'static str {
 }
 
 /// Keeps the format of the original cell as long as it suits its new content.
-fn pick_format<'a>(kept: &'a str, lit: &Literal, raw: &str) -> &'a str {
+pub fn pick_format<'a>(kept: &'a str, lit: &Literal, raw: &str) -> &'a str {
     let suits = match lit {
         Literal::Date(_) => is_date_format(kept),
         Literal::Number(n, unit) => {
@@ -759,13 +830,21 @@ fn pick_format<'a>(kept: &'a str, lit: &Literal, raw: &str) -> &'a str {
     if suits { kept } else { default_format(lit, raw) }
 }
 
+#[cfg(test)]
 pub fn write_xlsx_native(path_str: &str, sheets: Vec<SheetData>) -> Result<u64, String> {
-    let safe_sheets = if sheets.is_empty() {
-        vec![SheetData { name: "Feuille 1".into(), ..Default::default() }]
-    } else {
-        sheets
-    };
-    let names = safe_sheet_names(&safe_sheets);
+    let bytes = new_workbook(&sheets)?;
+    crate::store::write_atomic(Path::new(path_str), &bytes)?;
+    Ok(bytes.len() as u64)
+}
+
+/// A workbook written in full, without any original.
+pub fn new_workbook(sheets: &[SheetData]) -> Result<Vec<u8>, String> {
+    let single = [SheetData { name: "Feuille 1".into(), ..Default::default() }];
+    let safe_sheets: &[SheetData] = if sheets.is_empty() { &single } else { sheets };
+    let names = safe_sheet_names(safe_sheets);
+    // The formulas know the sheets under the names of the page.
+    let results = calc_engine::evaluate_book(xlsx_save::inputs(safe_sheets), HashMap::new());
+    let mut dynamic = false;
     let mut formats: Vec<String> = vec![String::new()];
     let mut ct_overrides = String::new();
     let mut wb_sheets = String::new();
@@ -786,18 +865,16 @@ pub fn write_xlsx_native(path_str: &str, sheets: Vec<SheetData>) -> Result<u64, 
 
         // Results are stored next to the formulas: previews and phones do not
         // recalculate.
-        let results = if sh.cells.values().any(|v| v.starts_with('=')) {
-            calc_engine::evaluate_formulas(calc_cells(&safe_sheets, idx))
-        } else {
-            HashMap::new()
-        };
-
+        let sheet_id = idx as u32;
+        // Cells filled by the formula of another one.
+        let filled: Vec<((usize, usize), String)> = results.filled.keys().filter(|k| k.0 == sheet_id).map(|k| ((k.1 as usize, k.2 as usize), String::new())).collect();
         let mut cells: Vec<(usize, usize, &String, &String)> = sh
             .cells
             .iter()
             .filter(|(_, v)| !v.is_empty())
             .filter_map(|(k, v)| calc_engine::parse_cell_ref(k).map(|(r, c)| (r, c, k, v)))
             .collect();
+        cells.extend(filled.iter().map(|x| (x.0 .0, x.0 .1, &x.1, &x.1)));
         cells.sort_by_key(|x| (x.0, x.1));
 
         let mut rows = String::new();
@@ -817,44 +894,36 @@ pub fn write_xlsx_native(path_str: &str, sheets: Vec<SheetData>) -> Result<u64, 
             }
             let cell_ref = format!("{}{}", calc_engine::index_to_col(c), r + 1);
             let kept = sh.formats.get(key).map(String::as_str).unwrap_or("");
-            let mut style_attr = |code: &str| {
-                let i = formats.iter().position(|f| f == code).unwrap_or_else(|| { formats.push(code.to_string()); formats.len() - 1 });
-                if i == 0 { String::new() } else { format!(" s=\"{}\"", i) }
-            };
+            if let Some(v) = results.filled.get(&(sheet_id, r as u32, c as u32)).filter(|_| raw.is_empty()) {
+                let s = formats.iter().position(|f| f == pick_format("", v, "")).unwrap_or_else(|| { formats.push(pick_format("", v, "").to_string()); formats.len() - 1 });
+                rows.push_str(&xlsx_save::literal_xml(&cell_ref, s as u32, v, false)?);
+                continue;
+            }
+            let known = sh.cached.get(key).filter(|k| k.0 == *raw).map(|k| &k.1);
+            // A link to another file or to a table is lost: its value stays.
+            let raw = match known { Some(v) if needs_missing_part(raw) => v, _ => raw };
             if let Some(expr) = raw.trim_start().strip_prefix('=') {
                 if let Some(formula) = calc_engine::formula_to_xlsx(expr) {
-                    let result = results.get(&cell_ref);
+                    let out = results.formulas.get(&(sheet_id, r as u32, c as u32));
+                    let known = known.map(|v| calc_engine::classify_literal(v));
+                    let result = known.as_ref().or(out.map(|o| &o.value));
                     let code = match result {
                         Some(l @ Literal::Date(_)) => pick_format(kept, l, ""),
                         _ => kept,
                     };
                     if let Some(Literal::Number(n, _) | Literal::Date(n)) = result { need(c, code, *n); }
-                    let s = style_attr(code);
-                    let (t, v) = match result {
-                        Some(Literal::Number(n, _) | Literal::Date(n)) => ("", format!("<v>{}</v>", n)),
-                        Some(Literal::Bool(b)) => (" t=\"b\"", format!("<v>{}</v>", *b as u8)),
-                        Some(Literal::Text(txt)) => (" t=\"str\"", format!("<v>{}</v>", xml_escape(txt))),
-                        _ => ("", String::new()),
-                    };
-                    rows.push_str(&format!("<c r=\"{}\"{}{}><f>{}</f>{}</c>", cell_ref, s, t, xml_escape(&formula), v));
+                    let s = formats.iter().position(|f| f == code).unwrap_or_else(|| { formats.push(code.to_string()); formats.len() - 1 });
+                    let block = out.and_then(|o| o.block);
+                    dynamic |= block.is_some();
+                    rows.push_str(&xlsx_save::formula_xml(&cell_ref, s as u32, &formula, result, block, Some(1), false));
                     continue;
                 }
             }
             let lit = if raw.trim_start().starts_with('=') { Literal::Text(raw.clone()) } else { calc_engine::classify_literal(raw) };
             let code = pick_format(kept, &lit, raw);
             if let Literal::Number(n, _) | Literal::Date(n) = &lit { need(c, code, *n); }
-            let s = style_attr(code);
-            rows.push_str(&match lit {
-                Literal::Number(n, _) | Literal::Date(n) => format!("<c r=\"{}\"{}><v>{}</v></c>", cell_ref, s, n),
-                Literal::Bool(b) => format!("<c r=\"{}\"{} t=\"b\"><v>{}</v></c>", cell_ref, s, b as u8),
-                Literal::Error(e) => format!("<c r=\"{}\"{} t=\"e\"><v>{}</v></c>", cell_ref, s, xml_escape(&e)),
-                Literal::Text(t) => {
-                    if t.encode_utf16().count() > 32_767 {
-                        return Err(format!("La cellule {} de « {} » dépasse 32 767 caractères, la limite d’Excel. Rien n’a été enregistré.", cell_ref, names[idx]));
-                    }
-                    format!("<c r=\"{}\"{} t=\"inlineStr\"><is><t xml:space=\"preserve\">{}</t></is></c>", cell_ref, s, xml_escape(&t))
-                }
-            });
+            let s = formats.iter().position(|f| f == code).unwrap_or_else(|| { formats.push(code.to_string()); formats.len() - 1 });
+            rows.push_str(&xlsx_save::literal_xml(&cell_ref, s as u32, &lit, false)?);
         }
         if open_row.is_some() { rows.push_str("</row>"); }
 
@@ -911,6 +980,11 @@ pub fn write_xlsx_native(path_str: &str, sheets: Vec<SheetData>) -> Result<u64, 
         "<Relationship Id=\"rId{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>",
         safe_sheets.len() + 1
     ));
+    if dynamic {
+        wb_rels.push_str(&format!("<Relationship Id=\"rId{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sheetMetadata\" Target=\"metadata.xml\"/>", safe_sheets.len() + 2));
+        ct_overrides.push_str(&format!("<Override PartName=\"/xl/metadata.xml\" ContentType=\"{}\"/>", xlsx_save::METADATA_TYPE));
+        parts.push(("xl/metadata.xml".into(), xlsx_save::METADATA.into()));
+    }
 
     let mut all = vec![
         ("[Content_Types].xml".to_string(), format!(
@@ -938,7 +1012,7 @@ pub fn write_xlsx_native(path_str: &str, sheets: Vec<SheetData>) -> Result<u64, 
         ("xl/styles.xml".to_string(), styles),
     ];
     all.extend(parts);
-    write_package(path_str, all.iter().map(|(n, d)| (n.as_str(), d.as_str())))
+    pack(all.iter().map(|(n, d)| (n.as_str(), d.as_str())))
 }
 
 // =========================================================================
@@ -1210,7 +1284,8 @@ mod tests {
         assert_eq!(c["E1"], "5,5%");
         assert_eq!(c["A2"], "=D1*$D$1");
         assert_eq!(c["A3"], "=D2*$D$1");
-        assert_eq!(c["B3"], "9");
+        assert_eq!(c["B3"], "=[1]Autre!A1");
+        assert_eq!(r.sheets[0].cached["B3"].1, "9");
         assert_eq!(c["C3"], "VRAI");
         assert_eq!(r.sheets[1].cells["B1"], "6");
         assert!(r.warnings.iter().any(|w| w == "graphiques"));
