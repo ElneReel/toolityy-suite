@@ -605,6 +605,8 @@ mod tests {
         }
     }
 
+    // Windows paths; the feature itself refuses to start on other systems.
+    #[cfg(windows)]
     #[test]
     fn exclusions_follow_the_choices_and_never_touch_windows() {
         let r = std::env::temp_dir().join(format!("toolityy_img_{}", std::process::id()));
